@@ -18,11 +18,11 @@ from pathlib import Path
 from . import gpu, rpc
 from .scrub import scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
-from .config import Config, SpeculativeSettings
+from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
 from .gguf import whole_number
-from .model_settings import (FAIL, RPC_AUTO, RPC_NEVER, layout_arguments, layout_for, run_arguments,
+from .model_settings import (FAIL, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for, run_arguments,
                              run_settings)
-from .runtime import SERVER, locate_binary
+from .runtime import SERVER, binary_in, locate_binary
 from .store import Model, ModelStore, parse_name
 from .translate import THINKING_SWITCH
 
@@ -142,6 +142,8 @@ class LaunchPlan:
     model: Model
     ctx: int
     speculative: SpeculativeSettings
+    runtime: Runtime
+    runtime_name: str = DEFAULT_RUNTIME_NAME
     draft_path: Path | None = None
     template_file: Path | None = None
     cpu_only: bool = False
@@ -151,21 +153,33 @@ class LaunchPlan:
     load_options: dict = field(default_factory=dict)
     workers: tuple = ()
     slot_dir: Path | None = None
+    extra_args: list = field(default_factory=list)
 
     @property
     def key(self) -> tuple:
         return (self.model.load_digest, self.ctx, self.speculative.draft, self.speculative.spec_type, self.cpu_only,
-                json.dumps(self.load_options, sort_keys=True))
+                json.dumps(self.load_options, sort_keys=True), self.runtime_name)
+
+    @property
+    def uses_named_runtime(self) -> bool:
+        return self.runtime_name != DEFAULT_RUNTIME_NAME
 
     @property
     def rpc_mode(self) -> str:
-        if self.cpu_only:
+        if self.cpu_only or self.uses_named_runtime:
             return RPC_NEVER
         return self.settings.get("rpc", RPC_AUTO)
 
     @property
     def run(self) -> dict:
         return {**run_settings(self.settings), **self.load_options}
+
+
+def library_folders(plan: LaunchPlan) -> list[str]:
+    own_folder = str(Path(plan.runtime.runner_binary).resolve().parent)
+    if plan.uses_named_runtime:
+        return [own_folder, *plan.runtime.library_path]
+    return [*plan.runtime.library_path, own_folder]
 
 
 def warn_about_unknown_names(names: set[str], store: ModelStore, setting: str) -> None:
@@ -244,7 +258,7 @@ def placement_arguments(plan: LaunchPlan) -> list[str]:
 def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path | None = None) -> list[str]:
     model = plan.model
     run = plan.run
-    arguments = [config.runner_binary, "--model", str(model.model_path), "--host", "127.0.0.1", "--port", str(port),
+    arguments = [plan.runtime.runner_binary, "--model", str(model.model_path), "--host", "127.0.0.1", "--port", str(port),
                  "--no-webui", "--offline", "-c", str(plan.ctx), "-np", str(run.get("parallel", config.parallel)), "-a", model.name,
                  "--fit-target", str(config.fit_target_mb), "--no-warmup", "--metrics"]
     if key_file:
@@ -266,7 +280,7 @@ def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path 
     if plan.template_file:
         arguments += ["--chat-template-file", str(plan.template_file)]
     arguments += speculative_arguments(config, plan, kv_cache_type)
-    return arguments + [str(item) for item in config.extra_args.get(model.name, [])]
+    return arguments + [str(item) for item in plan.extra_args]
 
 
 def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) -> list[str]:
@@ -289,10 +303,12 @@ class RunnerPool:
     def __init__(self, config: Config, store: ModelStore, launcher=subprocess.Popen, memory=None, backend: Backend | None = None,
                  prober=rpc.probe):
         self.backend = backend or resolve_backend(config)
+        self.runtime_folder = config.runtime_folder
         self.config = replace(config, runner_binary=locate_binary(self.backend.runner_binary, SERVER),
                               library_path=list(self.backend.library_path))
         self.health = rpc.WorkerHealth(config.workers, prober=prober)
         self.store = store
+        self.resolve_name = lambda name: name
         self.leaker_names = {parse_name(name).display for name in config.thinking_leakers}
         warn_about_unknown_names(self.leaker_names, store, "thinking_leakers")
         warn_about_unknown_names({parse_name(name).display for name in config.model_settings}, store, "model_settings")
@@ -321,20 +337,52 @@ class RunnerPool:
             ctx = int(ctx or model.params.get("num_ctx") or self.config.default_ctx)
             if model.context_length:
                 ctx = min(ctx, model.context_length)
-        speculative = SpeculativeSettings() if model.is_embedding or cpu_only else self.config.speculative_for(model.name)
+        resolve = self.resolve_name
+        speculative = SpeculativeSettings() if model.is_embedding or cpu_only else self.config.speculative_for(model.name, resolve)
         load_options = dict(load_options or {})
         if load_options.get("batch", 0) > ctx:
             load_options["batch"] = ctx
-        plan = LaunchPlan(model=model, ctx=ctx, speculative=speculative, cpu_only=cpu_only,
-                          settings=self.config.settings_for(model.name), load_options=load_options,
-                          slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name))
+        settings = self.config.settings_for(model.name, resolve)
+        runtime_name = settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+        plan = LaunchPlan(model=model, ctx=ctx, speculative=speculative, runtime=self._configured_runtime(runtime_name),
+                          runtime_name=runtime_name, cpu_only=cpu_only, settings=settings, load_options=load_options,
+                          slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name),
+                          extra_args=self.config.extra_args_for(model.name, resolve))
         if speculative.draft:
-            plan.draft_path = self.store.get(speculative.draft).model_path
+            plan.draft_path = self.store.get(resolve(speculative.draft)).model_path
         donor = self.store.template_donor(model)
         plan.template_file = self._launch_template(model, donor)
-        plan.may_leak_thinking = may_leak_thinking(model, donor or model, self.leaker_names)
-        plan.named_thinking_leaker = model.name in self.leaker_names
+        leakers = {resolve(name) for name in self.leaker_names}
+        plan.may_leak_thinking = may_leak_thinking(model, donor or model, leakers)
+        plan.named_thinking_leaker = model.name in leakers
         return plan
+
+    def _configured_runtime(self, name: str) -> Runtime:
+        if name == DEFAULT_RUNTIME_NAME:
+            return Runtime(runner_binary=self.config.runner_binary, library_path=list(self.config.library_path))
+        return self.config.named_runtime(name, list(self.config.library_path))
+
+    def _installed_runtime(self, plan: LaunchPlan) -> Runtime:
+        configured = Path(plan.runtime.runner_binary)
+        binary = configured if configured.is_file() else binary_in(configured, SERVER) if configured.is_dir() else None
+        problem = self._runtime_server_problem(binary)
+        if problem:
+            log.error("%s runs on runtime %s, but %s; looked at %s", plan.model.name, plan.runtime_name, problem, configured)
+            raise LoadError(f"{plan.model.name} runs on runtime {plan.runtime_name}, but {problem}; install that runtime or "
+                            f"change named_runtimes.{plan.runtime_name} (the engine log names the path it looked at)")
+        return replace(plan.runtime, runner_binary=str(binary))
+
+    def _runtime_server_problem(self, binary: Path | None) -> str:
+        if binary is None:
+            return "no runtime server was found"
+        real = Path(os.path.realpath(binary))
+        if real == Path(os.path.realpath(self.config.runner_binary)):
+            return "its runtime server is the default runtime's server"
+        if depth_below(real, self.runtime_folder) < RELEASE_FOLDER_DEPTH:
+            return "its runtime server is not inside a release folder in the runtime folder"
+        if not os.access(binary, os.X_OK):
+            return "its runtime server is not executable"
+        return ""
 
     def _launch_template(self, model: Model, donor: Model | None) -> Path | None:
         source = donor or model
@@ -382,6 +430,8 @@ class RunnerPool:
             runner = self._reuse(plan)
             if runner:
                 return runner, 0.0
+            if plan.uses_named_runtime:
+                plan.runtime = self._installed_runtime(plan)
             self._retire(model.name)
             runner = self._load(plan)
             with self.state:
@@ -632,7 +682,7 @@ class RunnerPool:
         logs = self.state_dir / "logs"
         logs.mkdir(parents=True, exist_ok=True)
         log_path = logs / f"{safe_file_name(plan.model.name)}.log"
-        environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(self.config.library_path + [str(Path(self.config.runner_binary).resolve().parent)])}
+        environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
         started = time.monotonic()

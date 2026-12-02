@@ -133,7 +133,7 @@ def engine(tmp_path):
 def test_tags_lists_every_model(engine):
     models = http_json(f"{engine.url}/api/tags")["models"]
     assert {model["name"] for model in models} >= {"qwen3:14b", "looker:9b", "nomic-embed-text:latest"}
-    assert all(set(model) == {"name", "model", "modified_at", "size", "digest", "details", "capabilities"} for model in models)
+    assert all(set(model) == {"name", "model", "modified_at", "size", "digest", "details", "capabilities", "label"} for model in models)
 
 
 def test_show_gives_capabilities_and_details_the_brain_reads(engine):

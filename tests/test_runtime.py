@@ -164,6 +164,59 @@ def test_a_replace_that_fails_halfway_keeps_the_installed_release(tmp_path, monk
     assert sorted(path.name for path in tmp_path.iterdir() if "old-" in path.name) == []
 
 
+SECOND_INFO = ReleaseInfo(release="runtime-b2-extra", platforms=("linux-x64",),
+                          sha256={"linux-x64": hashlib.sha256(GOOD_ZIP).hexdigest()}, default=False)
+
+
+def test_a_second_release_installs_beside_the_first_and_leaves_the_links_alone(tmp_path):
+    info = ReleaseInfo(INFO.release, INFO.platforms, {"linux-x64": hashlib.sha256(GOOD_ZIP).hexdigest()})
+    first = install("linux-x64", tmp_path, info=info, opener=FakeWeb({asset_url(): GOOD_ZIP}))
+    web = FakeWeb({asset_url(release="runtime-b2-extra"): GOOD_ZIP})
+    second = install("linux-x64", tmp_path, info=SECOND_INFO, opener=web)
+    assert second == tmp_path / "runtime-b2-extra-linux-x64" and (second / "arty-runtime-server").is_file()
+    assert (tmp_path / "server").resolve() == (first / "arty-runtime-server").resolve()
+    assert (tmp_path / "worker").resolve() == (first / "arty-runtime-worker").resolve()
+    assert web.asked == [asset_url(release="runtime-b2-extra")]
+
+
+def test_a_second_release_installs_even_where_no_default_release_is(tmp_path):
+    install("linux-x64", tmp_path, info=SECOND_INFO, opener=FakeWeb({asset_url(release="runtime-b2-extra"): GOOD_ZIP}))
+    assert not (tmp_path / "server").exists() and not (tmp_path / "worker").exists()
+
+
+def release_file(tmp_path: Path) -> Path:
+    path = tmp_path / "runtime_release.json"
+    path.write_text(json.dumps({"release": "runtime-b1", "platforms": ["linux-x64"], "sha256": {"linux-x64": "a" * 64},
+                                "other_releases": {"runtime-b2-extra": {"platforms": ["linux-x64"], "sha256": {"linux-x64": "b" * 64}}}}))
+    return path
+
+
+def test_the_release_file_names_the_default_release_and_others_by_name(tmp_path):
+    path = release_file(tmp_path)
+    assert ReleaseInfo.read(path) == ReleaseInfo("runtime-b1", ("linux-x64",), {"linux-x64": "a" * 64})
+    assert ReleaseInfo.read(path, "runtime-b1").default
+    assert ReleaseInfo.read(path, "runtime-b2-extra") == ReleaseInfo("runtime-b2-extra", ("linux-x64",), {"linux-x64": "b" * 64},
+                                                                     default=False)
+
+
+def test_an_unknown_release_is_refused_with_the_known_names(tmp_path):
+    with pytest.raises(RuntimeInstallError, match="unknown runtime release 'runtime-b9'; one of runtime-b1, runtime-b2-extra"):
+        ReleaseInfo.read(release_file(tmp_path), "runtime-b9")
+
+
+def test_the_shipped_second_release_is_the_ptq_build_and_fully_pinned():
+    shipped = ReleaseInfo.read(release="runtime-b12232-ptq")
+    assert shipped.platforms == ("linux-cuda-12.8-x64",) and not shipped.default
+    assert sorted(shipped.sha256) == ["linux-cuda-12.8-x64"]
+    assert re.fullmatch(r"[0-9a-f]{64}", shipped.sha256["linux-cuda-12.8-x64"])
+
+
+def test_the_runtime_command_offers_a_release_choice():
+    finished = subprocess.run([sys.executable, "-m", "arty_engine", "runtime", "install", "--help"], cwd=REPOSITORY,
+                              capture_output=True, text=True, timeout=30)
+    assert finished.returncode == 0 and "--release" in finished.stdout
+
+
 def test_an_unknown_platform_is_refused_before_anything_is_downloaded(tmp_path):
     web = FakeWeb({})
     with pytest.raises(RuntimeInstallError, match="unknown platform"):
@@ -424,3 +477,202 @@ def test_the_runtime_command_finds_binaries(tmp_path):
     finished = subprocess.run([sys.executable, "-m", "arty_engine", "runtime", "find", "--dir", str(tmp_path)],
                               cwd=REPOSITORY, capture_output=True, text=True, timeout=30)
     assert json.loads(finished.stdout) == {"server": str(tmp_path / "arty-runtime-server"), "worker": str(tmp_path / "worker")}
+
+
+def licence_file(tmp_path: Path, name: str) -> Path:
+    path = tmp_path / "licences" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("MIT License\n\nCopyright (c) 2026 Someone\n")
+    return path
+
+
+@needs_elf_tools
+def test_an_extra_licence_ships_beside_the_runtime_s_own_licence(tmp_path):
+    extra = licence_file(tmp_path, "LICENSE-kernels")
+    notices = notices_file(tmp_path, "LICENSE-kernels covers the added kernels.")
+    finished = package(tmp_path, elf_archive(tmp_path, "zip"), "linux-x64", "", "--patchelf", PATCHELF, "--extra-licence", str(extra),
+                       "--notices", str(notices))
+    assert finished.returncode == 0, finished.stderr
+    with zipfile.ZipFile(tmp_path / "out" / "arty-runtime-linux-x64.zip") as bundle:
+        assert bundle.read("LICENSE-kernels").decode() == extra.read_text() and bundle.read("LICENSE").decode() == LICENCE
+        assert not bundle.getinfo("LICENSE-kernels").external_attr >> 16 & 0o111
+        assert bundle.read("THIRD_PARTY_NOTICES").decode() == notices.read_text()
+
+
+@pytest.mark.parametrize("name, message", [("kernels.txt", "must start with LICENSE-"), ("LICENSE", "must start with LICENSE-"),
+                                           ("LICENSE-", "say what it covers")])
+def test_an_extra_licence_needs_a_licence_name_of_its_own(tmp_path, name, message):
+    finished = package(tmp_path, source_zip(tmp_path), "linux-x64", "", "--extra-licence", str(licence_file(tmp_path, name)))
+    assert finished.returncode == 1 and message in finished.stderr
+    assert not (tmp_path / "out" / "arty-runtime-linux-x64.zip").exists()
+
+
+def test_a_missing_extra_licence_stops_the_packaging(tmp_path):
+    finished = package(tmp_path, source_zip(tmp_path), "linux-x64", "", "--extra-licence", str(tmp_path / "LICENSE-gone"))
+    assert finished.returncode == 1 and "LICENSE-gone" in finished.stderr
+    assert not (tmp_path / "out" / "arty-runtime-linux-x64.zip").exists()
+
+
+def test_the_packager_checks_the_platform_against_the_named_release(tmp_path):
+    finished = package(tmp_path, source_zip(tmp_path), "linux-x64", "", "--release", "runtime-b12232-ptq")
+    assert finished.returncode == 1 and "unknown platform 'linux-x64'" in finished.stderr
+    assert not (tmp_path / "out" / "arty-runtime-linux-x64.zip").exists()
+
+
+def test_the_packager_refuses_an_unknown_release(tmp_path):
+    finished = package(tmp_path, source_zip(tmp_path), "linux-x64", "", "--release", "runtime-b9")
+    assert finished.returncode == 1 and "unknown runtime release 'runtime-b9'" in finished.stderr
+
+
+def source_folder(tmp_path: Path) -> Path:
+    folder = tmp_path / "source" / "build-b1"
+    folder.mkdir(parents=True)
+    for name, text in {"tool-server": "server", EARLIER_WORKER: "worker", "LICENSE": LICENCE}.items():
+        executable(folder / name).write_text(text)
+    return folder
+
+
+def source_zip(tmp_path: Path) -> Path:
+    folder = source_folder(tmp_path)
+    archive = tmp_path / "source.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        for path in sorted(folder.iterdir()):
+            bundle.write(path, path.name)
+    return archive
+
+
+def test_a_tar_archive_with_a_root_folder_entry_is_not_called_unsafe(tmp_path):
+    folder = source_folder(tmp_path)
+    archive = tmp_path / "source.tar.gz"
+    with tarfile.open(archive, "w:gz") as bundle:
+        bundle.add(folder, arcname=".", recursive=False)
+        for path in sorted(folder.iterdir()):
+            bundle.add(path, arcname=f"build-b1/{path.name}")
+    finished = package(tmp_path, archive, "linux-x64", "", "--patchelf", "/bin/true")
+    assert finished.returncode == 1 and "unsafe" not in finished.stderr and "is not a Linux (ELF) binary" in finished.stderr
+
+
+@pytest.mark.parametrize("name", ["../x", "/etc/x", "a/../../x", ""])
+def test_the_packager_still_calls_climbing_and_absolute_paths_unsafe(name):
+    spec = importlib.util.spec_from_file_location("package_runtime_for_paths", PACKAGER)
+    packager = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(packager)
+    assert not packager.is_safe(name) and packager.is_safe("build/x")
+
+
+def notices_file(tmp_path: Path, *lines: str) -> Path:
+    path = tmp_path / "notices" / "THIRD_PARTY_NOTICES"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(["Third-party notices", *lines, "", LICENCE]))
+    return path
+
+
+def test_an_extra_licence_the_notices_do_not_explain_stops_the_packaging(tmp_path):
+    finished = package(tmp_path, source_zip(tmp_path), "linux-x64", "", "--extra-licence", str(licence_file(tmp_path, "LICENSE-kernels")))
+    assert finished.returncode == 1 and "must say what LICENSE-kernels covers" in finished.stderr
+    assert not (tmp_path / "out" / "arty-runtime-linux-x64.zip").exists()
+
+
+def test_two_extra_licences_with_one_name_are_refused(tmp_path):
+    first = licence_file(tmp_path, "LICENSE-kernels")
+    second = tmp_path / "more" / "LICENSE-kernels"
+    second.parent.mkdir()
+    second.write_text("MIT License\n\nCopyright (c) 2026 Someone else\n")
+    finished = package(tmp_path, source_zip(tmp_path), "linux-x64", "", "--extra-licence", str(first), "--extra-licence", str(second),
+                       "--notices", str(notices_file(tmp_path, "LICENSE-kernels covers the kernels.")))
+    assert finished.returncode == 1 and "two licence files would both ship as LICENSE-kernels" in finished.stderr
+
+
+def test_a_release_other_than_the_default_needs_notices_that_name_it(tmp_path):
+    archive = source_zip(tmp_path)
+    finished = package(tmp_path, archive, "linux-cuda-12.8-x64", "", "--release", "runtime-b12232-ptq")
+    assert finished.returncode == 1 and "needs --notices" in finished.stderr
+    finished = package(tmp_path, archive, "linux-cuda-12.8-x64", "", "--release", "runtime-b12232-ptq",
+                       "--notices", str(notices_file(tmp_path, "A build of the runtime.")))
+    assert finished.returncode == 1 and "must name the release it describes, runtime-b12232-ptq" in finished.stderr
+    assert not list(tmp_path.rglob("arty-runtime-*.zip"))
+
+
+@needs_elf_tools
+def test_a_second_release_is_packaged_in_its_own_folder_with_its_own_notices(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "arty-runtime-linux-cuda-12.8-x64.zip").write_text("the default release's zip")
+    (out / "SHA256SUMS").write_text(f"{'a' * 64}  arty-runtime-linux-cuda-12.8-x64.zip\n")
+    notices = notices_file(tmp_path, "The runtime-b12232-ptq release is build 12232.", "LICENSE-kernels covers the kernels.")
+    finished = package(tmp_path, elf_archive(tmp_path, "zip"), "linux-cuda-12.8-x64", "", "--patchelf", PATCHELF,
+                       "--release", "runtime-b12232-ptq", "--notices", str(notices),
+                       "--extra-licence", str(licence_file(tmp_path, "LICENSE-kernels")))
+    assert finished.returncode == 0, finished.stderr
+    assert (out / "arty-runtime-linux-cuda-12.8-x64.zip").read_text() == "the default release's zip"
+    assert (out / "SHA256SUMS").read_text() == f"{'a' * 64}  arty-runtime-linux-cuda-12.8-x64.zip\n"
+    second = out / "runtime-b12232-ptq" / "arty-runtime-linux-cuda-12.8-x64.zip"
+    with zipfile.ZipFile(second) as bundle:
+        assert bundle.read("THIRD_PARTY_NOTICES").decode() == notices.read_text()
+    assert hashlib.sha256(second.read_bytes()).hexdigest() in (out / "runtime-b12232-ptq" / "SHA256SUMS").read_text()
+
+
+def test_a_zip_with_a_root_entry_is_refused_without_a_traceback(tmp_path):
+    archive = tmp_path / "source.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr(zipfile.ZipInfo("."), "")
+        bundle.writestr("tool-server", "server")
+    finished = package(tmp_path, archive)
+    assert finished.returncode == 1 and "unsafe paths such as '.'" in finished.stderr and "Traceback" not in finished.stderr
+
+
+def test_a_tar_whose_root_entry_is_a_file_is_refused(tmp_path):
+    archive = tmp_path / "source.tar"
+    with tarfile.open(archive, "w") as bundle:
+        entry = tarfile.TarInfo(".")
+        entry.size = 1
+        bundle.addfile(entry, io.BytesIO(b"x"))
+    finished = package(tmp_path, archive)
+    assert finished.returncode == 1 and "unsafe paths such as '.'" in finished.stderr
+
+
+def test_a_digest_given_by_hand_is_refused_for_a_release_other_than_the_default(tmp_path):
+    web = FakeWeb({asset_url(release="runtime-b2-extra"): GOOD_ZIP})
+    with pytest.raises(RuntimeInstallError, match="--sha256 only applies to the default release"):
+        install("linux-x64", tmp_path, sha256=hashlib.sha256(GOOD_ZIP).hexdigest(), info=SECOND_INFO, opener=web)
+    assert web.asked == []
+
+
+def test_each_release_downloads_to_its_own_partial_file(tmp_path, monkeypatch):
+    targets = []
+    real_download = runtime.download
+
+    def recording_download(url, target, opener=runtime.open_url):
+        targets.append(target.name)
+        return real_download(url, target, opener)
+    monkeypatch.setattr(runtime, "download", recording_download)
+    info = ReleaseInfo(INFO.release, INFO.platforms, {"linux-x64": hashlib.sha256(GOOD_ZIP).hexdigest()})
+    install("linux-x64", tmp_path, info=info, opener=FakeWeb({asset_url(): GOOD_ZIP}))
+    install("linux-x64", tmp_path, info=SECOND_INFO, opener=FakeWeb({asset_url(release="runtime-b2-extra"): GOOD_ZIP}))
+    assert targets == ["runtime-b1-arty-runtime-linux-x64.zip.partial", "runtime-b2-extra-arty-runtime-linux-x64.zip.partial"]
+
+
+def test_a_failure_while_unpacking_leaves_no_partial_folder(tmp_path):
+    broken = runtime_zip({"arty-runtime-server": "#!/bin/sh\n", "arty-runtime-server/inside": "x"})
+    info = ReleaseInfo(INFO.release, INFO.platforms, {"linux-x64": hashlib.sha256(broken).hexdigest()})
+    with pytest.raises(OSError):
+        install("linux-x64", tmp_path, info=info, opener=FakeWeb({asset_url(): broken}))
+    assert sorted(path.name for path in tmp_path.iterdir()) == []
+
+
+def test_the_install_command_for_a_second_release_keeps_the_links_and_the_default_mirror(tmp_path, monkeypatch, capsys):
+    asked = {}
+
+    def fake_install(platform, runtime_dir, custom_url="", sha256="", replace=False, info=None, opener=None, allow_unpinned=False):
+        asked.update(custom_url=custom_url, release=info.release)
+        folder = runtime_dir / f"{info.release}-{platform}"
+        folder.mkdir(parents=True)
+        return folder
+    monkeypatch.setattr(runtime, "install", fake_install)
+    monkeypatch.setattr(runtime.ReleaseInfo, "read", staticmethod(lambda path=None, release="": SECOND_INFO))
+    config = tmp_path / "engine.json"
+    config.write_text(json.dumps({"runtime_url": "https://mirror.example/default.zip"}))
+    code = runtime.main(["install", "--platform", "linux-x64", "--release", "runtime-b2-extra", "--dir", str(tmp_path / "rt"),
+                         "--config", str(config)])
+    assert code == 0 and asked == {"custom_url": "", "release": "runtime-b2-extra"}
+    assert "the server and worker links still point at the default runtime" in capsys.readouterr().out

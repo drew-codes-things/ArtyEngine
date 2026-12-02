@@ -39,7 +39,6 @@ USER_AGENT = "arty-engine/0.1"
 PROJECTOR_PREFERENCE = ("f16", "bf16", "q8_0", "")
 HF_SOURCE = "Hugging Face"
 HF_NAME_FORM = "hf.co/<owner>/<repo>:<quant>"
-SHORT_NAMES_FILE = Path(__file__).with_name("short_names.json")
 RANGE_NOT_SATISFIABLE = 416
 DOWNLOAD_ATTEMPTS = 2
 BYTES_PER_GIB = 1024 ** 3
@@ -172,7 +171,7 @@ def names_quant(file_name: str, quant: str) -> bool:
     return re.search(rf"(?<![a-z0-9]){re.escape(quant)}(?![a-z0-9])", Path(file_name).name.lower()) is not None
 
 
-def load_short_names(path: Path = SHORT_NAMES_FILE) -> dict[str, ShortName]:
+def load_short_names(path: Path) -> dict[str, ShortName]:
     listed = json.loads(Path(path).read_text())
     names = {}
     for short, entry in listed.items():
@@ -193,7 +192,8 @@ class Puller:
         self.root = Path(store_root)
         self.engine_listen = engine_listen
         self.limiter = RateLimiter(rate_bytes)
-        self.short_names = load_short_names() if short_names is None else short_names
+        self.short_names = short_names or {}
+        self.after_install = lambda target, progress: None
         self.store = store
         self.keep_free_bytes = keep_free_bytes
 
@@ -207,9 +207,12 @@ class Puller:
                 progress({"status": f"{plan.target.display} is already installed from {source}"})
             progress({"status": "success"})
             return False
+        was_installed = self._installed_root(plan.target) is not None
         old_manifest = installed_manifest(plan.installed_at, plan.target) if plan.replaces else None
         self._pull_hf(plan.source, plan.target, progress, plan.pins)
         replaced = plan.replaces and self._report_replace(plan, old_manifest, progress)
+        if not was_installed:
+            self.after_install(plan.target, progress)
         progress({"status": "success"})
         return replaced
 

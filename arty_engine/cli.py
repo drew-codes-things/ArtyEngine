@@ -1,8 +1,8 @@
 import sys
 
-from . import runtime, server, worker
+from . import rename, runtime, server, worker
 
-COMMANDS = {"worker": worker.main, "runtime": runtime.main}
+COMMANDS = {"worker": worker.main, "runtime": runtime.main, "rename": rename.main}
 
 
 def run(argv: list[str]) -> int:

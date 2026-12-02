@@ -37,6 +37,7 @@ REQUEST_TIMEOUT_SECONDS = 60
 USER_AGENT = "arty-engine-runtime/0.1"
 EXECUTABLE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 PARTIAL_SUFFIX = ".partial"
+OTHER_RELEASES = "other_releases"
 
 
 class RuntimeInstallError(RuntimeError):
@@ -48,11 +49,21 @@ class ReleaseInfo:
     release: str
     platforms: tuple
     sha256: dict
+    default: bool = True
 
     @staticmethod
-    def read(path: Path = RELEASE_FILE) -> "ReleaseInfo":
+    def read(path: Path = RELEASE_FILE, release: str = "") -> "ReleaseInfo":
         values = json.loads(path.read_text())
-        return ReleaseInfo(release=values["release"], platforms=tuple(values["platforms"]), sha256=dict(values.get("sha256") or {}))
+        if not release or release == values["release"]:
+            return ReleaseInfo(release=values["release"], platforms=tuple(values["platforms"]),
+                               sha256=dict(values.get("sha256") or {}))
+        others = values.get(OTHER_RELEASES) or {}
+        if release not in others:
+            known = ", ".join([values["release"], *others])
+            raise RuntimeInstallError(f"unknown runtime release {release!r}; one of {known}")
+        listed = others[release]
+        return ReleaseInfo(release=release, platforms=tuple(listed["platforms"]), sha256=dict(listed.get("sha256") or {}),
+                           default=False)
 
 
 def asset_name(platform: str) -> str:
@@ -194,9 +205,12 @@ def install(platform: str, runtime_dir: Path, custom_url: str = "", sha256: str 
     folder = runtime_dir / f"{info.release}-{platform}"
     if folder.exists() and not replace:
         raise RuntimeInstallError(f"{folder} is already there; pass --replace to install it again")
+    if sha256 and not info.default:
+        raise RuntimeInstallError(f"--sha256 only applies to the default release; {info.release} is installed only with the "
+                                  "SHA-256 this engine pins for it")
     runtime_dir.mkdir(parents=True, exist_ok=True)
     expected = expected_digest(info, platform, sha256, custom_url, opener, allow_unpinned)
-    archive = runtime_dir / f"{asset}{PARTIAL_SUFFIX}"
+    archive = runtime_dir / f"{info.release}-{asset}{PARTIAL_SUFFIX}"
     found = download(url, archive, opener)
     if found != expected:
         archive.unlink(missing_ok=True)
@@ -205,13 +219,16 @@ def install(platform: str, runtime_dir: Path, custom_url: str = "", sha256: str 
     shutil.rmtree(staging, ignore_errors=True)
     try:
         unpack(archive, staging)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
     finally:
         archive.unlink(missing_ok=True)
     if binary_in(staging, SERVER) is None:
         shutil.rmtree(staging, ignore_errors=True)
         raise RuntimeInstallError(f"{url} holds no {SERVER_BINARY}; nothing was installed")
     swap_in(staging, folder)
-    if os.name != "nt":
+    if info.default and os.name != "nt":
         for role in (SERVER, WORKER):
             binary = binary_in(folder, role)
             if binary:
@@ -228,10 +245,13 @@ def main(argv: list[str]) -> int:
     actions = parser.add_subparsers(dest="action", required=True)
     installing = actions.add_parser("install", help="download a runtime build from ArtyEngine's releases and point the links at it")
     installing.add_argument("--platform", required=True, help="such as linux-cuda-12.8-x64, linux-x64 or windows-cuda-12.4-x64")
+    installing.add_argument("--release", default="",
+                            help="another runtime release this engine pins, installed beside the default one without moving the "
+                                 "server and worker links (default: the default release)")
     installing.add_argument("--dir", type=Path, default=Path(DEFAULT_RUNTIME_DIR), help="the runtime folder")
     installing.add_argument("--url", default="", help="a runtime zip at another address (runtime_url in engine.json)")
-    installing.add_argument("--sha256", default="", help="the zip's SHA-256, needed with --url")
-    installing.add_argument("--config", default=None, help="engine.json to read runtime_url from")
+    installing.add_argument("--sha256", default="", help="the zip's SHA-256, needed with --url (default release only)")
+    installing.add_argument("--config", default=None, help="engine.json to read runtime_url from (default release only)")
     installing.add_argument("--replace", action="store_true", help="install again over a folder of the same release")
     installing.add_argument("--allow-unpinned", action="store_true",
                             help="take the SHA-256 the release lists when this engine pins none for the platform")
@@ -242,15 +262,19 @@ def main(argv: list[str]) -> int:
     if arguments.action == "find":
         print(json.dumps(describe_binaries(arguments.dir), indent=2))
         return 0
-    custom_url = arguments.url
-    if not custom_url and arguments.config:
-        custom_url = load_config(arguments.config).runtime_url
     try:
-        folder = install(arguments.platform, arguments.dir, custom_url, arguments.sha256, arguments.replace,
+        info = ReleaseInfo.read(release=arguments.release)
+        custom_url = arguments.url
+        if not custom_url and arguments.config and info.default:
+            custom_url = load_config(arguments.config).runtime_url
+        folder = install(arguments.platform, arguments.dir, custom_url, arguments.sha256, arguments.replace, info=info,
                          allow_unpinned=arguments.allow_unpinned)
     except (RuntimeInstallError, OSError, zipfile.BadZipFile) as error:
         print(f"runtime not installed: {error}", file=sys.stderr)
         return 1
     print(f"installed {folder}")
+    if not info.default:
+        print(f"the server and worker links still point at the default runtime; a model runs on this one when "
+              f"named_runtimes lists {folder} and its model_settings name it as runtime")
     print(json.dumps(describe_binaries(arguments.dir), indent=2))
     return 0

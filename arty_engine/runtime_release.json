@@ -21,5 +21,15 @@
     "windows-cuda-12.4-x64": "eb6c43f5da0ebc4e21ce4d35f6ba489a919f2cf57585dd26f2821ff5637fe536",
     "windows-cuda-13.4-x64": "43df59354467dcd46b93a46b3b629d106363ab457d78b3b419a7a6d64a84e407",
     "windows-vulkan-x64": "0baf8f28774b8e453de46681ec0e860c0a3a65d268646c5bf26a916ed3a72944"
+  },
+  "other_releases": {
+    "runtime-b12232-ptq": {
+      "platforms": [
+        "linux-cuda-12.8-x64"
+      ],
+      "sha256": {
+        "linux-cuda-12.8-x64": "0f2d1f3f482d0cd49306e59076fa64570e4ab831f47cda1b1c32dde188818867"
+      }
+    }
   }
 }

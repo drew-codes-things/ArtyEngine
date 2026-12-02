@@ -27,6 +27,9 @@
 | `pull_keep_free_mb` | `2048` | A pull is refused (507) before it downloads anything when it would leave less than this free on the store's disk |
 | `speculative` | `{}` | Per model: `{"draft": "<model>", "draft_max": 16, "draft_min": 0, "draft_p_min": 0.75}` or `{"spec_type": "ngram-mod", "ngram_min": 0, "ngram_max": 0}` |
 | `internal_models` | `[]` | Models kept out of `/api/tags` (such as a draft model); they still answer by name |
+| `model_aliases` | `{}` | Old names that keep answering as another installed model: `{"<old name>": "<model>"}`; hidden from lists, never chained ([names](#model-names)) |
+| `restricted_words` | `[]` | Words that mark a model as restricted (single words, most specific first): found in a pulled model's names or download name, they come first in its short name, and a model whose name or label holds one is listed with `restricted: true` ([names](#model-names)) |
+| `short_names_file` | empty | A JSON file of short names and the Hugging Face files they download from ([names](#model-names)); empty for none, and a file that is not there counts as none (one warning at start) |
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
@@ -36,13 +39,62 @@
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
 | `gpu_backend` | `auto` | `cuda`, `rocm`, `vulkan` or `cpu`; `auto` picks one at start ([how](#choosing-a-gpu-backend)) |
 | `runtimes` | `{}` | Per backend: `{"runner_binary": "<path>", "library_path": ["<folder>"]}`; a backend not listed uses `runner_binary` and `library_path` above |
+| `named_runtimes` | `{}` | Other runtimes a model can run on, by name: `{"<name>": {"runner_binary": "<absolute path or folder>", "library_path": ["<folder>"]}}`; a model picks one with `runtime` in its `model_settings` ([below](#a-second-runtime-for-some-models)) |
 | `remote_models` | `{}` | Outside OpenAI-compatible servers whose models the engine lists and forwards to ([below](#remote-models-outside-openai-compatible-servers)); never holds a key |
 
 ## The shipped config
 
 The shipped `deploy/engine.json` is Arty's setup, not these defaults: a 24576 context, models kept loaded
-(`default_keep_alive` `-1`), n-gram speculation for `qwen3:14b`, the Qwen3-0.6B draft listed as an internal model,
-no thinking leakers, and `gpu_backend` `cuda`.
+(`default_keep_alive` `-1`), the Qwen3-0.6B draft listed as an internal model,
+no thinking leakers, `gpu_backend` `cuda`, and a `short_names_file` kept next to the store (not in this repository;
+until it is there the engine starts with no short names and says so once).
+
+Before restarting the engine on a changed config, check it the way a start reads it:
+`python3 -m arty_engine --config <file> --check-config` reads the settings, the short names file and the saved model
+names, prints `config is good` or `config is not good: <why>`, and exits 0 or 1 without starting anything.
+
+## Model names
+
+A model pulled by its Hugging Face name (`hf.co/<owner>/<repo>:<quant>`) is served under a short name read from its
+file: the family, the size, `moe` and the active size for a mixture of experts, role words (`embed`, `reranker`,
+`coder`, `vision`, `thinking`), any other words, and the full quant, such as `qwen3.6-35b-moe-a3b-iq4xs`,
+`qwen3-8b-q4km` or `qwen3-0.6b-embed-q8` (a plain `_0` quant drops the `_0`). A label made from the same parts, such
+as `Qwen3.6 35B MoE A3B IQ4_XS`, comes with it in `/api/tags` and `/v1/models` (`label`).
+
+Naming fails closed. Words in the model's name, finetune, base name, repository or file name that are not plainly
+the base model (the family, size, quant, role words, numbers and build words such as `instruct`, `gguf` or `qat`)
+stay in the short name, at most three of them, and the model is listed with `restricted: true`. Words in
+`restricted_words` come first, also count when they are in the owner's name, and mark a model whose name or label holds
+them. Apps that read the flag keep such a model from ordinary accounts. `arty-engine rename <model> --restricted` or
+`--not-restricted` (or `restricted` in `/api/rename`) overrides what the names suggest.
+
+When the short name is taken, `-2`, `-3` and so on are added; an installed model is never overwritten. A pulled model
+never takes a name that the engine config names (settings, drafts, internal models, aliases) or that a deleted model
+had: those names are retired, so a new model can't inherit a deleted model's settings, roles or labels. The Hugging
+Face name stays an old name of the model: it still answers (in any letter case, and as `huggingface.co/...`), it is
+hidden from the lists, and pulling it again downloads nothing. Deleting a model drops its old names and label, so its
+Hugging Face name can be pulled again and comes back under a fresh name. A model installed under its Hugging Face name
+before names were shortened keeps that name when it is pulled again; rename it by hand. Old names, labels, restricted
+choices and retired names are kept in `model_names.json` in `state_dir`, so where a model came from stays on the machine
+and out of any config that is shared.
+
+Settings in the config (`model_settings`, `speculative` and its `draft`, `extra_args`, `thinking_leakers`,
+`internal_models`) may name a model by any of its old names; the served name wins when both are named.
+
+`arty-engine rename <model> [<new name>] [--label <label>] [--restricted | --not-restricted] [--engine <url>]` (or
+`POST /api/rename`, see [api.md](api.md#model-names)) renames a model in the engine's own store and sets or clears its
+label; the name it had keeps answering. A label is at most 200 characters, and line breaks and other control characters
+become spaces. A new name can't be a remote name, and only a rename run on the engine's own
+machine may take a name the config names (it then gets that name's settings, and `internal_models` hides it). A rename never touches the config:
+settings that still name the old name, drafts included, are listed in the answer, to be moved by hand.
+
+`model_aliases` in the config names old names by hand, such as names other programs saved before a rename. A config
+alias wins over one the engine recorded. An alias can't name a remote model, itself, or another alias.
+
+`short_names_file` lists short names to pull without a source, each with the Hugging Face file it comes from and its
+sha256: `{"qwen3-8b-q4km": {"source": "hf.co/<owner>/<repo>:<quant>", "model_sha256": "<64 hex>",
+"projector_sha256": "<64 hex, only with a projector>"}}`. A short name pulled this way keeps its name. The engine
+ships no such file.
 
 ## Choosing a GPU backend
 
@@ -56,6 +108,48 @@ otherwise `cpu`. The engine logs its choice, the reason and the card's free memo
 devices hidden: `CUDA_VISIBLE_DEVICES` empty for `cuda`, `ROCR_VISIBLE_DEVICES` empty for `rocm` (an empty
 `HIP_VISIBLE_DEVICES` hides nothing), nothing more for `vulkan`. With `cpu` every request runs that way, with both
 variables empty.
+
+## A second runtime for some models
+
+Every model runs on the default runtime (`runner_binary`, or the backend's entry in `runtimes`) unless its
+`model_settings` name another one. A second runtime is useful for a model in a format the default runtime cannot
+read yet, such as the PTQ1_0 models that need `runtime-b12232-ptq`. Install it beside the default one
+([install.md](install.md#a-second-runtime-beside-the-default-one)), give it a name, and name it for the models that
+need it:
+
+```json
+"named_runtimes": {
+  "ptq": {"runner_binary": "/srv/ai/arty-engine/runtime/runtime-b12232-ptq-linux-cuda-12.8-x64"}
+},
+"model_settings": {
+  "example-model:ptq1_0": {"runtime": "ptq"}
+}
+```
+
+- `runner_binary` names the release folder the runtime was unpacked into, or the binary inside it. It must be an
+  absolute path to a release folder inside the runtime folder (the folder that holds the default `runner_binary`,
+  where `runtime install` puts every runtime), or to a file inside such a folder, also after links are followed. It
+  can't be the runtime folder itself or the default runtime's server, and a binary it names must be executable. A
+  path that breaks one of these rules stops the engine at start, with a message that names the entry and says to fix
+  it or to remove it from engine.json together with every model setting that names it. A release folder that is not
+  installed yet, or whose server is missing or not executable, does not stop the engine: only that runtime's models
+  are refused when they load.
+- `library_path` is optional; without it the second runtime gets the same library folders as the default one (the
+  CUDA libraries, on an NVIDIA card). The second runtime's own folder always comes first, so its own libraries win.
+- `default` is the name of the default runtime and can't be used for another one. `"runtime": "default"` is the
+  same as naming no runtime. A `runtime` that `named_runtimes` does not list stops the engine at start.
+- When the second runtime is not installed where its entry says, a request for one of its models fails with a message
+  naming the runtime; the engine log names the path it looked at. The engine never falls back to the default runtime
+  for such a model, and nothing is unloaded to make room for it. The other models are not affected.
+- A model on a second runtime never uses RPC workers, because the workers run the default runtime; `"rpc": "always"`
+  together with a second runtime stops the engine at start.
+- Everything else about the model (VRAM budget, context, `extra_args`, speculation, layer placement) works as it does
+  on the default runtime. Only one model holds the card at a time when it needs the whole budget, whichever runtime
+  it runs on.
+- `/api/ps` and `/api/status` show `runtime` (`default` or the name) and `runtime_release` for each loaded model.
+
+Older engines do not know `named_runtimes` or the `runtime` setting and refuse to start with either in engine.json.
+To go back to an older engine, take both out of engine.json first, then put the older code back.
 
 ## Remote models (outside OpenAI-compatible servers)
 

@@ -10,6 +10,7 @@ from arty_engine.scrub import scrub, start_scrubbed_log
 
 LIBRARY = "ll" + "ama"
 CORE = "gg" + "ml"
+MAKER = f"meta-{LIBRARY}"
 FULL_DEVICE = Path("/dev/full")
 DRAIN_SECONDS = 10
 LINES_WRITTEN = 4000
@@ -33,7 +34,7 @@ def test_bare_runtime_words_are_rewritten(line, expected):
 
 @pytest.mark.parametrize("text", [
     "Llama 3.1 8B", f"{LIBRARY}3.2", f"{LIBRARY} 3", f"{LIBRARY}-3.1-instruct", "TinyLlama", f"code{LIBRARY}",
-    f"hf.co/meta-{LIBRARY}/Llama-3.1-8B", f"pull https://huggingface.co/meta-{LIBRARY}/Llama-3.2-1B first",
+    f"hf.co/{MAKER}/Llama-3.1-8B", f"pull https://huggingface.co/{MAKER}/Llama-3.2-1B first",
     f"{LIBRARY}-guard3:8b", f"{LIBRARY}-guard:latest", f"{LIBRARY}:latest", f"{LIBRARY}:8b", f"{LIBRARY}_3_instruct",
     f"general.architecture str = {LIBRARY}", f'"general.architecture": "{LIBRARY}"', f"tokenizer.{CORE}.model str = {LIBRARY}",
     f"bad special token: 'tokenizer.{CORE}.padding_token_id'", f"{CORE} backend",

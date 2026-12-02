@@ -452,7 +452,7 @@ class CompatRoutes:
 
     def v1_models(self):
         models = self.engine.listed_models() + self.engine.remotes.models()
-        self._send_json(200, {"object": "list", "data": [model_entry(model) for model in models]})
+        self._send_json(200, {"object": "list", "data": [{**model_entry(model), **self.engine.naming_of(model)} for model in models]})
 
     def v1_model(self):
         name = unquote(urlsplit(self.path).path[len(f"{OPENAI_PREFIX}models/"):])

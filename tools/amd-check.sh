@@ -11,9 +11,9 @@ ROCM_WHEEL_INDEX=https://stable.repo.amd.com/rocm/whl-next/
 ROCM_WHEEL_VERSION=10.0.0
 ROCM_LIBRARY_FILES="libamdhip64.so.7 libhipblas.so.3 librocblas.so.5"
 ROCM_BUILD_TARGETS="gfx908 gfx90a gfx942 gfx950 gfx1010 gfx1011 gfx1012 gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036 gfx1100 gfx1101 gfx1102 gfx1103 gfx1150 gfx1151 gfx1152 gfx1200 gfx1201"
-CHAT_MODEL=hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0
-EMBED_MODEL=nomic-embed-text
-VISION_MODEL=hf.co/Qwen/Qwen3-VL-2B-Instruct-GGUF:Q4_K_M
+CHAT_MODEL=${AMD_CHECK_CHAT_MODEL:-}
+EMBED_MODEL=${AMD_CHECK_EMBED_MODEL:-}
+VISION_MODEL=${AMD_CHECK_VISION_MODEL:-}
 DRM=${AMD_CHECK_DRM:-/sys/class/drm}
 DEV=${AMD_CHECK_DEV:-/dev}
 KFD=${AMD_CHECK_KFD:-/sys/class/kfd/kfd/topology/nodes}
@@ -62,6 +62,7 @@ usage: $0 [--dry-run] [--backend rocm|vulkan] [--stop-after detect|download|conf
   --keep             keep the temporary folder (runtime, models, logs) for a look afterwards
   --no-rocm-wheels   do not install AMD's ROCm $ROCM_WHEEL_VERSION libraries when the system lacks them
   --allow-unpinned   run a runtime this kit pins no digest for, trusting the release listing alone
+The models come from AMD_CHECK_CHAT_MODEL, AMD_CHECK_EMBED_MODEL and AMD_CHECK_VISION_MODEL (hf.co/<owner>/<repo>:<quant>).
 EOF
   exit $EXIT_USAGE
 }
@@ -84,6 +85,11 @@ parse_arguments() {
   done
   case "$BACKEND" in "" | rocm | vulkan) ;; *) echo "--backend must be rocm or vulkan" >&2; usage ;; esac
   case " $STEP_ORDER " in *" $STOP_AFTER "*) ;; *) [ -z "$STOP_AFTER" ] || { echo "--stop-after must be one of: $STEP_ORDER" >&2; usage; } ;; esac
+  [ -n "$CHAT_MODEL" ] && [ -n "$EMBED_MODEL" ] && [ -n "$VISION_MODEL" ] || {
+    echo "set AMD_CHECK_CHAT_MODEL, AMD_CHECK_EMBED_MODEL and AMD_CHECK_VISION_MODEL to the models to pull, each as" \
+      "hf.co/<owner>/<repo>:<quant>: a small chat model, an embedding model with 768 numbers and a vision model" >&2
+    usage
+  }
 }
 
 asset_url() {

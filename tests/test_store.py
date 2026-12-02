@@ -86,9 +86,9 @@ def test_bad_names_are_refused(store, name):
 
 
 def test_hugging_face_names_keep_their_case():
-    parsed = parse_name("hf.co/Unsloth/Qwen3-0.6B-GGUF:Q8_0")
-    assert (parsed.host, parsed.namespace, parsed.model, parsed.tag) == ("hf.co", "Unsloth", "Qwen3-0.6B-GGUF", "Q8_0")
-    assert parsed.display == "hf.co/Unsloth/Qwen3-0.6B-GGUF:Q8_0"
+    parsed = parse_name("hf.co/Someone/Qwen3-0.6B-GGUF:Q8_0")
+    assert (parsed.host, parsed.namespace, parsed.model, parsed.tag) == ("hf.co", "Someone", "Qwen3-0.6B-GGUF", "Q8_0")
+    assert parsed.display == "hf.co/Someone/Qwen3-0.6B-GGUF:Q8_0"
 
 
 @pytest.mark.parametrize("name", ["example.com/../..:probe", "library/..:14b", "qwen3:..", "./qwen3:14b", "a/./b:c"])

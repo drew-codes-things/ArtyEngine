@@ -49,6 +49,32 @@ tables with [lief](https://lief.re) (`pip install 'arty-engine[packaging]'`, nee
 Windows archive without a LICENSE file gets the MIT text from THIRD_PARTY_NOTICES, and the OpenMP runtime ships with
 its own licence file.
 
+### A second runtime beside the default one
+
+Besides the default release, the engine pins `runtime-b12232-ptq`, a runtime build that also reads the PTQ1_0
+weight format (Linux, CUDA 12.8 only). Its zip carries its licence files next to the binaries, like the default
+release's. Install it with `--release`:
+
+```bash
+sudo python3 -m arty_engine runtime install --release runtime-b12232-ptq --platform linux-cuda-12.8-x64
+```
+
+It goes into `/srv/ai/arty-engine/runtime/runtime-b12232-ptq-linux-cuda-12.8-x64/`, beside the default runtime. The
+`server` and `worker` links are left alone, so every model keeps running on the default runtime until its
+`model_settings` name the second one ([Configuration](configuration.md#a-second-runtime-for-some-models)).
+The command downloads the zip from the `runtime-b12232-ptq` release of this repository, so it works once that release
+is published. `--url` with a local copy of the zip (`file:///path/to/arty-runtime-linux-cuda-12.8-x64.zip`) installs
+it before then. Either way the zip is checked against the SHA-256 this engine pins for that release: `--sha256` only
+applies to the default release, and `runtime_url` from `--config` is only used for the default release. `--replace`
+installs it again over the same folder.
+
+`tools/package_runtime.py --release runtime-b12232-ptq` builds that zip from the build archive and writes it to
+`<out>/runtime-b12232-ptq/`, so it never replaces the default release's zip or its `SHA256SUMS` line. A release other
+than the default one needs `--notices <file>`: the notices file shipped in its zip as `THIRD_PARTY_NOTICES`, which must
+name the release. `--extra-licence <file>` (once per file) ships a licence file the build's code needs beside the
+runtime's own `LICENSE`, under the file's own name, which must start with `LICENSE-`, must be unique, and must be
+named in the notices file.
+
 Then write the config the service reads, starting from the shipped one:
 
 ```bash

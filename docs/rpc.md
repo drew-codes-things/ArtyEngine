@@ -11,7 +11,7 @@ engine lists its workers in `engine.json` and decides per model whether to use t
   {"address": "192.0.2.196:50052", "label": "pc-1060", "memory_mb": 5800}
 ],
 "model_settings": {
-  "hf.co/unsloth/Qwen3.6-35B-A3B-GGUF:UD-IQ4_XS": {"rpc": "always", "rpc_when_down": "fail"}
+  "qwen3.6-35b-moe-a3b-iq4xs:latest": {"rpc": "always", "rpc_when_down": "fail"}
 }
 ```
 

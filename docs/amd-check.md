@@ -79,7 +79,7 @@ AMD GPU was found, 64 a wrong option, 130 interrupted.
 | `devices` | asks the runtime which devices it sees | it lists a `ROCm0` device, or a `Vulkan0` device that is AMD's (an Intel or other Vulkan device alone fails), so models run on the card |
 | `config` | writes an engine config on a free 127.0.0.1 port with `gpu_backend` and `runtimes` set | |
 | `start` | starts the engine from this checkout | it answers, and its start line names the backend and the card's free memory with its source (`amd-smi`, `rocm-smi` or `sysfs`); memory it can't read fails the step |
-| `pull-chat`, `pull-embed`, `pull-vision` | pulls `hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0`, `nomic-embed-text` and `hf.co/Qwen/Qwen3-VL-2B-Instruct-GGUF:Q4_K_M` through the engine | the pull succeeds |
+| `pull-chat`, `pull-embed`, `pull-vision` | pulls the models named in `AMD_CHECK_CHAT_MODEL`, `AMD_CHECK_EMBED_MODEL` and `AMD_CHECK_VISION_MODEL` (each `hf.co/<owner>/<repo>:<quant>`) through the engine | the pull succeeds |
 | `chat`, `chat-cpu-only` | asks for the capital of France, on the card and with `num_gpu: 0` | the answer says Paris |
 | `embed` | embeds a sentence | 768 numbers come back |
 | `picture` | sends a generated picture of the text ROCK 42 | the answer holds the words ROCK and 42, whatever the punctuation |

@@ -21,7 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "amd-check.sh"
 KIT_FILES = [SCRIPT, REPO / "tools" / "amd_check_steps.py", REPO / "docs" / "amd-check.md"]
 SCRIPT_TIMEOUT_SECONDS = 120
-EXIT_FAILED, EXIT_NO_AMD = 1, 2
+EXIT_FAILED, EXIT_NO_AMD, EXIT_USAGE = 1, 2, 64
 AMD_PCI = "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [1002:744c]"
 INTEL_PCI = "00:02.0 VGA compatible controller [0300]: Intel Corporation TigerLake-LP GT2 [8086:9a49]"
 ROCM_DEVICES = "Available devices:\n  ROCm0: Fake Radeon (16368 MiB, 16000 MiB free)"
@@ -96,6 +96,12 @@ def program(folder: Path, name: str, text: str) -> None:
     path.chmod(0o755)
 
 
+CHAT_MODEL = "hf.co/Someone/Tiny-Chat-GGUF:Q8_0"
+EMBED_MODEL = "hf.co/Someone/Tiny-Embed-GGUF:F16"
+VISION_MODEL = "hf.co/Someone/Tiny-VL-GGUF:Q4_K_M"
+KIT_MODELS = {"AMD_CHECK_CHAT_MODEL": CHAT_MODEL, "AMD_CHECK_EMBED_MODEL": EMBED_MODEL, "AMD_CHECK_VISION_MODEL": VISION_MODEL}
+
+
 class Rig:
     def __init__(self, root: Path):
         self.root = root
@@ -105,7 +111,8 @@ class Rig:
         self.report = root / "report.txt"
         self.environment = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_ROOT": str(root),
                             "AMD_CHECK_DRM": str(root / "sys" / "class" / "drm"), "AMD_CHECK_DEV": str(root / "dev"),
-                            "AMD_CHECK_KFD": str(root / "kfd"), "TMPDIR": str(root / "tmp"), "FAKE_DEVICES": ROCM_DEVICES}
+                            "AMD_CHECK_KFD": str(root / "kfd"), "TMPDIR": str(root / "tmp"), "FAKE_DEVICES": ROCM_DEVICES,
+                            **KIT_MODELS}
         self.runtime_digest = self.build_runtime()
         self.environment["AMD_CHECK_RUNTIME_SHA256"] = self.runtime_digest
         self.environment.pop("HSA_OVERRIDE_GFX_VERSION", None)
@@ -234,7 +241,16 @@ def test_a_dry_run_prints_the_plan_and_touches_nothing(rig):
     finished = rig.run("--dry-run")
     assert finished.returncode == 0, finished.stderr
     assert "1. detect the GPU" in finished.stdout and "9. stop the engine" in finished.stdout
-    assert ROCM_KIND in finished.stdout and "Qwen3-VL-2B" in finished.stdout
+    assert ROCM_KIND in finished.stdout and VISION_MODEL in finished.stdout
+    assert rig.curl_calls() == [] and not rig.report.exists() and rig.leftover_work() == []
+
+
+@pytest.mark.parametrize("missing", sorted(KIT_MODELS))
+def test_the_kit_names_no_model_of_its_own_and_asks_for_all_three(rig, missing):
+    rig.environment.pop(missing)
+    finished = rig.run("--dry-run")
+    assert finished.returncode == EXIT_USAGE
+    assert "AMD_CHECK_CHAT_MODEL, AMD_CHECK_EMBED_MODEL and AMD_CHECK_VISION_MODEL" in finished.stderr
     assert rig.curl_calls() == [] and not rig.report.exists() and rig.leftover_work() == []
 
 
@@ -579,7 +595,7 @@ def test_the_model_checks_against_a_running_engine(rig, fake_engine):
     assert result_line(rig).startswith("result: INCOMPLETE (not checked: GPU offload")
     posts = [body for method, path, body in engine.requests if method == "POST"]
     assert [body["model"] for body in posts if "messages" not in body and "input" not in body] == [
-        "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0", "nomic-embed-text", "hf.co/Qwen/Qwen3-VL-2B-Instruct-GGUF:Q4_K_M"]
+        CHAT_MODEL, EMBED_MODEL, VISION_MODEL]
     chats = [body for body in posts if "messages" in body]
     assert [body["options"].get("num_gpu") for body in chats[:2]] == [None, 0]
     image = base64.b64decode(chats[2]["messages"][0]["images"][0])
@@ -592,7 +608,7 @@ def test_a_wrong_answer_fails_its_check_and_the_rest_still_run(rig, fake_engine)
     finished = rig.run("--engine-url", fake_engine(chat_answer="London.").url)
     assert finished.returncode == EXIT_FAILED
     steps = rig.steps()
-    assert steps["chat"].startswith("FAIL hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0 answered 'London.'")
+    assert steps["chat"].startswith(f"FAIL {CHAT_MODEL} answered 'London.'")
     assert steps["embed"].startswith("PASS") and steps["picture"].startswith("PASS")
 
 

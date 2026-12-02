@@ -323,16 +323,21 @@ def test_an_installed_short_name_is_not_downloaded_again(tmp_path, fake_hf):
     assert fake_hf["ranges"] == [] and manifest.read_bytes() == before and updates[-1] == {"status": "success"}
 
 
-def test_the_shipped_short_names_point_at_hugging_face_and_cover_what_arty_pulls():
-    names = pull.load_short_names()
-    assert {"qwen3:14b", "qwen2.5vl:7b", "nomic-embed-text:latest"} <= set(names)
-    assert "mimo-v2.6:9b" not in names
-    assert not [short for short in names if short.startswith("trial-") or "-abl" in short]
-    for short, entry in names.items():
-        assert parse_name(short).host == "local" and parse_name(entry.source).host in pull.HF_HOSTS
-        assert parse_name(entry.source).tag != "latest"
-        assert len(entry.model_sha256) == 64 and int(entry.model_sha256, 16) >= 0
-    assert all(len(names[name].projector_sha256 or "") == 64 for name in ("qwen2.5vl:7b",))
+def test_the_engine_ships_no_download_mapping_and_reads_one_named_in_its_config(tmp_path):
+    assert not list((pull.Path(pull.__file__).parent).glob("*short_names*"))
+    listed = tmp_path / "short-names.json"
+    listed.write_text(json.dumps({"tiny:1": {"source": "hf.co/Someone/Tiny-GGUF:Q8_0", "model_sha256": "1" * 64}}))
+    running = RunningEngine(tmp_path, {}, short_names_file=str(listed))
+    try:
+        assert running.engine.puller.short_names == {"tiny:1": pull.ShortName("hf.co/Someone/Tiny-GGUF:Q8_0", "1" * 64)}
+    finally:
+        running.close()
+    plain = RunningEngine(tmp_path / "plain", {})
+    try:
+        status, body = error_of(lambda: http_json(f"{plain.url}/api/pull", {"model": "tiny:1", "stream": False}))
+        assert status == 400 and "short names (none)" in body["error"]
+    finally:
+        plain.close()
 
 
 def test_a_short_name_list_pointing_elsewhere_is_refused(tmp_path):
@@ -833,11 +838,12 @@ def test_a_loaded_model_whose_file_was_damaged_still_pulls_to_success(engine, fa
     name = "hf.co/Someone/Tiny-GGUF:Q8_0"
     http_json(f"{engine.url}/api/pull", {"model": name, "stream": False})
     http_json(f"{engine.url}/api/generate", {"model": name})
-    LOADED_FILE_DAMAGE[damage](engine.engine.store.get(name).model_path)
+    served = engine.engine.model(name).name
+    LOADED_FILE_DAMAGE[damage](engine.engine.model(name).model_path)
     caplog.set_level("WARNING")
     status, lines = pull_answer_of(engine, {"model": name, "stream": False})
     assert (status, lines[-1]) == (200, {"status": "success"})
-    assert f"pulled {name}, but its record could not be read to update the loaded copy" in caplog.text
+    assert f"pulled {served}, but its record could not be read to update the loaded copy" in caplog.text
     assert "/api/pull failed" not in caplog.text
 
 

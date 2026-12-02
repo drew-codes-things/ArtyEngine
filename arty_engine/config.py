@@ -1,9 +1,11 @@
 import json
 import os
+import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
-from .model_settings import check_model_settings
+from .aliases import alias_targets
+from .model_settings import RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings
 from .remote import check_remote_models
 from .rpc import RpcWorker, parse_workers
 from .store import parse_name
@@ -13,6 +15,8 @@ AUTO_BACKEND = "auto"
 RUNTIME_BACKENDS = ("cuda", "rocm", "vulkan", "cpu")
 GPU_BACKENDS = (AUTO_BACKEND, *RUNTIME_BACKENDS)
 RUNTIME_SETTINGS = ("runner_binary", "library_path")
+DEFAULT_RUNTIME_NAME = "default"
+RELEASE_FOLDER_DEPTH = 2
 
 
 @dataclass
@@ -76,16 +80,35 @@ class Config:
     rpc_workers: list = field(default_factory=list)
     model_settings: dict = field(default_factory=dict)
     runtime_url: str = ""
+    named_runtimes: dict = field(default_factory=dict)
+    model_aliases: dict = field(default_factory=dict)
+    short_names_file: str = ""
+    restricted_words: list = field(default_factory=list)
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
+        check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
+        alias_targets(self.model_aliases)
+        if not isinstance(self.short_names_file, str):
+            raise ValueError("short_names_file must be the path of a short names list, or empty for none")
+        if not isinstance(self.restricted_words, list) or not all(is_single_word(word) for word in self.restricted_words):
+            raise ValueError("restricted_words must be a list of single words (letters, digits and -), most specific first")
         workers = parse_workers(self.rpc_workers)
         check_model_settings(self.model_settings, {name for worker in workers for name in (worker.label, worker.address)})
+        check_runtime_choices(self.model_settings, self.named_runtimes)
         if not isinstance(self.runtime_url, str) or (self.runtime_url and not self.runtime_url.startswith(("https://", "http://"))):
             raise ValueError("runtime_url must be empty or an http(s) address of a runtime zip")
         if not isinstance(self.thinking_leakers, list) or not all(isinstance(name, str) for name in self.thinking_leakers):
             raise ValueError("thinking_leakers must be a list of model names")
+
+    @property
+    def runtime_folder(self) -> Path:
+        return Path(os.path.realpath(Path(self.runner_binary).parent))
+
+    @property
+    def default_server(self) -> Path:
+        return Path(os.path.realpath(self.runner_binary))
 
     @property
     def roots(self) -> list[Path]:
@@ -95,15 +118,23 @@ class Config:
     def workers(self) -> list[RpcWorker]:
         return parse_workers(self.rpc_workers)
 
-    def settings_for(self, model_name: str) -> dict:
-        wanted = parse_name(model_name).display
-        for name, settings in self.model_settings.items():
-            if parse_name(name).display == wanted:
-                return dict(settings or {})
-        return {}
+    def settings_for(self, model_name: str, resolve=None) -> dict:
+        return dict(configured_for(self.model_settings, model_name, resolve) or {})
 
-    def speculative_for(self, model_name: str) -> SpeculativeSettings:
-        settings = self.speculative.get(model_name)
+    def extra_args_for(self, model_name: str, resolve=None) -> list:
+        return list(configured_for(self.extra_args, model_name, resolve) or [])
+
+    def named_models(self) -> set[str]:
+        named = [*self.model_settings, *self.speculative, *self.extra_args, *self.internal_models, *self.thinking_leakers,
+                 *self.model_aliases, *self.alias_targets().values()]
+        named += [settings.get("draft", "") for settings in self.speculative.values() if isinstance(settings, dict)]
+        return {display for display in (display_or_empty(name) for name in named) if display}
+
+    def alias_targets(self) -> dict[str, str]:
+        return alias_targets(self.model_aliases)
+
+    def speculative_for(self, model_name: str, resolve=None) -> SpeculativeSettings:
+        settings = configured_for(self.speculative, model_name, resolve)
         if not settings:
             return SpeculativeSettings()
         known = {item.name for item in fields(SpeculativeSettings)}
@@ -114,6 +145,32 @@ class Config:
         if not listed:
             return Runtime(runner_binary=self.runner_binary, library_path=list(self.library_path))
         return Runtime(runner_binary=listed["runner_binary"], library_path=list(listed.get("library_path", [])))
+
+    def named_runtime(self, name: str, backend_libraries: list) -> Runtime:
+        listed = self.named_runtimes[name]
+        return Runtime(runner_binary=listed["runner_binary"], library_path=list(listed.get("library_path", backend_libraries)))
+
+
+def display_or_empty(name) -> str:
+    try:
+        return parse_name(name).display if isinstance(name, str) and name else ""
+    except (ValueError, LookupError):
+        return ""
+
+
+def configured_for(mapping: dict, model_name: str, resolve=None):
+    wanted = display_or_empty(model_name)
+    exact = next((key for key in mapping if display_or_empty(key) == wanted), None)
+    if exact is None and resolve is not None:
+        exact = next((key for key in mapping if resolve(key) == wanted), None)
+    return mapping.get(exact) if exact is not None else None
+
+
+SINGLE_WORD = re.compile(r"[a-z0-9][a-z0-9-]*", re.I)
+
+
+def is_single_word(word) -> bool:
+    return isinstance(word, str) and bool(SINGLE_WORD.fullmatch(word))
 
 
 def check_gpu_settings(backend, runtimes) -> None:
@@ -128,16 +185,78 @@ def check_gpu_settings(backend, runtimes) -> None:
 def check_runtime(name, settings) -> None:
     if name not in RUNTIME_BACKENDS:
         raise ValueError(f"runtimes: {name!r} is not a backend ({', '.join(RUNTIME_BACKENDS)})")
+    check_runtime_settings(f"runtimes.{name}", settings)
+
+
+def check_runtime_settings(label: str, settings) -> None:
     if not isinstance(settings, dict):
-        raise ValueError(f"runtimes.{name} must be an object with runner_binary and library_path")
+        raise ValueError(f"{label} must be an object with runner_binary and library_path")
     unknown = sorted(set(settings) - set(RUNTIME_SETTINGS))
     if unknown:
-        raise ValueError(f"runtimes.{name}: unknown settings {', '.join(unknown)}")
+        raise ValueError(f"{label}: unknown settings {', '.join(unknown)}")
     if not isinstance(settings.get("runner_binary"), str) or not settings["runner_binary"]:
-        raise ValueError(f"runtimes.{name} needs runner_binary, the path of that build's model server")
+        raise ValueError(f"{label} needs runner_binary, the path of that build's model server or its folder")
     folders = settings.get("library_path", [])
     if not isinstance(folders, list) or not all(isinstance(folder, str) for folder in folders):
-        raise ValueError(f"runtimes.{name}.library_path must be a list of folders")
+        raise ValueError(f"{label}.library_path must be a list of folders")
+
+
+def check_named_runtimes(runtimes, runtime_folder: Path, default_server: Path) -> None:
+    if not isinstance(runtimes, dict):
+        raise ValueError("named_runtimes must be an object of runtime name to runtime settings")
+    for name, settings in runtimes.items():
+        if not name.strip():
+            raise ValueError("named_runtimes: a runtime needs a name")
+        if name == DEFAULT_RUNTIME_NAME:
+            raise ValueError(f"named_runtimes: {DEFAULT_RUNTIME_NAME} is the name of the runtime models use when they name "
+                             "none; give this one another name")
+        check_runtime_settings(f"named_runtimes.{name}", settings)
+        problem = named_runtime_place_problem(Path(settings["runner_binary"]), runtime_folder, default_server)
+        if problem:
+            raise ValueError(broken_named_runtime(name, problem))
+
+
+def depth_below(path: Path, folder: Path) -> int:
+    if folder not in path.parents:
+        return 0
+    return len(path.relative_to(folder).parts)
+
+
+def named_runtime_place_problem(path: Path, runtime_folder: Path, default_server: Path) -> str:
+    if not path.is_absolute():
+        return "must be an absolute path"
+    real = Path(os.path.realpath(path))
+    depth = depth_below(real, runtime_folder)
+    if real == default_server:
+        return "names the default runtime's server; it must name a release folder or a file inside one"
+    if real == runtime_folder or (depth < RELEASE_FOLDER_DEPTH and real.is_file()):
+        return f"must name a release folder or a file inside one, in the runtime folder {runtime_folder}"
+    if depth == 0:
+        return (f"must be inside the runtime folder {runtime_folder} (the folder that holds runner_binary), where runtime "
+                "install puts runtimes")
+    if real.is_file() and not os.access(real, os.X_OK):
+        return "is not executable"
+    return ""
+
+
+def broken_named_runtime(name: str, problem: str) -> str:
+    return (f"named_runtimes.{name}.runner_binary {problem}; the engine does not start while this entry is broken: fix its "
+            f"runner_binary, or remove named_runtimes.{name} from engine.json together with every \"{RUNTIME_CHOICE}\": "
+            f"\"{name}\" in model_settings")
+
+
+def check_runtime_choices(model_settings: dict, runtimes: dict) -> None:
+    for model, settings in model_settings.items():
+        settings = settings or {}
+        chosen = settings.get(RUNTIME_CHOICE)
+        if chosen is None or chosen == DEFAULT_RUNTIME_NAME:
+            continue
+        if chosen not in runtimes:
+            raise ValueError(f"model_settings.{model}.{RUNTIME_CHOICE} names {chosen}, which named_runtimes does not list "
+                             f"(use {DEFAULT_RUNTIME_NAME} for the default runtime)")
+        if settings.get("rpc") == RPC_ALWAYS:
+            raise ValueError(f"model_settings.{model}: rpc always cannot be used with runtime {chosen}, because rpc "
+                             "workers run the default runtime")
 
 
 def load_config(path: str | None = None) -> Config:

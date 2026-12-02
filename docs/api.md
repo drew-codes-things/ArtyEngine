@@ -5,17 +5,18 @@
 | `GET /`, `HEAD /` | Answers that the engine is running |
 | `GET /api/version` | The engine's own version |
 | `GET /api/tags` | Every model in the store and in `model_roots`, minus `internal_models`, then the `remote/` models of `remote_models` |
-| `GET /api/ps` | Loaded models, their context and VRAM |
+| `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`) |
 | `POST /api/show` | Details, parameters, template, capabilities, model info, and `runnable` |
 | `POST /api/chat` | Streamed or not; tools; `think` (true, false, unset, a level); `format` (`"json"`, a schema); images; `keep_alive`; sampling; `num_ctx`; `num_gpu`; `truncate` ([below](#chats-longer-than-the-context)); `_debug_render_only` |
 | `POST /api/generate` | Prompts, streamed and not; an empty prompt loads a model, and with `keep_alive: 0` unloads it; `raw` prompts, with a `format` too; `suffix` fills in the middle |
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
-| `POST /api/pull` | Hugging Face names (`hf.co/<owner>/<repo>:<quant>`) and the short names in `arty_engine/short_names.json`, or a short name with its own `source`, with progress; one pull at a time (more below) |
+| `POST /api/pull` | Hugging Face names (`hf.co/<owner>/<repo>:<quant>`), served under a short name read from the file, and the short names in the config's `short_names_file`, or a short name with its own `source`, with progress; one pull at a time (more below) |
+| `POST /api/rename` | A new name or label for a model in the engine's own store; the old name keeps answering ([below](#model-names)) |
 | `POST /api/create` | A model made from an installed model, a sent blob or sent files, with a recipe ([below](#making-models)) |
 | `POST /api/copy` | A second name for a model |
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
-| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer ([rpc.md](rpc.md)) |
+| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)) |
 | `GET /v1/models`, `GET /v1/models/<name>` | The models, the OpenAI way |
 | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` | Passed to the model's runtime with the model's own parameters as defaults; streamed as server-sent events; remote models answer chats |
 | `POST /v1/rerank`, `POST /rerank` | Reranking with a reranking model (pooling type rank) |
@@ -111,7 +112,7 @@ mismatch inside the stream.
 
 A pull can also name its own source: `{"model": "qwen2.5vl:7b", "source": "hf.co/<owner>/<repo>:Q4_K_M"}` fetches that
 repository and quant and installs it under the short name given, and the manifest records the source. Without `source`
-the short names in `arty_engine/short_names.json` decide, as above. Pulling a name already installed from the same
+the short names in the config's `short_names_file` decide, as above. Pulling a name already installed from the same
 source downloads nothing; `hf.co` and `huggingface.co` are the same host, and the owner, repository and quant are
 compared without regard to case. From a different source the new files are downloaded and checked first, and only then
 does the new manifest replace the old one, and the old copy is unloaded. A replace keeps only the new weights: the old
@@ -131,6 +132,25 @@ model's recorded source (`name` and `revision`) when it has one. Projector rules
 apply as for any pull, and a source that matches a short name's catalogue entry, in any of the spellings above, keeps
 its sha256 pins. `source` must be a Hugging Face name (400 otherwise), only a short name or that same Hugging Face
 name can take it (400), and an internal model's name answers 409.
+
+## Model names
+
+A pull of `hf.co/<owner>/<repo>:<quant>` ends by moving the model to a short name read from its file (see
+[configuration.md](configuration.md#model-names)); the stream says `serving <pulled name> as <short name> (<label>);
+<pulled name> still answers` before `success`. Every endpoint that takes a model name accepts the old name; lists
+show only the short one, `/api/tags` and `/v1/models` with its `label` and, for a restricted model, `"restricted": true`,
+and `GET /v1/models/<old name>` answers with the short name as `id`. Delete, copy and create refuse an old name (409)
+instead of writing under it. Deleting a model drops its old names and retires its name.
+
+`POST /api/rename` takes `{"model": "<name>", "new_name": "<short name>", "label": "<label>", "restricted": true}`;
+`new_name`, `label` and `restricted` are optional. A call without `label` keeps the label, an empty `label` goes back
+to the one read from the file, and a label over 200 characters answers 400. The answer is
+`{"status": "success", "model", "label", "restricted", "old_names", "config_still_names"}`. A name that is taken
+answers 409 and nothing is overwritten; a remote name answers 400. A rename may take a name the config
+names (`internal_models`, `model_settings`, `extra_args`, `speculative`, `thinking_leakers`), and the model then gets
+those settings (a name in `internal_models` hides it from the lists), but only when the request comes from the engine's
+own machine (a loopback address); from anywhere else such a name answers 403. A model read in place from `model_roots`
+answers 405; a rename during a pull answers 409.
 
 ## Chats longer than the context
 

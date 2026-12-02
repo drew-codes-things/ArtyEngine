@@ -1,4 +1,5 @@
 import argparse
+import ipaddress
 import itertools
 import json
 import logging
@@ -9,6 +10,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import os
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
@@ -23,10 +25,12 @@ from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import Config, load_config
 from .gguf import GgufError
-from .pull import HF_NAME_FORM, Puller, PullError
+from .names import NameBook, NameTaken, cleaned_label, new_local_name
+from .naming import derive_model_name, names_a_restricted_word
+from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .scrub import scrub
-from .store import ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
+from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
 
 log = logging.getLogger("arty-engine")
 
@@ -39,7 +43,7 @@ FAR_FUTURE = "2318-08-18T00:00:00Z"
 BLOBS_PREFIX = "/api/blobs/"
 NOT_IMPLEMENTED = 501
 ATTEMPTS_WHEN_A_RUNNER_DIES = 2
-ENGINE_RELEASE_FOLDER = re.compile(r"runtime-[A-Za-z0-9.]+-(?:linux|windows)-[A-Za-z0-9.-]+")
+ENGINE_RELEASE_FOLDER = re.compile(r"runtime-[A-Za-z0-9.]+(?:-[A-Za-z0-9.]+)*?-(?:linux|windows)-[A-Za-z0-9.-]+")
 EXTERNAL_RUNTIME = "external"
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 
@@ -93,8 +97,12 @@ class Engine:
         self.pool = pool or RunnerPool(config, self.store, backend=backend)
         self.trainer = TrainerClient(config.trainer_url)
         self.keep_free_bytes = config.pull_keep_free_mb * gpu.MIB
-        self.puller = Puller(config.roots[0], config.pull_rate_bytes, store=self.store, keep_free_bytes=self.keep_free_bytes,
-                             engine_listen=config.listen)
+        short_names = read_short_names(config.short_names_file)
+        self.puller = Puller(config.roots[0], config.pull_rate_bytes, short_names=short_names, store=self.store,
+                             keep_free_bytes=self.keep_free_bytes, engine_listen=config.listen)
+        self.puller.after_install = self.name_pulled
+        self.names = NameBook(Path(config.state_dir), config.alias_targets())
+        self.pool.resolve_name = self.resolved_name
         self.pull_lock = threading.Lock()
         self.leak_lock = threading.Lock()
         self.replies_with_leaks: Counter[str] = Counter()
@@ -123,8 +131,132 @@ class Engine:
             return
         self.pool.refresh_record(model)
 
+    def resolved_name(self, name):
+        if not isinstance(name, str) or not name or remote.is_remote_name(name):
+            return name
+        try:
+            display = parse_name(name).display
+        except ModelNotFound:
+            return name
+        return self.names.resolved(display)
+
+    def is_internal(self, display: str) -> bool:
+        return display in self.internal_names or any(self.names.resolved(name) == display for name in self.internal_names)
+
     def listed_models(self) -> list:
-        return [model for model in self.store.models() if model.name not in self.internal_names]
+        aliases = self.names.aliases()
+        return [model for model in self.store.models() if not self.is_internal(model.name) and model.name not in aliases]
+
+    def label_for(self, model) -> str:
+        return self.names.label(model.name) or derive_model_name(model, self.config.restricted_words).label
+
+    def is_restricted(self, model) -> bool:
+        chosen = self.names.restricted_choice(model.name)
+        if chosen is not None:
+            return chosen
+        has_restricted_word = names_a_restricted_word(f"{model.name} {self.names.label(model.name)}", self.config.restricted_words)
+        return has_restricted_word or derive_model_name(model, self.config.restricted_words).restricted
+
+    def naming_of(self, model) -> dict:
+        if remote.is_remote(model):
+            return {}
+        return {"label": self.label_for(model), **({"restricted": True} if self.is_restricted(model) else {})}
+
+    def list_entry(self, model) -> dict:
+        return {**model.describe(), **self.naming_of(model)}
+
+    def is_installed(self, name: str) -> bool:
+        parsed = parse_name(name)
+        return any(parsed.manifest_path(root).is_file() for root in self.store.roots)
+
+    def name_pulled(self, target: ModelName, progress) -> None:
+        if target.host not in HF_HOSTS or not target.manifest_path(self.store.own_root).is_file():
+            return
+        derived = self._derived_name(target)
+        new = parse_name(self.names.free_name(derived.short, self.is_installed, self.config.named_models())).display
+        self._move_manifest(target.display, new, None)
+        progress({"status": f"serving {target.display} as {new} ({derived.label}); {target.display} still answers"})
+
+    def _derived_name(self, target: ModelName):
+        try:
+            return derive_model_name(self.store.get(target.display), self.config.restricted_words)
+        except (ModelNotFound, GgufError, OSError, ValueError, RecursionError) as error:
+            log.warning("%s can't be read (%s), so its short name comes from its file and download names only",
+                        target.display, error)
+        return derive_model_name(UnreadModel(read_json_file(target.manifest_path(self.store.own_root))),
+                                 self.config.restricted_words)
+
+    def _move_manifest(self, old: str, new: str, label: str | None) -> None:
+        path = self.store.owned_manifest(old)
+        moved_to = parse_name(new).manifest_path(self.store.own_root)
+        if self.is_installed(new):
+            raise NameTaken(f"{new} is already a model here; nothing was overwritten")
+        self.pool.unload(old)
+        moved_to.parent.mkdir(parents=True, exist_ok=True)
+        os.link(path, moved_to)
+        path.unlink()
+        self.store.prune_empty_folders(self.store.own_root, path.parent)
+        self.names.record_rename(old, new, label)
+
+    def rename(self, name, new_name, label, restricted=None, from_this_machine: bool = True) -> dict:
+        if not isinstance(name, str) or not name:
+            raise ApiError(400, "model is required: the model to rename")
+        if remote.is_remote_name(name):
+            raise ApiError(400, f"{name} comes from a remote server and keeps the name it has there")
+        if restricted is not None and not isinstance(restricted, bool):
+            raise ApiError(400, "restricted must be true or false")
+        try:
+            label = None if label is None else cleaned_label(label)
+        except ValueError as error:
+            raise ApiError(400, str(error)) from error
+        try:
+            current = parse_name(self.resolved_name(name)).display
+            self.store.owned_manifest(current)
+        except ModelNotFound as error:
+            raise ApiError(404, f"model '{name}' not found") from error
+        except NotOwned as error:
+            raise ApiError(405, str(error)) from error
+        wanted = current if new_name in (None, "") else self._new_name(new_name, current, from_this_machine)
+        if wanted == current and label is not None:
+            self.names.record_label(current, label)
+        elif wanted != current:
+            try:
+                self._move_manifest(current, wanted, label)
+            except NameTaken as error:
+                raise ApiError(409, str(error)) from error
+        if restricted is not None:
+            self.names.record_restricted(wanted, restricted)
+        model = self.store.get(wanted)
+        return {"status": "success", "model": wanted, "label": self.label_for(model), "restricted": self.is_restricted(model),
+                "old_names": sorted(old for old, target in self.names.aliases().items() if target == wanted),
+                "config_still_names": self.settings_naming(current) if wanted != current else []}
+
+    def _new_name(self, new_name, current: str, from_this_machine: bool) -> str:
+        if remote.is_remote_name(new_name):
+            raise ApiError(400, f"{new_name} is a remote name; names starting with {remote.REMOTE_PREFIX} belong to remote_models")
+        try:
+            wanted = new_local_name(new_name).display
+        except ValueError as error:
+            raise ApiError(400, str(error)) from error
+        if wanted in self.names.configured:
+            raise ApiError(409, f"{wanted} is an old name in model_aliases in the engine config; take it out there first")
+        if self.names.is_alias(wanted) and self.names.resolved(wanted) != current:
+            raise ApiError(409, f"{wanted} is an old name of {self.names.resolved(wanted)}; pick another name")
+        if not from_this_machine and wanted in self.config.named_models():
+            raise ApiError(403, f"{wanted} is named in the engine config, so only a rename run on the engine's own machine "
+                                "can take it")
+        return wanted
+
+    def settings_naming(self, old: str) -> list[str]:
+        settings = {"model_settings": list(self.config.model_settings), "speculative": list(self.config.speculative),
+                    "extra_args": list(self.config.extra_args), "internal_models": list(self.config.internal_models),
+                    "thinking_leakers": list(self.config.thinking_leakers)}
+        drafts = [f"speculative.{model}.draft: {values.get('draft')}" for model, values in self.config.speculative.items()
+                  if isinstance(values, dict) and names_model(values.get("draft"), old)]
+        return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] + drafts
+
+    def is_internal_name(self, name: str) -> bool:
+        return self.is_internal(self.resolved_name(name))
 
     def model(self, name) -> object:
         if not isinstance(name, str) or not name:
@@ -132,7 +264,7 @@ class Engine:
         if remote.is_remote_name(name):
             return self.remotes.model(name)
         try:
-            model = self.store.get(name)
+            model = self.store.get(self.resolved_name(name))
         except ModelNotFound as error:
             raise ApiError(404, f"model '{name}' not found") from error
         except (GgufError, OSError, ValueError, RecursionError) as error:
@@ -275,7 +407,8 @@ def ps_entry(runner: Runner) -> dict:
     return {"name": model.name, "model": model.name, "size": max(size, measured * gpu.MIB), "digest": model.digest, "details": model.details,
             "expires_at": iso_time(expires) if expires else FAR_FUTURE, "size_vram": measured * gpu.MIB if measured else size,
             "context_length": runner.plan.ctx, "speculative": runner.plan.speculative.draft or runner.plan.speculative.spec_type or "",
-            "rpc_workers": [{"label": worker.label, "address": worker.address} for worker in runner.plan.workers]}
+            "rpc_workers": [{"label": worker.label, "address": worker.address} for worker in runner.plan.workers],
+            "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary)}
 
 
 def built_one_by_one(items: list, name_of, build, listing: str) -> list[dict]:
@@ -288,8 +421,8 @@ def built_one_by_one(items: list, name_of, build, listing: str) -> list[dict]:
     return entries
 
 
-def model_list_entries(models: list) -> list[dict]:
-    return built_one_by_one(models, lambda model: model.name, lambda model: model.describe(), "model list")
+def model_list_entries(models: list, entry_of=lambda model: model.describe()) -> list[dict]:
+    return built_one_by_one(models, lambda model: model.name, entry_of, "model list")
 
 
 def loaded_list_entries(runners: list) -> list[dict]:
@@ -308,6 +441,14 @@ def origin_hostname(origin: str) -> str:
         return (urlsplit(origin).hostname or "").lower()
     except ValueError:
         return ""
+
+
+def is_this_machine(address: str) -> bool:
+    try:
+        parsed = ipaddress.ip_address(address)
+    except ValueError:
+        return False
+    return (getattr(parsed, "ipv4_mapped", None) or parsed).is_loopback
 
 
 def listens_on_loopback(listen: str) -> bool:
@@ -460,6 +601,7 @@ def make_handler(engine: Engine):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,
                             "/api/embeddings": self.embeddings, "/api/pull": self.pull, "/api/tags": self.tags, "/api/ps": self.ps,
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
+                            "/api/rename": self.rename,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
                             "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/apply-template": self.apply_template,
@@ -483,7 +625,7 @@ def make_handler(engine: Engine):
             self._send_json(200, {"version": VERSION})
 
         def tags(self):
-            self._send_json(200, {"models": model_list_entries(engine.listed_models()) + model_list_entries(engine.remotes.models())})
+            self._send_json(200, {"models": model_list_entries(engine.listed_models() + engine.remotes.models(), engine.list_entry)})
 
         def ps(self):
             self._send_json(200, {"models": loaded_list_entries(engine.pool.loaded())})
@@ -523,8 +665,11 @@ def make_handler(engine: Engine):
                 display = parse_name(name).display
             except ModelNotFound as error:
                 raise ApiError(400, str(error)) from error
-            if display in engine.internal_names:
+            if engine.is_internal(display):
                 raise ApiError(409, f"{display} is kept for the engine's own use (internal_models); take it out of the config first")
+            if engine.names.is_alias(display):
+                raise ApiError(409, f"{display} is an old name of {engine.names.resolved(display)} (model_aliases); delete "
+                                    f"{engine.names.resolved(display)} itself if that is what you mean")
             if not engine.pull_lock.acquire(blocking=False):
                 raise ApiError(409, "a pull is running; delete when it is done")
             try:
@@ -537,6 +682,7 @@ def make_handler(engine: Engine):
                 raise ApiError(405, str(error)) from error
             finally:
                 engine.pull_lock.release()
+            engine.names.record_delete(display)
             log.info("deleted %s and %d blobs only it used", display, len(removed))
             self.send_response(200)
             self.send_header("Connection", "close")
@@ -550,8 +696,9 @@ def make_handler(engine: Engine):
         def create(self):
             request = self._body()
             name = request.get("model") or request.get("name")
-            if isinstance(name, str) and (remote.is_remote_name(name) or self._pull_target(name) in engine.internal_names):
+            if isinstance(name, str) and (remote.is_remote_name(name) or engine.is_internal_name(self._pull_target(name))):
                 raise ApiError(409, f"{name} can't be made here: remote and internal names are kept for the engine")
+            self._refuse_old_name(name)
             stream = request.get("stream", True) is not False
             if not engine.pull_lock.acquire(blocking=False):
                 raise ApiError(409, "a pull is running; create when it is done")
@@ -576,12 +723,13 @@ def make_handler(engine: Engine):
             request = self._body()
             destination = request.get("destination")
             if isinstance(destination, str) and (remote.is_remote_name(destination)
-                                                 or self._pull_target(destination) in engine.internal_names):
+                                                 or engine.is_internal_name(self._pull_target(destination))):
                 raise ApiError(409, f"{destination} can't be written: remote and internal names are kept for the engine")
+            self._refuse_old_name(destination)
             if remote.is_remote_name(request.get("source")):
                 raise ApiError(400, "a remote model can't be copied")
             try:
-                made = recipes.copy(engine.store, request.get("source"), destination, engine.keep_free_bytes)
+                made = recipes.copy(engine.store, engine.resolved_name(request.get("source")), destination, engine.keep_free_bytes)
             except ModelNotFound as error:
                 raise ApiError(404, f"model '{request.get('source')}' not found") from error
             engine.pool.unload(made)
@@ -822,7 +970,12 @@ def make_handler(engine: Engine):
             source = request.get("source")
             if source is not None and (not isinstance(source, str) or not source):
                 raise ApiError(400, f"source must be a Hugging Face name such as {HF_NAME_FORM}")
-            if source is not None and self._pull_target(name) in engine.internal_names:
+            served = engine.resolved_name(name)
+            if source is None and served != name and engine.is_installed(served):
+                self._answer_installed(name, served, request.get("stream", True) is not False)
+                return
+            name = served
+            if source is not None and engine.is_internal_name(self._pull_target(name)):
                 raise ApiError(409, "that name is kept for the engine's own use (internal_models); take it out of the config first")
             stream = request.get("stream", True) is not False
             if not engine.pull_lock.acquire(blocking=False):
@@ -844,6 +997,33 @@ def make_handler(engine: Engine):
                 raise ApiError(400, str(error)) from error
             finally:
                 engine.pull_lock.release()
+
+        def _answer_installed(self, asked: str, served: str, stream: bool) -> None:
+            self._follow_pull(served, False)
+            if stream:
+                self._start_stream()
+                self._stream_line({"status": f"{asked} is installed and served as {served}"})
+                self._stream_line({"status": "success"})
+                self._end_stream()
+            else:
+                self._send_json(200, {"status": "success"})
+
+        def _refuse_old_name(self, name) -> None:
+            if isinstance(name, str) and not remote.is_remote_name(name) and engine.names.is_alias(self._pull_target(name)):
+                raise ApiError(409, f"{name} is an old name of {engine.resolved_name(name)} (model_aliases), so nothing is "
+                                    "written under it")
+
+        def rename(self):
+            request = self._body()
+            if not engine.pull_lock.acquire(blocking=False):
+                raise ApiError(409, "a pull is running; rename when it is done")
+            try:
+                renamed = engine.rename(request.get("model"), request.get("new_name"), request.get("label"), request.get("restricted"),
+                                        from_this_machine=is_this_machine(self.client_address[0]))
+            finally:
+                engine.pull_lock.release()
+            log.info("renamed %s to %s", request.get("model"), renamed["model"])
+            self._send_json(200, renamed)
 
         def _pull_target(self, name: str) -> str:
             try:
@@ -883,6 +1063,27 @@ def report_late_signs(model_name: str, splitter: translate.LeakSplitter) -> None
                     "that reasoning was delivered as the answer", model_name)
 
 
+@dataclass
+class UnreadModel:
+    manifest: dict
+    gguf: None = None
+
+
+def read_json_file(path: Path) -> dict:
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError, RecursionError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def names_model(listed, display: str) -> bool:
+    try:
+        return parse_name(listed).display == display
+    except ModelNotFound:
+        return False
+
+
 def recorded_source(model) -> dict:
     source = model.manifest.get("source") if isinstance(model.manifest, dict) else None
     return {"source": source} if isinstance(source, dict) else {}
@@ -903,6 +1104,28 @@ def describe_memory(memory: gpu.GpuMemory | None) -> str:
 def log_backend(backend: Backend, memory: gpu.GpuMemory | None) -> None:
     log.info("GPU backend %s (%s), model runner %s, %s", backend.name, backend.reason, backend.runner_binary,
              describe_memory(memory))
+
+
+def read_short_names(path: str) -> dict:
+    if not path:
+        return {}
+    if not Path(path).exists():
+        log.warning("%s is not there, so the engine has no short names to pull by (models already installed are not affected)", path)
+        return {}
+    return load_short_names(Path(path))
+
+
+def check_config(path: str | None) -> int:
+    try:
+        config = load_config(path)
+        short_names = read_short_names(config.short_names_file)
+        names = NameBook(Path(config.state_dir), config.alias_targets())
+    except (OSError, ValueError, LookupError, TypeError) as error:
+        print(f"config is not good: {error}", file=sys.stderr)
+        return 1
+    print(f"config is good: {path or 'built-in defaults'}; {len(short_names)} short names to pull by, "
+          f"{len(names.aliases())} old names, store {config.store}")
+    return 0
 
 
 def serve(config: Config) -> None:
@@ -945,9 +1168,14 @@ def main(argv=None) -> None:
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")
+    parser.add_argument("--check-config", action="store_true",
+                        help="read the settings, short names and saved model names the way a start does, say if they are good, "
+                             "and exit (0 good, 1 not) without starting anything")
     arguments = parser.parse_args(argv)
     logging.basicConfig(level=logging.DEBUG if arguments.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s",
                         stream=sys.stdout)
+    if arguments.check_config:
+        raise SystemExit(check_config(arguments.config))
     config = load_config(arguments.config)
     if arguments.listen:
         config.listen = arguments.listen

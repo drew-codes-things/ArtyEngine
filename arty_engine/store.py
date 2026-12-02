@@ -46,7 +46,7 @@ FILE_TYPE_NAMES = {
     0: "F32", 1: "F16", 2: "Q4_0", 3: "Q4_1", 7: "Q8_0", 8: "Q5_0", 9: "Q5_1", 10: "Q2_K", 11: "Q3_K_S", 12: "Q3_K_M",
     13: "Q3_K_L", 14: "Q4_K_S", 15: "Q4_K_M", 16: "Q5_K_S", 17: "Q5_K_M", 18: "Q6_K", 19: "IQ2_XXS", 20: "IQ2_XS",
     23: "IQ3_XXS", 24: "IQ1_S", 25: "IQ4_NL", 26: "IQ3_S", 27: "IQ3_M", 28: "IQ2_S", 29: "IQ2_M", 30: "IQ4_XS",
-    31: "IQ1_M", 32: "BF16", 36: "TQ1_0", 37: "TQ2_0", 38: "MXFP4",
+    31: "IQ1_M", 32: "BF16", 36: "TQ1_0", 37: "TQ2_0", 38: "MXFP4", 41: "Q2_0",
 }
 
 
@@ -369,7 +369,7 @@ class ModelStore:
         path = self.owned_manifest(name)
         candidates = self._blobs_of(root, path)
         path.unlink()
-        self._prune_empty_folders(root, path.parent)
+        self.prune_empty_folders(root, path.parent)
         still_used = set().union(*(self._blobs_of(root, other) for other in _manifest_files(root)))
         removed = [blob for blob in sorted(candidates - still_used) if blob.is_file()]
         for blob in removed:
@@ -386,7 +386,7 @@ class ModelStore:
         return {blob_path(root, digest).resolve() for digest in digests if is_digest(digest)}
 
     @staticmethod
-    def _prune_empty_folders(root: Path, folder: Path) -> None:
+    def prune_empty_folders(root: Path, folder: Path) -> None:
         stop = root / CATALOG_FOLDER
         while folder != stop and folder.is_dir() and not any(folder.iterdir()):
             folder.rmdir()

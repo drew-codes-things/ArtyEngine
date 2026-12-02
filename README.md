@@ -57,18 +57,21 @@ is published as release `runtime-b12110`.
 
 - **Its own model store.** Every model has one manifest in the store's `catalog` folder, naming its weights and
   extras (projector, template, parameters, system prompt, license) by sha256; the files themselves sit once each in
-  `blobs`. Models keep short names such as `qwen3:14b`, and pulled ones are named after their Hugging Face repository.
+  `blobs`. Models keep short names such as `qwen3-8b-q4km`, and pulled ones get a short name and a label read from their file;
+  the name they were pulled by keeps answering, and a model with words outside its base family is listed as restricted.
 - **One runtime process per model.** For each loaded model the engine starts a prebuilt model runtime (see
   [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES)) on a local port, so a crash takes down one model, not the server. The
   runtime is downloaded from ArtyEngine's own releases and never copied into this repository.
+- **A second runtime for some models.** A model can name another installed runtime in its settings, such as
+  `runtime-b12232-ptq` for models in the PTQ1_0 format, while every other model stays on the default one. `/api/ps`
+  shows which runtime each loaded model runs on ([docs/configuration.md](docs/configuration.md#a-second-runtime-for-some-models)).
 - **VRAM budget swapping.** Before a model loads, the engine estimates what it needs (weights, KV cache, overhead)
   and unloads the least recently used idle models until it fits `vram_budget_mb` and the card's free memory.
   A model loaded on the CPU (`num_gpu: 0`) needs none of it, so it never unloads or waits for another model.
   `keep_alive` says how long a model stays loaded.
 - **Hugging Face pulls.** `hf.co/<owner>/<repo>:<quant>` picks the matching GGUF (and a vision projector when the
-  repository has one, F16 first), checks its sha256, resumes partial downloads and keeps to a bandwidth cap. Short names such
-  as `qwen3:14b` or `nomic-embed-text` are pulled from the Hugging Face repository `arty_engine/short_names.json`
-  lists for them and keep the short name. Pulled models go into the engine's own store. Hugging Face is the only
+  repository has one, F16 first), checks its sha256, resumes partial downloads and keeps to a bandwidth cap. Short names listed
+  in the config's `short_names_file` are pulled from the Hugging Face file it names for them and keep the short name. Pulled models go into the engine's own store. Hugging Face is the only
   source.
 - **Speculative decoding.** Per model: a small draft model or n-gram speculation (`spec_type`, for example
   `ngram-mod`), which needs no draft model at all.
@@ -119,6 +122,10 @@ curl -s localhost:11438/api/tags
 
 The engine listens on `127.0.0.1:11438` and has no authentication of its own. Keep it on loopback, or put a reverse
 proxy with authentication in front of it; see [docs/security.md](docs/security.md).
+
+A second runtime goes beside the default one with `--release` (`python3 -m arty_engine runtime install --release
+runtime-b12232-ptq --platform linux-cuda-12.8-x64`, once that release is published); it never moves the `server` and
+`worker` links ([docs/install.md](docs/install.md#a-second-runtime-beside-the-default-one)).
 
 Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#upgrading-an-install-from-before-14-nov-2026).
 

@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from arty_engine.runtime import SERVER_BINARY, WINDOWS_SUFFIX, WORKER_BINARY, ReleaseInfo, asset_name
+from arty_engine.runtime import SERVER_BINARY, WINDOWS_SUFFIX, WORKER_BINARY, ReleaseInfo, RuntimeInstallError, asset_name
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 NOTICES = REPOSITORY / "THIRD_PARTY_NOTICES"
@@ -39,6 +39,8 @@ WINDOWS_BACKEND_MODULE = re.compile(r"^ggml-(?!base\.)[A-Za-z0-9_-]+\.dll$", re.
 OPENMP_LIBRARY = re.compile(r"^libomp[0-9]*\.(dll|so(\..*)?)$", re.IGNORECASE)
 OPENMP_LICENCE_PATTERN = "LICENSE-*OpenMP*"
 NOTICES_MIT_TEXT = re.compile(r"^MIT License\n.*?^SOFTWARE\.\n", re.MULTILINE | re.DOTALL)
+ARCHIVE_ROOT_ENTRIES = (".", "./")
+EXTRA_LICENCE_PREFIX = "LICENSE-"
 PE_TOOL_HINT = "install it with: pip install 'arty-engine[packaging]' (or pip install lief)"
 
 
@@ -68,6 +70,10 @@ def is_safe(name: str) -> bool:
     return not member.is_absolute() and ".." not in member.parts and bool(member.parts) and ":" not in member.parts[0]
 
 
+def is_root_folder(member: tarfile.TarInfo) -> bool:
+    return member.isdir() and member.name in ARCHIVE_ROOT_ENTRIES
+
+
 def extract(archive: Path, folder: Path) -> None:
     if zipfile.is_zipfile(archive):
         with zipfile.ZipFile(archive) as bundle:
@@ -78,7 +84,7 @@ def extract(archive: Path, folder: Path) -> None:
         return
     if tarfile.is_tarfile(archive):
         with tarfile.open(archive) as bundle:
-            unsafe = [member.name for member in bundle.getmembers() if not is_safe(member.name)]
+            unsafe = [member.name for member in bundle.getmembers() if not is_root_folder(member) and not is_safe(member.name)]
             if unsafe:
                 raise PackagingError(f"{archive.name} holds unsafe paths such as {unsafe[0]!r}")
             bundle.extractall(folder, **({"filter": "data"} if hasattr(tarfile, "data_filter") else {}))
@@ -316,19 +322,55 @@ def add_file(bundle: zipfile.ZipFile, source: Path, name: str, mode: int) -> Non
         shutil.copyfileobj(handle, output, CHUNK_BYTES)
 
 
-def check_licence(licence: Path) -> None:
+def extra_licence_entries(paths) -> list[tuple[Path, str, int]]:
+    entries = []
+    for path in paths:
+        if not path.name.startswith(EXTRA_LICENCE_PREFIX) or path.name == EXTRA_LICENCE_PREFIX:
+            raise PackagingError(f"{path.name}: an extra licence file's name must start with {EXTRA_LICENCE_PREFIX} and "
+                                 "say what it covers")
+        if not path.is_file():
+            raise PackagingError(f"the extra licence file {path} is not there")
+        entries.append((path, path.name, PLAIN_MODE))
+    return entries
+
+
+def check_unique_names(entries: list[tuple[Path, str, int]]) -> None:
+    seen = set()
+    for _, name, _ in entries:
+        if name in seen:
+            raise PackagingError(f"two licence files would both ship as {name}; give each one its own name")
+        seen.add(name)
+
+
+def check_licence(licence: Path, notices: Path) -> None:
     licence_text = licence.read_text(errors="replace")
-    if REQUIRED_COPYRIGHT not in licence_text or REQUIRED_COPYRIGHT not in NOTICES.read_text():
-        raise PackagingError(f"the runtime licence and THIRD_PARTY_NOTICES must both carry {REQUIRED_COPYRIGHT!r}")
+    if REQUIRED_COPYRIGHT not in licence_text or REQUIRED_COPYRIGHT not in notices.read_text():
+        raise PackagingError(f"the runtime licence and the notices file must both carry {REQUIRED_COPYRIGHT!r}")
+
+
+def chosen_notices(info: ReleaseInfo, given: Path | None, extras: list[tuple[Path, str, int]]) -> Path:
+    if given is None and not info.default:
+        raise PackagingError(f"{info.release} is not the default release, so it needs --notices: a notices file that "
+                             "describes its build")
+    notices = given or NOTICES
+    if not notices.is_file():
+        raise PackagingError(f"the notices file {notices} is not there")
+    text = notices.read_text(errors="replace")
+    if not info.default and info.release not in text:
+        raise PackagingError(f"the notices file must name the release it describes, {info.release}")
+    unnamed = [name for _, name, _ in extras if name not in text]
+    if unnamed:
+        raise PackagingError(f"the notices file must say what {', '.join(unnamed)} covers")
+    return notices
 
 
 def write_bundle(target: Path, files: list[tuple[Path, str, int]], licence: Path,
-                 more_licences: list[tuple[Path, str, int]] = ()) -> None:
+                 more_licences: list[tuple[Path, str, int]] = (), notices: Path = NOTICES) -> None:
     with zipfile.ZipFile(target, "w") as bundle:
         for source, name, mode in [*files, *more_licences]:
             add_file(bundle, source, name, mode)
         add_file(bundle, licence, "LICENSE", PLAIN_MODE)
-        add_file(bundle, NOTICES, "THIRD_PARTY_NOTICES", PLAIN_MODE)
+        add_file(bundle, notices, "THIRD_PARTY_NOTICES", PLAIN_MODE)
 
 
 def record_checksum(out: Path, asset: str, digest: str) -> None:
@@ -338,13 +380,20 @@ def record_checksum(out: Path, asset: str, digest: str) -> None:
 
 
 def package(platform: str, source: Path, sha256: str, out: Path, server_name: str = "", worker_name: str = "",
-            patchelf: str = "") -> Path:
-    info = ReleaseInfo.read()
+            patchelf: str = "", release: str = "", extra_licences=(), notices_file: Path | None = None) -> Path:
+    try:
+        info = ReleaseInfo.read(release=release)
+    except RuntimeInstallError as error:
+        raise PackagingError(str(error)) from error
+    extras = extra_licence_entries(extra_licences)
+    check_unique_names(extras)
     if platform not in info.platforms:
         raise PackagingError(f"unknown platform {platform!r}; one of {', '.join(info.platforms)}")
+    notices = chosen_notices(info, notices_file, extras)
     found = sha256_of(source)
     if found != sha256.lower():
         raise PackagingError(f"{source.name} has SHA-256 {found}, expected {sha256.lower()}; nothing was packaged")
+    out = out if info.default else out / info.release
     out.mkdir(parents=True, exist_ok=True)
     target = out / asset_name(platform)
     with tempfile.TemporaryDirectory(dir=out) as scratch:
@@ -356,14 +405,16 @@ def package(platform: str, source: Path, sha256: str, out: Path, server_name: st
         staging.mkdir()
         if server.name.endswith(WINDOWS_SUFFIX):
             licence = license_file(unpacked) or licence_from_notices(staging)
-            check_licence(licence)
+            check_licence(licence, notices)
             files = windows_files(load_pe_tool(), server, worker, staging)
         else:
             licence = required_license_file(unpacked)
-            check_licence(licence)
+            check_licence(licence, notices)
             files = linux_files(patchelf or find_patchelf(), server, worker, staging)
         partial = target.with_name(target.name + ".partial")
-        write_bundle(partial, files, licence, openmp_licences(unpacked, files))
+        more_licences = [*openmp_licences(unpacked, files), *extras]
+        check_unique_names(more_licences)
+        write_bundle(partial, files, licence, more_licences, notices)
         partial.replace(target)
     record_checksum(out, target.name, sha256_of(target))
     return target
@@ -387,6 +438,11 @@ def main() -> int:
     parser.add_argument("--server-binary", default="", help="the server binary's name in the archive, when it can't be told")
     parser.add_argument("--worker-binary", default="", help="the rpc worker binary's name in the archive, when it can't be told")
     parser.add_argument("--patchelf", default="", help="the patchelf program to use (default: the one on PATH)")
+    parser.add_argument("--release", default="", help="the runtime release the asset is for (default: the default release)")
+    parser.add_argument("--extra-licence", type=Path, action="append", default=[],
+                        help="a licence file (named LICENSE-...) the build's code needs, shipped beside LICENSE; once per file")
+    parser.add_argument("--notices", type=Path, default=None,
+                        help="the notices file to ship as THIRD_PARTY_NOTICES (needed for a release other than the default one)")
     arguments = parser.parse_args()
     if bool(arguments.source_url) == bool(arguments.source_file):
         parser.error("give exactly one of --source-url and --source-file")
@@ -397,7 +453,8 @@ def main() -> int:
             source = arguments.out / f".{arguments.platform}.source.partial"
             fetch(arguments.source_url, source)
         target = package(arguments.platform, source, arguments.sha256, arguments.out, arguments.server_binary,
-                         arguments.worker_binary, arguments.patchelf)
+                         arguments.worker_binary, arguments.patchelf, arguments.release, arguments.extra_licence,
+                         arguments.notices)
     except (PackagingError, OSError, zipfile.BadZipFile, tarfile.TarError) as error:
         print(f"not packaged: {error}", file=sys.stderr)
         return 1

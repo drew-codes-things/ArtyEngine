@@ -14,6 +14,7 @@ GPU_LAYER_WORDS = ("auto", "all")
 KV_CACHE_TYPES = ("f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1")
 NUMA_MODES = ("distribute", "isolate", "numactl")
 WITH_WORKERS = "with_workers"
+RUNTIME_CHOICE = "runtime"
 LIST_SEPARATOR = ","
 
 
@@ -71,6 +72,12 @@ def tensor_overrides(value, name: str) -> list[str]:
     return value
 
 
+def runtime_name(value, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name} must be the name of a runtime listed in named_runtimes")
+    return value
+
+
 def gpu_layers(value, name: str):
     if isinstance(value, str):
         return one_of(GPU_LAYER_WORDS)(value, name)
@@ -102,6 +109,7 @@ RUN_CHECKS = {
     "rope_freq_base": positive_number, "rope_freq_scale": positive_number, "yarn_orig_ctx": whole(0), "lora": adapters,
 }
 RPC_CHECKS = {"rpc": one_of(RPC_MODES), "rpc_workers": plain_texts, "rpc_when_down": one_of(WHEN_WORKERS_DOWN)}
+CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name}
 
 
 def check_layout(name: str, layout) -> None:
@@ -121,7 +129,7 @@ def check_one_model(model: str, settings, worker_names: set[str]) -> None:
         if key == WITH_WORKERS:
             check_layout(f"{prefix}.{WITH_WORKERS}", value)
             continue
-        check = LAYOUT_CHECKS.get(key) or RUN_CHECKS.get(key) or RPC_CHECKS.get(key)
+        check = LAYOUT_CHECKS.get(key) or RUN_CHECKS.get(key) or RPC_CHECKS.get(key) or CHOICE_CHECKS.get(key)
         if check is None:
             raise ValueError(f"{prefix}: unknown setting {key}")
         check(value, f"{prefix}.{key}")

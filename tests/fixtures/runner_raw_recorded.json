@@ -1,7 +1,7 @@
 {
  "apply_template": {
   "body": {
-   "model": "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0",
+   "model": "qwen3-0.6b-q8:latest",
    "messages": [
     {
      "role": "system",
@@ -57,7 +57,7 @@
    "tokens": [],
    "id_slot": 0,
    "stop": true,
-   "model": "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0",
+   "model": "qwen3-0.6b-q8:latest",
    "tokens_predicted": 24,
    "tokens_evaluated": 167,
    "has_new_line": true,
@@ -111,12 +111,12 @@
    "data: {\"index\":0,\"content\":\"\\\"}}\\n\",\"tokens\":[95642],\"stop\":false,\"id_slot\":-1,\"tokens_predicted\":22,\"tokens_evaluated\":167}",
    "data: {\"index\":0,\"content\":\"</tool_call>\",\"tokens\":[151658],\"stop\":false,\"id_slot\":-1,\"tokens_predicted\":23,\"tokens_evaluated\":167}",
    "data: {\"index\":0,\"content\":\"\",\"tokens\":[151645],\"stop\":false,\"id_slot\":-1,\"tokens_predicted\":24,\"tokens_evaluated\":167}",
-   "data: {\"index\":0,\"content\":\"\",\"tokens\":[],\"id_slot\":0,\"stop\":true,\"model\":\"hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0\",\"tokens_predicted\":24,\"tokens_evaluated\":167,\"has_new_line\":true,\"truncated\":false,\"stop_type\":\"eos\",\"stopping_word\":\"\",\"tokens_cached\":190,\"timings\":{\"cache_n\":166,\"prompt_n\":1,\"prompt_ms\":27.919,\"prompt_per_token_ms\":27.919,\"prompt_per_second\":35.817901787313296,\"predicted_n\":24,\"predicted_ms\":945.108,\"predicted_per_token_ms\":41.09165217391304,\"predicted_per_second\":24.33584309941298}}"
+   "data: {\"index\":0,\"content\":\"\",\"tokens\":[],\"id_slot\":0,\"stop\":true,\"model\":\"qwen3-0.6b-q8:latest\",\"tokens_predicted\":24,\"tokens_evaluated\":167,\"has_new_line\":true,\"truncated\":false,\"stop_type\":\"eos\",\"stopping_word\":\"\",\"tokens_cached\":190,\"timings\":{\"cache_n\":166,\"prompt_n\":1,\"prompt_ms\":27.919,\"prompt_per_token_ms\":27.919,\"prompt_per_second\":35.817901787313296,\"predicted_n\":24,\"predicted_ms\":945.108,\"predicted_per_token_ms\":41.09165217391304,\"predicted_per_second\":24.33584309941298}}"
   ]
  },
  "apply_template_image": {
   "body": {
-   "model": "hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0",
+   "model": "qwen3-0.6b-q8:latest",
    "messages": [
     {
      "role": "user",
