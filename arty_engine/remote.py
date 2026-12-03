@@ -35,7 +35,7 @@ CHECK_TIMEOUT_SECONDS = 5
 SERVICE_UNAVAILABLE = 503
 MODEL_UNAVAILABLE = "model_unavailable"
 STANDARD_SAMPLING = ("temperature", "top_p", "presence_penalty", "frequency_penalty", "seed", "stop", "max_tokens")
-OPENAI_CHAT_FIELDS = ("messages", "stream", "stream_options", "tools", "response_format", *STANDARD_SAMPLING)
+OPENAI_CHAT_FIELDS = ("messages", "stream", "stream_options", "tools", "tool_choice", "response_format", *STANDARD_SAMPLING)
 LOCAL_RUNNER_ONLY = ("chat_template_kwargs", "reasoning_effort")
 OTHERS_CAN_READ = 0o077
 MESSAGE_LIMIT = 300
@@ -63,6 +63,17 @@ class RemoteError(Exception):
         super().__init__(message)
         self.status = status
         self.message = message
+
+
+def has_tools(body: dict) -> bool:
+    tools = body.get("tools")
+    return isinstance(tools, list) and bool(tools)
+
+
+def without_tools_beside_a_format(body: dict) -> dict:
+    if "response_format" not in body or not has_tools(body):
+        return body
+    return {key: value for key, value in body.items() if key not in ("tools", "tool_choice")}
 
 
 def is_remote_name(name) -> bool:
@@ -450,6 +461,8 @@ class Remote:
 
     def chat_body(self, model: RemoteModel, body: dict) -> dict:
         sent = set(OPENAI_CHAT_FIELDS) | (set(LOCAL_RUNNER_ONLY) if "thinking" in model.capabilities else set())
+        if not has_tools(body):
+            sent.discard("tool_choice")
         return {**{key: value for key, value in body.items() if key in sent}, "model": model.upstream}
 
     def post_chat(self, model: RemoteModel, body: dict) -> dict:

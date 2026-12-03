@@ -46,6 +46,29 @@ def test_brain_judge_request_becomes_json_mode_without_thinking(store):
     assert "num_ctx" not in body and "keep_alive" not in body and "stream_options" not in body
 
 
+WEATHER_TOOL = {"type": "function", "function": {"name": "weather", "description": "w", "parameters": {"type": "object", "properties": {}}}}
+
+
+def test_a_json_job_beside_tools_keeps_the_tools_and_asks_for_no_tool_calls(store):
+    request = {"stream": False, "format": "json", "think": False, "tools": [WEATHER_TOOL],
+               "messages": [{"role": "system", "content": "set-up"}, {"role": "user", "content": "classify"}]}
+    body = translate.chat_body(request, store.get("qwen3:14b"), stream=False)
+    assert body["tools"] == [WEATHER_TOOL]
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["tool_choice"] == "none"
+
+
+def test_a_chat_with_tools_and_no_format_may_still_call_them(store):
+    request = {"stream": False, "tools": [WEATHER_TOOL], "messages": [{"role": "user", "content": "weather?"}]}
+    body = translate.chat_body(request, store.get("qwen3:14b"), stream=False)
+    assert body["tools"] == [WEATHER_TOOL] and "tool_choice" not in body
+
+
+def test_a_json_job_without_tools_sends_no_tool_choice(store):
+    request = {"stream": False, "format": "json", "messages": [{"role": "user", "content": "classify"}]}
+    assert "tool_choice" not in translate.chat_body(request, store.get("qwen3:14b"), stream=False)
+
+
 def test_unlimited_predict_sends_no_max_tokens(store):
     for predict in (-1, -2):
         body = translate.chat_body({"messages": [], "options": {"num_predict": predict}}, store.get("qwen3:14b"), stream=True)

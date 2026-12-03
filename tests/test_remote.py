@@ -253,6 +253,39 @@ def test_thinking_switches_reach_the_remote_server_only_when_it_is_marked_as_thi
     assert status == 400 and "does not support thinking" in payload["error"]
 
 
+WEATHER = {"type": "function", "function": {"name": "weather", "description": "w", "parameters": {"type": "object", "properties": {}}}}
+
+
+def v1_chat(engine, model, **extra):
+    return http_json(f"{engine.url}/v1/chat/completions", {"model": model, "messages": [{"role": "user", "content": "hello"}],
+                                                          "stream": False, **extra})
+
+
+def test_a_json_job_beside_tools_reaches_a_remote_server_without_the_tools(engine, upstream):
+    chat(engine, QWEN, format="json", tools=[WEATHER])
+    sent = upstream.requests[-1]["body"]
+    assert "tools" not in sent and "tool_choice" not in sent
+    assert sent["response_format"] == {"type": "json_object"}
+
+
+def test_a_remote_tool_turn_without_a_format_keeps_its_tools(engine, upstream):
+    chat(engine, QWEN, tools=[WEATHER])
+    sent = upstream.requests[-1]["body"]
+    assert sent["tools"] == [WEATHER] and "tool_choice" not in sent
+
+
+def test_a_v1_tool_choice_reaches_the_remote_server_with_its_tools(engine, upstream):
+    v1_chat(engine, QWEN, tools=[WEATHER], tool_choice="required")
+    sent = upstream.requests[-1]["body"]
+    assert sent["tools"] == [WEATHER] and sent["tool_choice"] == "required"
+
+
+@pytest.mark.parametrize("tools", [None, []])
+def test_a_v1_tool_choice_without_tools_is_not_passed_on(engine, upstream, tools):
+    v1_chat(engine, QWEN, tool_choice="auto", **({} if tools is None else {"tools": tools}))
+    assert "tool_choice" not in upstream.requests[-1]["body"]
+
+
 @pytest.mark.parametrize("model", ["remote/nobody/x", "remote/remote/not-there"])
 def test_an_unknown_remote_model_is_a_404(engine, model):
     status, payload = error_of(lambda: chat(engine, model))

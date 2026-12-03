@@ -61,7 +61,7 @@ why. [api.md](api.md) has the details of each route.
 | LoRA adapters | `lora` in `model_settings`, or `ADAPTER` in a recipe |
 | Rope and YaRN scaling | `rope_scaling`, `rope_scale`, `rope_freq_base`, `rope_freq_scale`, `yarn_orig_ctx` in `model_settings` |
 | Prompt cache reuse | `cache_reuse` in `model_settings`; `cache_ram_mb` for the RAM prompt cache |
-| Grammar and JSON schema | `format` on `/api`, or `grammar`, `json_schema` and `response_format` on `/v1` and `/completion` |
+| Grammar and JSON schema | `format` on `/api`, or `grammar`, `json_schema` and `response_format` on `/v1` and `/completion`; an `/api` chat with both `format` and `tools` keeps the tools in the prompt and asks for no tool calls, so the reply follows the format and the prompt still starts like the chat's; for a remote model the tools are left out instead. A client's `tool_choice` reaches a remote server only together with tools |
 | Reranking | Models with rank pooling load in rerank mode |
 | Spreading a model over other machines' GPUs | `rpc_workers` ([rpc.md](rpc.md)) |
 | Layer placement: `gpu_layers`, `devices`, `tensor_split`, `split_mode`, `main_gpu`, `tensor_overrides`, `cpu_moe`, `cpu_moe_layers`, `fit` | `model_settings` |

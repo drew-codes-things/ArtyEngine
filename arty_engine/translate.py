@@ -21,6 +21,7 @@ THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
 THINK_TAGS = (THINK_OPEN, THINK_CLOSE)
 THINKING_SWITCH = "enable_thinking"
+NO_TOOL_CALLS = "none"
 LARGEST_TOKEN_COUNT = 2 ** 31 - 1
 MOST_GPU_LAYERS = 1024
 MOST_GPU_INDEX = 63
@@ -291,6 +292,8 @@ def chat_body(request: dict, model, stream: bool) -> dict:
     shaped = response_format(request.get("format"))
     if shaped:
         body["response_format"] = shaped
+    if shaped and tools:
+        body["tool_choice"] = NO_TOOL_CALLS
     if stream:
         body["stream_options"] = {"include_usage": True}
     return body

@@ -864,6 +864,8 @@ def make_handler(engine: Engine):
             self._check_chat_model(model)
             stream = request.get("stream", True) is not False
             body = translate.chat_body(request, model, stream)
+            if remote.is_remote(model):
+                body = remote.without_tools_beside_a_format(body)
             options = translate.merged_options(model.params, request.get("options"))
             started = time.monotonic()
             shape = translate.generate_reply_from_chat if generate else (lambda reply: reply)
