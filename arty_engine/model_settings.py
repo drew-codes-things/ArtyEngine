@@ -110,6 +110,16 @@ RUN_CHECKS = {
 }
 RPC_CHECKS = {"rpc": one_of(RPC_MODES), "rpc_workers": plain_texts, "rpc_when_down": one_of(WHEN_WORKERS_DOWN)}
 CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name}
+LARGEST_CONTEXT = 2 ** 31 - 1
+
+
+def context_size(value, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= LARGEST_CONTEXT:
+        raise ValueError(f"{name} must be a whole number of at least 1 and at most {LARGEST_CONTEXT}")
+    return value
+
+
+CONTEXT_CHECKS = {"ctx": context_size, "max_ctx": context_size}
 
 
 def check_layout(name: str, layout) -> None:
@@ -129,7 +139,8 @@ def check_one_model(model: str, settings, worker_names: set[str]) -> None:
         if key == WITH_WORKERS:
             check_layout(f"{prefix}.{WITH_WORKERS}", value)
             continue
-        check = LAYOUT_CHECKS.get(key) or RUN_CHECKS.get(key) or RPC_CHECKS.get(key) or CHOICE_CHECKS.get(key)
+        check = LAYOUT_CHECKS.get(key) or RUN_CHECKS.get(key) or RPC_CHECKS.get(key) or CHOICE_CHECKS.get(key) \
+                or CONTEXT_CHECKS.get(key)
         if check is None:
             raise ValueError(f"{prefix}: unknown setting {key}")
         check(value, f"{prefix}.{key}")

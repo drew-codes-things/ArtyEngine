@@ -768,3 +768,33 @@ def test_a_long_array_inside_a_short_array_is_shown_as_null(tmp_path):
         assert chat_once(running, "odd:1")["done"] is True
     finally:
         running.close()
+
+
+def test_a_model_s_own_context_setting_wins_over_its_params_across_repeated_calls(tmp_path):
+    from fake_store import QWEN3, add_model
+    add_model(tmp_path / "own", "paramed", "latest", QWEN3, {"blk.0.w": (10, 10)}, params={"num_ctx": 8192})
+    running = RunningEngine(tmp_path, REPLIES, default_keep_alive="-1", model_settings={"paramed": {"ctx": 20000}})
+    try:
+        asks = [{}, {"options": {"temperature": 0.2}}, {"options": {"num_ctx": 20000}}, {}]
+        for extra in asks:
+            http_json(f"{running.url}/api/chat", {"model": "paramed", "stream": False,
+                                                  "messages": [{"role": "user", "content": "hi"}], **extra})
+        loaded = [m for m in http_json(f"{running.url}/api/ps")["models"] if m["name"] == "paramed:latest"]
+        assert [m["context_length"] for m in loaded] == [20000]
+        assert len(running.launcher.launched) == 1
+    finally:
+        running.close()
+
+
+@pytest.mark.parametrize("bad", [-5, True, 4096.5, "big", [1], 10 ** 12])
+def test_a_models_bad_params_num_ctx_is_still_refused_with_a_400(tmp_path, bad):
+    from fake_store import QWEN3, add_model
+    add_model(tmp_path / "own", "paramed", "latest", QWEN3, {"blk.0.w": (10, 10)}, params={"num_ctx": bad})
+    running = RunningEngine(tmp_path, REPLIES, default_keep_alive="-1")
+    try:
+        status, body = error_of(lambda: http_json(f"{running.url}/api/chat", {
+            "model": "paramed", "stream": False, "messages": [{"role": "user", "content": "hi"}]}))
+        assert status == 400 and "num_ctx" in body["error"]
+        assert running.launcher.launched == []
+    finally:
+        running.close()

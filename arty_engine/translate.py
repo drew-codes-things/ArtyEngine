@@ -91,7 +91,10 @@ def sampling_value(name: str, value):
 def merged_options(model_params: dict, request_options: dict | None) -> dict:
     if request_options is not None and not isinstance(request_options, dict):
         raise RequestError("options must be an object")
-    merged = {**model_params, **(request_options or {})}
+    request_asks_for_a_context = (request_options or {}).get("num_ctx") is not None
+    if model_params.get("num_ctx") is not None and not request_asks_for_a_context:
+        context_size(model_params["num_ctx"])
+    merged = {**{key: value for key, value in model_params.items() if key != "num_ctx"}, **(request_options or {})}
     if merged.get("num_ctx") is not None:
         merged["num_ctx"] = context_size(merged["num_ctx"])
     return merged

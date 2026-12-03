@@ -19,11 +19,11 @@ from . import gpu, rpc
 from .scrub import scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
-from .gguf import whole_number
+from .gguf import GgufError, whole_number
 from .model_settings import (FAIL, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for, run_arguments,
                              run_settings)
 from .runtime import SERVER, binary_in, locate_binary
-from .store import Model, ModelStore, parse_name
+from .store import Model, ModelNotFound, ModelStore, parse_name
 from .translate import THINKING_SWITCH
 
 log = logging.getLogger("arty-engine.runner")
@@ -154,6 +154,7 @@ class LaunchPlan:
     workers: tuple = ()
     slot_dir: Path | None = None
     extra_args: list = field(default_factory=list)
+    capped_from: int = 0
 
     @property
     def key(self) -> tuple:
@@ -186,6 +187,25 @@ def warn_about_unknown_names(names: set[str], store: ModelStore, setting: str) -
     for name in sorted(names - set(store.names())):
         log.warning("%s in %s matches no installed model, so it has no effect until a model of that name "
                     "is installed", name, setting)
+
+
+def warn_about_context_settings(config: Config, store: ModelStore) -> None:
+    for name, settings in config.model_settings.items():
+        ctx, max_ctx = settings.get("ctx"), settings.get("max_ctx")
+        if ctx and max_ctx and ctx > max_ctx:
+            log.warning("model_settings for %s: ctx %d is above max_ctx %d, so it loads at %d", name, ctx, max_ctx, max_ctx)
+        if (ctx or max_ctx) and is_embedding_model(store, name):
+            log.warning("model_settings for %s: ctx and max_ctx have no effect on an embedding model", name)
+
+
+def is_embedding_model(store: ModelStore, name: str) -> bool:
+    try:
+        return store.get(name).is_embedding
+    except ModelNotFound:
+        return False
+    except (GgufError, OSError, ValueError, RecursionError) as error:
+        log.warning("model_settings for %s: could not tell whether it is an embedding model (%s)", name, error)
+        return False
 
 
 def may_leak_thinking(model: Model, template_source: Model, leaker_names: set[str]) -> bool:
@@ -312,6 +332,7 @@ class RunnerPool:
         self.leaker_names = {parse_name(name).display for name in config.thinking_leakers}
         warn_about_unknown_names(self.leaker_names, store, "thinking_leakers")
         warn_about_unknown_names({parse_name(name).display for name in config.model_settings}, store, "model_settings")
+        warn_about_context_settings(config, store)
         self.launcher = launcher
         self.memory = memory or partial(gpu.card_memory, self.backend.name)
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
@@ -331,10 +352,16 @@ class RunnerPool:
 
     def plan(self, model: Model, ctx: int | None, cpu_only: bool = False, load_options: dict | None = None) -> LaunchPlan:
         cpu_only = cpu_only or self.backend.runs_everything_on_the_cpu
+        settings = self.config.settings_for(model.name, self.resolve_name)
+        capped_from = 0
         if model.is_embedding:
             ctx = model.context_length or self.config.default_ctx
         else:
-            ctx = int(ctx or model.params.get("num_ctx") or self.config.default_ctx)
+            asked = int(ctx or 0)
+            ctx = int(ctx or settings.get("ctx") or model.params.get("num_ctx") or self.config.default_ctx)
+            if settings.get("max_ctx") and ctx > settings["max_ctx"]:
+                capped_from = asked if asked > settings["max_ctx"] else 0
+                ctx = settings["max_ctx"]
             if model.context_length:
                 ctx = min(ctx, model.context_length)
         resolve = self.resolve_name
@@ -342,12 +369,11 @@ class RunnerPool:
         load_options = dict(load_options or {})
         if load_options.get("batch", 0) > ctx:
             load_options["batch"] = ctx
-        settings = self.config.settings_for(model.name, resolve)
         runtime_name = settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
         plan = LaunchPlan(model=model, ctx=ctx, speculative=speculative, runtime=self._configured_runtime(runtime_name),
                           runtime_name=runtime_name, cpu_only=cpu_only, settings=settings, load_options=load_options,
                           slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name),
-                          extra_args=self.config.extra_args_for(model.name, resolve))
+                          extra_args=self.config.extra_args_for(model.name, resolve), capped_from=capped_from)
         if speculative.draft:
             plan.draft_path = self.store.get(resolve(speculative.draft)).model_path
         donor = self.store.template_donor(model)
@@ -685,6 +711,9 @@ class RunnerPool:
         environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
+        if plan.capped_from:
+            log.info("%s was asked for a context of %d; its max_ctx caps it at %d", plan.model.name, plan.capped_from,
+                     plan.settings["max_ctx"])
         started = time.monotonic()
         on_workers = f", with rpc workers {', '.join(worker.label for worker in plan.workers)}" if plan.workers else ""
         api_key = secrets.token_urlsafe(KEY_BYTES)

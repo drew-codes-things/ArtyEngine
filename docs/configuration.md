@@ -12,7 +12,7 @@
 | `state_dir` | `/srv/ai/arty-engine/state` | Logs of each runtime process and borrowed chat templates |
 | `vram_budget_mb` | `11500` | Models are unloaded, least recently used first, to keep the loaded ones under this |
 | `load_overhead_mb` | `700` | Added to each model's estimate for buffers |
-| `default_ctx` | `12288` | Context size when a request and the model's own parameters give none |
+| `default_ctx` | `12288` | Context size when a request, the model's `ctx` setting and the model's own parameters give none |
 | `kv_cache_type` | `q8_0` | KV cache type |
 | `flash_attn` | `auto` | Flash attention |
 | `batch`, `ubatch` | `1024`, `512` | Batch sizes |

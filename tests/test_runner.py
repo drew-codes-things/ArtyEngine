@@ -14,7 +14,7 @@ from arty_engine.gpu import GpuMemory
 from arty_engine.runner import FOREVER, LoadError, RunnerPool, build_arguments, compact_tool_definitions, kv_cache_mb
 from arty_engine.store import ModelStore
 from fake_runner import KEY_FILE_MODES, FakeLauncher
-from fake_store import add_model, build_store
+from fake_store import QWEN3, add_model, build_store
 
 LOAD_WAIT_SECONDS = 10
 
@@ -208,6 +208,88 @@ def test_compact_tool_json_off_runs_the_model_s_own_template(tmp_path):
 def test_context_is_capped_at_what_the_model_supports(tmp_path):
     pool, store, _ = make_pool(tmp_path)
     assert pool.plan(store.get("qwen3:14b"), 100000).ctx == 40960
+
+
+def test_a_model_s_own_context_setting_is_used_when_the_request_asks_none(tmp_path):
+    pool, store, _ = make_pool(tmp_path, model_settings={"qwen3:14b": {"ctx": 20000}})
+    assert pool.plan(store.get("qwen3:14b"), None).ctx == 20000
+    assert pool.plan(store.get("qwen3:14b"), 8192).ctx == 8192
+    assert pool.plan(store.get("looker:9b"), None).ctx == pool.config.default_ctx
+
+
+def test_a_model_s_context_cap_limits_what_a_request_can_ask(tmp_path):
+    pool, store, _ = make_pool(tmp_path, model_settings={"qwen3:14b": {"max_ctx": 16384}})
+    assert pool.plan(store.get("qwen3:14b"), 32768).ctx == 16384
+    assert pool.plan(store.get("qwen3:14b"), 8192).ctx == 8192
+    assert pool.plan(store.get("qwen3:14b"), None).ctx == 12288
+    assert pool.plan(store.get("looker:9b"), 32768).ctx == 32768
+
+
+def test_a_context_setting_must_be_a_positive_whole_number(tmp_path):
+    for key in ("ctx", "max_ctx"):
+        for bad in (0, -1, 1.5, "big", True, 2 ** 31):
+            with pytest.raises(ValueError, match=f"{key} must be a whole number"):
+                Config(store=str(tmp_path), model_settings={"qwen3:14b": {key: bad}})
+
+
+def test_a_model_s_own_context_beats_its_params_but_not_a_request(tmp_path):
+    pool, store, _ = make_pool(tmp_path, model_settings={"paramed": {"ctx": 20000}})
+    add_model(tmp_path / "other", "paramed", "latest", QWEN3, {"blk.0.w": (10, 10)}, params={"num_ctx": 8192})
+    model = store.get("paramed")
+    assert pool.plan(model, None).ctx == 20000
+    assert pool.plan(model, 4096).ctx == 4096
+    pool_without, store_without, _ = make_pool(tmp_path / "plain")
+    add_model(tmp_path / "plain" / "other", "paramed", "latest", QWEN3, {"blk.0.w": (10, 10)}, params={"num_ctx": 8192})
+    assert pool_without.plan(store_without.get("paramed"), None).ctx == 8192
+
+
+def test_a_short_name_and_a_latest_tag_find_the_same_context_setting(tmp_path):
+    pool, store, _ = make_pool(tmp_path, model_settings={"untemplated": {"ctx": 20000}})
+    assert pool.plan(store.get("untemplated:latest"), None).ctx == 20000
+
+
+def test_different_requests_over_the_cap_reuse_one_runner(tmp_path):
+    pool, store, launcher = make_pool(tmp_path, model_settings={"qwen3:14b": {"max_ctx": 16384}})
+    model = store.get("qwen3:14b")
+    for asked in (32768, 20000, 40000):
+        runner, _ = pool.acquire(model, asked)
+        pool.release(runner, FOREVER)
+    assert len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_request_over_the_cap_is_logged_once_per_load_not_per_request(tmp_path, caplog):
+    pool, store, _ = make_pool(tmp_path, model_settings={"qwen3:14b": {"max_ctx": 16384}})
+    model = store.get("qwen3:14b")
+    with caplog.at_level(logging.INFO):
+        for asked in (32768, 20000, 40000):
+            runner, _ = pool.acquire(model, asked)
+            pool.release(runner, FOREVER)
+    lines = [record.getMessage() for record in caplog.records if "max_ctx caps it" in record.getMessage()]
+    assert len(lines) == 1 and "asked for a context of 32768" in lines[0] and "caps it at 16384" in lines[0]
+    pool.shutdown()
+
+
+def test_a_cap_that_comes_from_the_models_own_ctx_is_not_logged_as_asked(tmp_path, caplog):
+    pool, store, _ = make_pool(tmp_path, model_settings={"qwen3:14b": {"ctx": 30000, "max_ctx": 16384}})
+    with caplog.at_level(logging.INFO):
+        runner, _ = pool.acquire(store.get("qwen3:14b"), None)
+        pool.release(runner, FOREVER)
+    assert "was asked for a context" not in caplog.text
+    pool.shutdown()
+
+
+def test_a_context_above_the_cap_is_warned_about_at_start(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING):
+        pool, store, _ = make_pool(tmp_path, model_settings={"qwen3:14b": {"ctx": 30000, "max_ctx": 16384}})
+    assert "ctx 30000 is above max_ctx 16384" in caplog.text
+    assert pool.plan(store.get("qwen3:14b"), None).ctx == 16384
+
+
+def test_a_context_setting_on_an_embedding_model_is_warned_about_at_start(tmp_path, caplog):
+    with caplog.at_level(logging.WARNING):
+        make_pool(tmp_path, model_settings={"nomic-embed-text": {"max_ctx": 1024}})
+    assert "no effect on an embedding model" in caplog.text
 
 
 def test_speculative_settings_add_draft_arguments(tmp_path):
@@ -562,3 +644,19 @@ def test_two_model_settings_for_the_same_model_are_refused():
 def test_a_batch_larger_than_the_context_is_cut_to_the_context(tmp_path):
     pool, store, _ = make_pool(tmp_path)
     assert pool.plan(store.get("qwen3:14b"), 512, load_options={"batch": 4096}).load_options["batch"] == 512
+
+
+def test_a_damaged_model_with_a_context_setting_does_not_stop_the_engine_starting(tmp_path, caplog):
+    other = tmp_path / "other"
+    build_store(other)
+    add_model(other, "cut", "1", QWEN3, {"blk.0.w": (4, 4)})
+    ModelStore([other]).get("cut:1").model_path.write_bytes(b"GGUF")
+    add_model(other, "gone", "1", QWEN3, {"blk.0.w": (4, 4)})
+    ModelStore([other]).get("gone:1").model_path.unlink()
+    bad = add_model(other, "bad", "1", QWEN3, {"blk.0.w": (4, 4)})
+    bad.write_text("not json")
+    settings = {name: {"max_ctx": 4096} for name in ("cut:1", "gone:1", "bad:1", "qwen3:14b")}
+    with caplog.at_level(logging.WARNING):
+        pool, store, _ = make_pool(tmp_path, model_settings=settings)
+    assert pool.plan(store.get("qwen3:14b"), 32768).ctx == 4096
+    assert caplog.text.count("could not tell whether it is an embedding model") >= 1
