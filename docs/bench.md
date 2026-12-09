@@ -9,6 +9,11 @@ reads). `bench-args.sh` also points at the brain's `/srv/ai/brain/system-prompt.
 repository's `tests/fixtures/`. `bench/bench.py` measures a server on load time, first token, generation speed,
 Arty's chat battery, coding edits and vision.
 
+Every rate and count in the result file is computed by `bench/throughput.py` from the server's token counts and
+durations (nanoseconds). A value the server did not report, or reported as negative or not finite, is the string
+`"unavailable"` rather than 0. With `--show-inputs` each rate becomes `{"value", "unit", "samples"}`, where the
+samples list the tokens and seconds behind it. `unavailable_speeds` counts the rates a median left out.
+
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It
 stops without benching when that port already answers before the start, when the unit is not running, or when the

@@ -3,7 +3,6 @@ import ast
 import base64
 import json
 import operator
-import statistics
 import subprocess
 import sys
 import tempfile
@@ -18,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arty_engine import gpu
 from coding_tasks import TASKS
+from throughput import generated_rate, median_rate, median_seconds, prompt_rate, shown, token_total, unavailable_count
 
 TIMEOUT_SECONDS = 900
 DEFAULT_CONTEXT_TOKENS = 24576
@@ -108,16 +108,6 @@ def unload_all(base: str) -> None:
     time.sleep(2)
 
 
-def tokens_per_second(reply: dict) -> float:
-    duration = reply.get("eval_duration") or 0
-    return round(reply.get("eval_count", 0) / (duration / 1e9), 1) if duration else 0.0
-
-
-def prompt_tokens_per_second(reply: dict) -> float:
-    duration = reply.get("prompt_eval_duration") or 0
-    return round(reply.get("prompt_eval_count", 0) / (duration / 1e9), 1) if duration else 0.0
-
-
 def long_prompt(system_prompt: str) -> list[dict]:
     return [{"role": "system", "content": system_prompt}, {"role": "user", "content": "what's on my calendar this week?"}]
 
@@ -126,7 +116,7 @@ def never() -> bool:
     return False
 
 
-def speed(base: str, model: str, system_prompt: str, tools: list, context: int = DEFAULT_CONTEXT_TOKENS) -> dict:
+def speed(base: str, model: str, system_prompt: str, tools: list, context: int = DEFAULT_CONTEXT_TOKENS, show_inputs: bool = False) -> dict:
     brain_options = {**BRAIN_OPTIONS, "num_ctx": context}
     unload_all(base)
     baseline = vram_used_mb()
@@ -144,14 +134,16 @@ def speed(base: str, model: str, system_prompt: str, tools: list, context: int =
                                         "options": {"temperature": 0, "seed": 1, "num_ctx": context, "num_predict": STORY_TOKENS},
                                         "messages": [{"role": "user", "content": "Write a 500-word story about a lighthouse keeper."}]})
                for _ in range(SPEED_REPEATS)]
+    story_speeds = [generated_rate([story]) for story in stories]
     return {
         "load_seconds": round(load_seconds, 2), "vram_mb": vram,
-        "first_token_short_seconds": round(statistics.median(item["first_token_seconds"] or 0 for item in short), 3),
+        "first_token_short_seconds": median_seconds(item["first_token_seconds"] for item in short),
         "first_token_long_cold_seconds": round(long_cold["first_token_seconds"] or long_cold["wall_seconds"], 3),
         "first_token_long_warm_seconds": round(long_warm["first_token_seconds"] or long_warm["wall_seconds"], 3),
-        "long_prompt_tokens": long_cold.get("prompt_eval_count", 0), "prompt_tokens_per_second": prompt_tokens_per_second(long_cold),
-        "generate_tokens_per_second": round(statistics.median(tokens_per_second(story) for story in stories), 1),
-        "story_tokens": stories[-1].get("eval_count", 0),
+        "long_prompt_tokens": token_total([long_cold], "prompt_eval_count"), "prompt_tokens_per_second": shown(prompt_rate([long_cold]), [long_cold], "prompt_eval_count", "prompt_eval_duration", show_inputs),
+        "generate_tokens_per_second": shown(median_rate(story_speeds), stories, "eval_count", "eval_duration", show_inputs),
+        "unavailable_speeds": unavailable_count(story_speeds),
+        "story_tokens": token_total(stories[-1:], "eval_count"),
     }
 
 
@@ -276,21 +268,21 @@ def sandbox_problem() -> str:
     return run_check("probe.py", "", SANDBOX_PROBE)
 
 
-def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never) -> dict:
-    results, stopped_early = [], False
+def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
+              show_inputs: bool = False) -> dict:
+    results, speeds, stopped_early = [], [], False
     for task in TASKS:
         if stop():
             stopped_early = True
             break
         source, history = task.source, [{"role": "system", "content": CODE_SYSTEM}, {"role": "user", "content":
                    f"{task.request}\n\n{task.path}:\n{numbered(task.source)}"}]
-        started, generated, generating_seconds, problem = time.monotonic(), 0, 0.0, ""
+        started, replies, problem = time.monotonic(), [], ""
         try:
             for _ in range(MAX_TOOL_ROUNDS):
                 reply = call(base, "/api/chat", {"model": model, "stream": False, "think": False, "keep_alive": -1, "tools": edit_tools,
                                                  "options": {**CODE_OPTIONS, "num_ctx": context}, "messages": history})
-                generated += reply.get("eval_count", 0)
-                generating_seconds += (reply.get("eval_duration") or 0) / 1e9
+                replies.append(reply)
                 calls = reply["message"].get("tool_calls") or []
                 if not calls:
                     break
@@ -303,14 +295,16 @@ def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CO
         except Exception as error:
             problem = f"{type(error).__name__}: {error}"
         failure = problem or ("no edit made" if source == task.source else run_check(task.path, source, task.check))
+        speed_of_task = generated_rate(replies)
+        speeds.append(speed_of_task)
         results.append({"task": task.name, "passed": not failure, "failure": failure, "seconds": round(time.monotonic() - started, 1),
-                        "generated_tokens": generated, "tokens_per_second": round(generated / generating_seconds, 1) if generating_seconds else 0.0})
+                        "generated_tokens": token_total(replies, "eval_count"),
+                        "tokens_per_second": shown(speed_of_task, replies, "eval_count", "eval_duration", show_inputs)})
     passed = sum(result["passed"] for result in results)
-    tokens = sum(result["generated_tokens"] for result in results)
+    tokens = token_total(results, "generated_tokens")
     seconds = sum(result["seconds"] for result in results)
-    speeds = [result["tokens_per_second"] for result in results]
     return {"passed": passed, "cases": len(results), "total_seconds": round(seconds, 1), "generated_tokens": tokens,
-            "median_tokens_per_second": statistics.median(speeds) if speeds else 0.0, "results": results,
+            "median_tokens_per_second": median_rate(speeds), "unavailable_speeds": unavailable_count(speeds), "results": results,
             "stopped_early": stopped_early}
 
 
@@ -353,6 +347,7 @@ def main() -> int:
     parser.add_argument("--edit-tools", required=True, help="the CLI's read_file and edit_file definitions (JSON list)")
     parser.add_argument("--output", required=True)
     parser.add_argument("--num-ctx", type=int, default=DEFAULT_CONTEXT_TOKENS, help="context size sent with every request")
+    parser.add_argument("--show-inputs", action="store_true", help="report the token counts and seconds behind every tokens-per-second figure")
     parser.add_argument("--stop-file", default="", help="when this file appears, finish the case in progress and stop")
     arguments = parser.parse_args()
     sys.path.insert(0, arguments.support)
@@ -373,7 +368,7 @@ def main() -> int:
     save("num_ctx", context)
     jobs = []
     if "speed" in parts:
-        jobs += [(f"speed:{model}", partial(speed, base, model, system_prompt, tools, context)) for model in arguments.speed_models.split(",")]
+        jobs += [(f"speed:{model}", partial(speed, base, model, system_prompt, tools, context, arguments.show_inputs)) for model in arguments.speed_models.split(",")]
     if "chat" in parts:
         jobs.append((f"chat:{arguments.model}", partial(chat_eval, base, arguments.model, system_prompt, tools, context, stop)))
     if "code" in parts:
@@ -381,7 +376,7 @@ def main() -> int:
         if problem:
             save("code", {"skipped": f"sandbox check failed: {problem}"})
         else:
-            jobs += [(f"code:{model}", partial(code_eval, base, model, edit_tools, context, stop)) for model in arguments.code_models.split(",")]
+            jobs += [(f"code:{model}", partial(code_eval, base, model, edit_tools, context, stop, arguments.show_inputs)) for model in arguments.code_models.split(",")]
     if "vision" in parts:
         images = Path(arguments.support) / "eval_images"
         jobs.append((f"vision:{arguments.vision_model}", partial(vision_eval, base, arguments.vision_model, images, context, stop)))

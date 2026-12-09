@@ -90,3 +90,47 @@ def test_the_speed_part_reports_the_growth_an_amd_card_shows(monkeypatch):
     monkeypatch.setattr(bench, "stream", lambda base, body: {"first_token_seconds": 0.1, "wall_seconds": 0.2, "content": "hi"})
     monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
     assert bench.speed("http://127.0.0.1:9", "qwen3:14b", "You are Arty.", [])["vram_mb"] == 9000
+
+
+def test_code_report_shows_inputs_and_units_on_request(tmp_path, monkeypatch, answers_without_edits):
+    monkeypatch.setattr(sys, "argv", bench_arguments(tmp_path, "--show-inputs"))
+    assert bench.main() == 0
+    result = json.loads((tmp_path / "bench.json").read_text())["code:qwen3:14b"]["results"][0]
+    assert result["tokens_per_second"] == {"value": 30.0, "unit": "tok/s", "samples": [{"tokens": 3, "seconds": 0.1}]}
+
+
+def test_code_report_says_unavailable_when_the_server_sent_no_duration(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "call", lambda base, path, body=None, timeout=bench.TIMEOUT_SECONDS:
+                        {"message": {"content": "Nothing to change."}, "eval_count": 3})
+    monkeypatch.setattr(bench, "sandbox_problem", lambda: "")
+    monkeypatch.setattr(sys, "argv", bench_arguments(tmp_path))
+    assert bench.main() == 0
+    report = json.loads((tmp_path / "bench.json").read_text())["code:qwen3:14b"]
+    assert report["results"][0]["tokens_per_second"] == "unavailable"
+    assert report["median_tokens_per_second"] == "unavailable"
+    assert report["unavailable_speeds"] == len(report["results"])
+
+
+def test_code_report_says_unavailable_when_the_server_sent_no_token_count(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "call", lambda base, path, body=None, timeout=bench.TIMEOUT_SECONDS:
+                        {"message": {"content": "Nothing to change."}, "eval_duration": 100_000_000})
+    monkeypatch.setattr(bench, "sandbox_problem", lambda: "")
+    monkeypatch.setattr(sys, "argv", bench_arguments(tmp_path))
+    assert bench.main() == 0
+    report = json.loads((tmp_path / "bench.json").read_text())["code:qwen3:14b"]
+    assert report["results"][0]["generated_tokens"] == "unavailable"
+    assert report["generated_tokens"] == "unavailable"
+
+
+def test_the_speed_part_says_unavailable_for_counts_and_first_tokens_it_never_got(monkeypatch):
+    monkeypatch.setattr(bench.gpu, "nvidia_card_memory", lambda: None)
+    monkeypatch.setattr(bench.gpu, "amd_card_memory", lambda drm=None: None)
+    monkeypatch.setattr(bench, "call", lambda base, path, body=None, timeout=bench.TIMEOUT_SECONDS:
+                        {"models": []} if path == "/api/ps" else {"eval_duration": 100_000_000})
+    monkeypatch.setattr(bench, "stream", lambda base, body: {"first_token_seconds": None, "wall_seconds": 0.2, "content": ""})
+    monkeypatch.setattr(bench.time, "sleep", lambda seconds: None)
+    result = bench.speed("http://127.0.0.1:9", "qwen3:14b", "You are Arty.", [])
+    assert result["first_token_short_seconds"] == "unavailable"
+    assert result["long_prompt_tokens"] == "unavailable"
+    assert result["story_tokens"] == "unavailable"
+    assert result["unavailable_speeds"] == bench.SPEED_REPEATS
