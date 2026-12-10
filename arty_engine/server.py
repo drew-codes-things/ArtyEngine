@@ -406,7 +406,9 @@ def ps_entry(runner: Runner) -> dict:
     expires = (datetime.fromtimestamp(runner.expires_wall, tz=timezone.utc) if runner.expires_wall else None)
     return {"name": model.name, "model": model.name, "size": max(size, measured * gpu.MIB), "digest": model.digest, "details": model.details,
             "expires_at": iso_time(expires) if expires else FAR_FUTURE, "size_vram": measured * gpu.MIB if measured else size,
-            "context_length": runner.plan.ctx, "speculative": runner.plan.speculative.draft or runner.plan.speculative.spec_type or "",
+            "context_length": runner.plan.ctx, "context_origin": runner.plan.ctx_origin,
+            "context_free_mb": runner.plan.ctx_free_mb, "context_placement": runner.plan.ctx_placement,
+            "context_note": runner.plan.ctx_note, "speculative": runner.plan.speculative.draft or runner.plan.speculative.spec_type or "",
             "rpc_workers": [{"label": worker.label, "address": worker.address} for worker in runner.plan.workers],
             "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary)}
 

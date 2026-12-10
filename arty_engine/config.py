@@ -44,6 +44,10 @@ class Runtime:
 DEFAULT_LISTEN = "127.0.0.1:11438"
 
 
+class ImpliedContext(int):
+    pass
+
+
 @dataclass
 class Config:
     listen: str = DEFAULT_LISTEN
@@ -54,7 +58,8 @@ class Config:
     state_dir: str = "/srv/ai/arty-engine/state"
     vram_budget_mb: int = 11500
     load_overhead_mb: int = 700
-    default_ctx: int = 12288
+    default_ctx: int = ImpliedContext(12288)
+    auto_ctx: bool | None = None
     kv_cache_type: str = "q8_0"
     flash_attn: str = "auto"
     batch: int = 1024
@@ -99,8 +104,20 @@ class Config:
         check_runtime_choices(self.model_settings, self.named_runtimes)
         if not isinstance(self.runtime_url, str) or (self.runtime_url and not self.runtime_url.startswith(("https://", "http://"))):
             raise ValueError("runtime_url must be empty or an http(s) address of a runtime zip")
+        if self.auto_ctx is not None and not isinstance(self.auto_ctx, bool):
+            raise ValueError("auto_ctx must be true or false")
         if not isinstance(self.thinking_leakers, list) or not all(isinstance(name, str) for name in self.thinking_leakers):
             raise ValueError("thinking_leakers must be a list of model names")
+
+    @property
+    def auto_sizing(self) -> bool:
+        if self.auto_ctx is None:
+            return not self.default_ctx_given
+        return self.auto_ctx
+
+    @property
+    def default_ctx_given(self) -> bool:
+        return not isinstance(self.default_ctx, ImpliedContext)
 
     @property
     def runtime_folder(self) -> Path:

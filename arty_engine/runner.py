@@ -16,6 +16,8 @@ from functools import partial
 from pathlib import Path
 
 from . import gpu, rpc
+from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, AutoContext, MemoryReading,
+                      SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb, kv_shape, largest_count)
 from .scrub import scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
@@ -44,8 +46,6 @@ PRIVATE_FOLDER_MODE = 0o700
 LOG_DRAIN_SECONDS = 2
 DEATH_WAIT_SECONDS = 3.0
 DEATH_POLL_SECONDS = 0.1
-KV_BYTES_PER_ELEMENT = {"f32": 4.0, "f16": 2.0, "bf16": 2.0, "q8_0": 1.0625, "q5_0": 0.6875, "q5_1": 0.75,
-                        "q4_0": 0.5625, "q4_1": 0.625, "iq4_nl": 0.5625}
 DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
 DURATION_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
 FOREVER = None
@@ -118,23 +118,45 @@ def free_port() -> int:
         return probe.getsockname()[1]
 
 
-def largest_count(value) -> int:
-    if isinstance(value, list):
-        return max((whole_number(item) for item in value), default=0)
-    return whole_number(value)
+UNREADABLE_NOTE = "free memory could not be read, so default_ctx is used"
+UNLOAD_NOTE = "default_ctx is used: it fits once an idle model is unloaded, which loading it does"
+LAYOUT_NOTE = "the layout is set by hand, so default_ctx is used"
+SHAPE_NOTE = "the model's attention shape is not in its file, so default_ctx is used"
+NO_SPLIT = "none"
+SIZED_BY_THE_ENGINE = (ORIGIN_AUTO, ORIGIN_DEFAULT)
+UNQUANTIZED_CACHE_TYPES = ("f32", "f16", "bf16")
+CACHE_TYPE_FLAGS = {"-ctk": 0, "--cache-type-k": 0, "-ctv": 1, "--cache-type-v": 1}
+UNKNOWN_LIMIT_FOR_DEFAULT = 2 ** 31 - 1
+BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
 
 
-def kv_cache_mb(model: Model, ctx: int, cache_type: str) -> int:
-    info = model.gguf
-    layers = info.arch_number("block_count")
-    heads = largest_count(info.arch_value("attention.head_count"))
-    kv_heads = largest_count(info.arch_value("attention.head_count_kv")) or heads
-    embedding = info.arch_number("embedding_length")
-    head_dim = embedding // heads if heads else 0
-    key_length = info.arch_number("attention.key_length") or head_dim
-    value_length = info.arch_number("attention.value_length") or head_dim
-    elements = layers * kv_heads * (key_length + value_length) * ctx
-    return int(elements * KV_BYTES_PER_ELEMENT.get(cache_type, 2.0) / gpu.MIB)
+def cache_types_in(extra_args: list, default: str) -> list[str]:
+    types = [default, default]
+    arguments = [str(item) for item in extra_args]
+    for position, argument in enumerate(arguments):
+        flag, joined, value = argument.partition("=")
+        if flag not in CACHE_TYPE_FLAGS:
+            continue
+        if not joined:
+            value = arguments[position + 1] if position + 1 < len(arguments) else default
+        types[CACHE_TYPE_FLAGS[flag]] = value
+    return types
+
+
+def lays_out_by_hand(settings: dict, load_options: dict) -> bool:
+    return (any(key in settings for key in BY_HAND_SETTINGS) or settings.get("fit") is False
+            or "gpu_layers" in load_options)
+
+
+@dataclass
+class ChosenContext:
+    ctx: int
+    origin: str
+    capped_from: int = 0
+    free_mb: int | None = None
+    placement: str = ""
+    note: str = ""
+    held: bool = False
 
 
 @dataclass
@@ -155,6 +177,11 @@ class LaunchPlan:
     slot_dir: Path | None = None
     extra_args: list = field(default_factory=list)
     capped_from: int = 0
+    ctx_origin: str = ORIGIN_DEFAULT
+    ctx_free_mb: int | None = None
+    ctx_placement: str = ""
+    ctx_note: str = ""
+    ctx_held: bool = False
 
     @property
     def key(self) -> tuple:
@@ -321,7 +348,7 @@ def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) 
 
 class RunnerPool:
     def __init__(self, config: Config, store: ModelStore, launcher=subprocess.Popen, memory=None, backend: Backend | None = None,
-                 prober=rpc.probe):
+                 prober=rpc.probe, memories=None, ram=None):
         self.backend = backend or resolve_backend(config)
         self.runtime_folder = config.runtime_folder
         self.config = replace(config, runner_binary=locate_binary(self.backend.runner_binary, SERVER),
@@ -335,6 +362,8 @@ class RunnerPool:
         warn_about_context_settings(config, store)
         self.launcher = launcher
         self.memory = memory or partial(gpu.card_memory, self.backend.name)
+        self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.name))
+        self.ram = ram or gpu.host_memory_available_mb
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
         self.runners: dict[str, Runner] = {}
         self.loading: dict[int, Runner] = {}
@@ -353,19 +382,10 @@ class RunnerPool:
     def plan(self, model: Model, ctx: int | None, cpu_only: bool = False, load_options: dict | None = None) -> LaunchPlan:
         cpu_only = cpu_only or self.backend.runs_everything_on_the_cpu
         settings = self.config.settings_for(model.name, self.resolve_name)
-        capped_from = 0
-        if model.is_embedding:
-            ctx = model.context_length or self.config.default_ctx
-        else:
-            asked = int(ctx or 0)
-            ctx = int(ctx or settings.get("ctx") or model.params.get("num_ctx") or self.config.default_ctx)
-            if settings.get("max_ctx") and ctx > settings["max_ctx"]:
-                capped_from = asked if asked > settings["max_ctx"] else 0
-                ctx = settings["max_ctx"]
-            if model.context_length:
-                ctx = min(ctx, model.context_length)
         resolve = self.resolve_name
         speculative = SpeculativeSettings() if model.is_embedding or cpu_only else self.config.speculative_for(model.name, resolve)
+        chosen = self._choose_context(model, ctx, settings, speculative, cpu_only, dict(load_options or {}))
+        ctx = chosen.ctx
         load_options = dict(load_options or {})
         if load_options.get("batch", 0) > ctx:
             load_options["batch"] = ctx
@@ -373,7 +393,9 @@ class RunnerPool:
         plan = LaunchPlan(model=model, ctx=ctx, speculative=speculative, runtime=self._configured_runtime(runtime_name),
                           runtime_name=runtime_name, cpu_only=cpu_only, settings=settings, load_options=load_options,
                           slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name),
-                          extra_args=self.config.extra_args_for(model.name, resolve), capped_from=capped_from)
+                          extra_args=self.config.extra_args_for(model.name, resolve), capped_from=chosen.capped_from,
+                          ctx_origin=chosen.origin, ctx_free_mb=chosen.free_mb, ctx_placement=chosen.placement,
+                          ctx_note=chosen.note, ctx_held=chosen.held)
         if speculative.draft:
             plan.draft_path = self.store.get(resolve(speculative.draft)).model_path
         donor = self.store.template_donor(model)
@@ -382,6 +404,164 @@ class RunnerPool:
         plan.may_leak_thinking = may_leak_thinking(model, donor or model, leakers)
         plan.named_thinking_leaker = model.name in leakers
         return plan
+
+    @staticmethod
+    def _cards_from(memory) -> list[gpu.GpuMemory]:
+        card = memory()
+        return [card] if card else []
+
+    def _choose_context(self, model: Model, asked, settings: dict, speculative: SpeculativeSettings, cpu_only: bool,
+                        load_options: dict) -> ChosenContext:
+        if model.is_embedding:
+            return ChosenContext(model.context_length or self.config.default_ctx,
+                                 ORIGIN_MODEL if model.context_length else ORIGIN_DEFAULT)
+        asked = int(asked or 0)
+        auto = None
+        note = ""
+        if asked:
+            ctx, origin = asked, ORIGIN_REQUEST
+        elif settings.get("ctx"):
+            ctx, origin = settings["ctx"], ORIGIN_SETTING
+        elif model.params.get("num_ctx"):
+            ctx, origin = int(model.params["num_ctx"]), ORIGIN_MODEL
+        else:
+            auto, note = self._auto_context(model, settings, speculative, cpu_only, load_options)
+            ctx, origin = (auto.ctx, auto.origin) if auto else (self.config.default_ctx, ORIGIN_DEFAULT)
+        capped_from = 0
+        if settings.get("max_ctx") and ctx > settings["max_ctx"]:
+            capped_from = asked if asked > settings["max_ctx"] else 0
+            ctx = settings["max_ctx"]
+        if model.context_length:
+            ctx = min(ctx, model.context_length)
+        if auto:
+            return ChosenContext(ctx, origin, capped_from, auto.free_mb, auto.placement, auto.note, auto.held)
+        return ChosenContext(ctx, origin, capped_from, note=note)
+
+    def _auto_context(self, model: Model, settings: dict, speculative: SpeculativeSettings, cpu_only: bool,
+                      load_options: dict) -> tuple[AutoContext | None, str]:
+        if not self.config.auto_sizing:
+            return None, ""
+        if lays_out_by_hand(settings, load_options):
+            return None, LAYOUT_NOTE
+        held = self._held_auto_runner(model.name, cpu_only)
+        if held:
+            return held, ""
+        with self.load_lock:
+            held = self._held_auto_runner(model.name, cpu_only)
+            if held:
+                return held, ""
+            return self._measured_context(model, settings, speculative, cpu_only)
+
+    def _held_auto_runner(self, name: str, cpu_only: bool) -> AutoContext | None:
+        with self.state:
+            held = self.runners.get(name)
+            if held and held.alive and held.plan.ctx_origin in SIZED_BY_THE_ENGINE and held.plan.cpu_only == cpu_only:
+                return AutoContext(held.plan.ctx, True, held.plan.ctx_placement, held.plan.ctx_free_mb or 0, held.plan.ctx_note,
+                                   held.plan.ctx_origin, held=True)
+        return None
+
+    def _measured_context(self, model: Model, settings: dict, speculative: SpeculativeSettings,
+                          cpu_only: bool) -> tuple[AutoContext | None, str]:
+        run = run_settings(settings)
+        cache_type = run.get("kv_cache_type", self.config.kv_cache_type)
+        parallel, ubatch = run.get("parallel", self.config.parallel), run.get("ubatch", self.config.ubatch)
+        models = [model] + ([self.store.get(self.resolve_name(speculative.draft))] if speculative.draft else [])
+        shapes = tuple(kv_shape(found.gguf, parallel, ubatch) for found in models)
+        if any(shape.is_unknown for shape in shapes):
+            return None, SHAPE_NOTE
+        try:
+            weights_mb, off_device_mb = self._weights_mb(model, speculative)
+            reading = self._memory_reading(model.name, settings, cpu_only)
+        except (OSError, ValueError, ModelNotFound) as error:
+            log.warning("could not read memory to size the context of %s (%s); using default_ctx", model.name, error)
+            return None, UNREADABLE_NOTE
+        if reading is None:
+            return None, UNREADABLE_NOTE
+        limit = model.context_length or UNKNOWN_LIMIT_FOR_DEFAULT
+        inputs = SizingInputs(shapes=shapes, cache_type=cache_type, weights_mb=weights_mb, off_device_mb=off_device_mb,
+                              expert_mb=int(model.gguf.expert_bytes / gpu.MIB), reading=reading, cpu_only=cpu_only,
+                              model_limit=model.context_length, overhead_mb=self.config.load_overhead_mb, ubatch=ubatch,
+                              heads=largest_count(model.gguf.arch_value("attention.head_count")),
+                              flash_attention=self._flash_attention_applies(run, cache_type, model.name),
+                              good_enough=min(self.config.default_ctx, limit),
+                              fixed_mb=VISION_BUFFER_MB if model.projector_path else 0)
+        return self._best_context(model, settings, cpu_only, inputs)
+
+    def _best_context(self, model: Model, settings: dict, cpu_only: bool, inputs: SizingInputs) -> tuple[AutoContext | None, str]:
+        chosen = choose_on_cards(inputs)
+        if chosen is None:
+            return None, UNREADABLE_NOTE
+        if chosen.fits:
+            return chosen, ""
+        if not cpu_only:
+            credited_reading = self._memory_reading(model.name, settings, cpu_only, credit_idle=True)
+            if credited_reading is None:
+                return None, UNREADABLE_NOTE
+            credited = replace(inputs, reading=credited_reading)
+            if choose_on_cards(credited).fits:
+                return None, UNLOAD_NOTE
+            chosen = choose_spilled(credited)
+            if chosen is None:
+                chosen = choose_on_cards(credited)
+                log.warning("%s: %s; using default_ctx %d", model.name, chosen.note, self.config.default_ctx)
+                return None, f"{chosen.note}, so default_ctx {self.config.default_ctx} is used and the runtime fits what it can"
+            if chosen.fits:
+                return chosen, ""
+        log.warning("%s: %s; using default_ctx %d", model.name, chosen.note, self.config.default_ctx)
+        return None, f"{chosen.note}, so default_ctx {self.config.default_ctx} is used"
+
+    def _weights_mb(self, model: Model, speculative: SpeculativeSettings) -> tuple[int, int]:
+        off_device = model.gguf.per_layer_embedding_bytes
+        size = model.model_path.stat().st_size - off_device
+        if model.projector_path:
+            size += model.projector_path.stat().st_size
+        if speculative.draft:
+            size += self.store.get(self.resolve_name(speculative.draft)).model_path.stat().st_size
+        return int(size / gpu.MIB), int(off_device / gpu.MIB)
+
+    def _memory_reading(self, name: str, settings: dict, cpu_only: bool, credit_idle: bool = False) -> MemoryReading | None:
+        ram = self.ram()
+        if cpu_only:
+            return MemoryReading(ram_free_mb=ram)
+        cards = self._cards_the_runner_can_use(settings)
+        if not cards:
+            return None
+        with self.state:
+            own = self.runners.get(name)
+            alive = [runner for runner in self.runners.values() if runner.alive]
+        leaving = [runner for runner in alive if runner is own or (credit_idle and runner.in_flight == 0)]
+        staying = [runner for runner in alive if runner not in leaving]
+        measured = self.process_memory() if leaving else {}
+        returned = sum(measured.get(runner.process.pid) or runner.estimate_mb for runner in leaving)
+        free = [card.free_mb for card in cards]
+        free[0] += returned
+        others = sum(runner.estimate_mb for runner in staying)
+        return MemoryReading(gpu_free_mb=tuple(sorted(free, reverse=True)), ram_free_mb=ram,
+                             gpu_cap_mb=max(0, self.config.vram_budget_mb - others))
+
+    def _flash_attention_applies(self, run: dict, cache_type: str, name: str) -> bool:
+        setting = run.get("flash_attn", self.config.flash_attn)
+        extra_args = self.config.extra_args_for(name, self.resolve_name)
+        types = cache_types_in(extra_args, cache_type)
+        return setting == "on" or (setting == "auto" and not any(kind in UNQUANTIZED_CACHE_TYPES for kind in types))
+
+    def _cards_the_runner_can_use(self, settings: dict) -> list[gpu.GpuMemory] | None:
+        nvidia = self.backend.name in gpu.NVIDIA_BACKENDS
+        visible = os.environ.get("CUDA_VISIBLE_DEVICES" if nvidia else "HIP_VISIBLE_DEVICES")
+        everything = list(self.memories())
+        by_uuid = nvidia and gpu.names_cards_by_uuid(visible)
+        cards = gpu.cards_by_uuid(everything, gpu.nvidia_uuids(), visible) if by_uuid else gpu.visible_cards(everything, visible)
+        if cards is None:
+            return None
+        if "devices" in settings:
+            cards = gpu.named_devices(cards, settings["devices"])
+            if cards is None:
+                return None
+        if settings.get("split_mode") == NO_SPLIT:
+            cards = cards[settings.get("main_gpu", 0):][:1]
+        if nvidia and not by_uuid:
+            return gpu.smallest_cards(everything, cards, gpu.nvidia_names)
+        return cards
 
     def _configured_runtime(self, name: str) -> Runtime:
         if name == DEFAULT_RUNTIME_NAME:
@@ -428,13 +608,18 @@ class RunnerPool:
         return path
 
     def full_estimate_mb(self, plan: LaunchPlan) -> int:
-        files = plan.model.model_path.stat().st_size
+        files = plan.model.model_path.stat().st_size - plan.model.gguf.per_layer_embedding_bytes
         if plan.model.projector_path:
             files += plan.model.projector_path.stat().st_size
         if plan.draft_path:
             files += plan.draft_path.stat().st_size
         cache_type = plan.run.get("kv_cache_type", self.config.kv_cache_type)
-        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, plan.ctx, cache_type)
+        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
+                                                           plan.run.get("ubatch", self.config.ubatch))
+        if plan.draft_path and not plan.model.is_embedding:
+            draft = self.store.get(self.resolve_name(plan.speculative.draft))
+            kv += kv_cache_mb(draft, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
+                              plan.run.get("ubatch", self.config.ubatch))
         return int(files / gpu.MIB) + kv + self.config.load_overhead_mb
 
     def estimate_mb(self, plan: LaunchPlan) -> int:
@@ -448,22 +633,25 @@ class RunnerPool:
 
     def acquire(self, model: Model, ctx: int | None, cpu_only: bool = False,
                 load_options: dict | None = None) -> tuple[Runner, float]:
-        plan = self.plan(model, ctx, cpu_only, load_options)
-        runner = self._reuse(plan)
-        if runner:
-            return runner, 0.0
-        with self.load_lock:
+        while True:
+            plan = self.plan(model, ctx, cpu_only, load_options)
             runner = self._reuse(plan)
             if runner:
                 return runner, 0.0
-            if plan.uses_named_runtime:
-                plan.runtime = self._installed_runtime(plan)
-            self._retire(model.name)
-            runner = self._load(plan)
-            with self.state:
-                runner.in_flight = 1
-                self.runners[model.name] = runner
-            return runner, runner.load_seconds
+            with self.load_lock:
+                runner = self._reuse(plan)
+                if runner:
+                    return runner, 0.0
+                if plan.ctx_held and not self._is_loaded(model.name):
+                    continue
+                if plan.uses_named_runtime:
+                    plan.runtime = self._installed_runtime(plan)
+                self._retire(model.name)
+                runner = self._load(plan)
+                with self.state:
+                    runner.in_flight = 1
+                    self.runners[model.name] = runner
+                return runner, runner.load_seconds
 
     def _load(self, plan: LaunchPlan) -> Runner:
         try:
@@ -552,6 +740,11 @@ class RunnerPool:
             for worker in runner.plan.workers:
                 used_by.setdefault(worker.address, []).append(runner.name)
         return self.health.describe(used_by)
+
+    def _is_loaded(self, name: str) -> bool:
+        with self.state:
+            runner = self.runners.get(name)
+            return bool(runner and runner.alive)
 
     def _reuse(self, plan: LaunchPlan) -> Runner | None:
         with self.state:

@@ -20,6 +20,7 @@ LOAD_WAIT_SECONDS = 10
 
 
 def make_pool(tmp_path, launcher=None, budget=11500, free_mb=12000, **settings):
+    settings.setdefault("auto_ctx", False)
     config = Config(store=str(tmp_path / "own"), model_roots=[str(tmp_path / "other")], state_dir=str(tmp_path / "state"),
                     runner_binary="/opt/runtime/server", vram_budget_mb=budget, load_overhead_mb=100, **settings)
     store = ModelStore(config.roots)

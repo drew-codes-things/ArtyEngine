@@ -12,7 +12,8 @@
 | `state_dir` | `/srv/ai/arty-engine/state` | Logs of each runtime process and borrowed chat templates |
 | `vram_budget_mb` | `11500` | Models are unloaded, least recently used first, to keep the loaded ones under this |
 | `load_overhead_mb` | `700` | Added to each model's estimate for buffers |
-| `default_ctx` | `12288` | Context size when a request, the model's `ctx` setting and the model's own parameters give none |
+| `default_ctx` | `12288` | Context size when a request, the model's `ctx` setting and the model's own parameters give none. A `default_ctx` written in the config always wins over the automatic size; left out, it is also the fallback when the automatic size cannot be worked out (see [Automatic context size](#automatic-context-size)) |
+| `auto_ctx` | unset | Fill the gap with a context size worked out from the free memory. Unset means on when the config does not name `default_ctx`; `true` is on even when it does (`default_ctx` is then the smallest size used); `false` is off |
 | `kv_cache_type` | `q8_0` | KV cache type |
 | `flash_attn` | `auto` | Flash attention |
 | `batch`, `ubatch` | `1024`, `512` | Batch sizes |
@@ -213,3 +214,80 @@ container) that way.
 `draft_ctx` is accepted in `speculative` but not passed to the runtime yet. Pulls from Hugging Face send `HF_TOKEN`
 from the environment when it is set, for gated repositories. Without it, Hugging Face answers 401 for a repository
 that is missing, private or gated, and the engine passes that on as 404; a refused token is a 502.
+
+## Automatic context size
+
+A model's context size is, in order: the request's `num_ctx` (origin `request`), the model's `ctx` setting (`setting`),
+the `num_ctx` in the model's own parameters (`model`), then the automatic size (`auto`). `max_ctx` caps whichever
+wins and the model's trained length caps it again. Embedding models keep the trained length (origin `model`).
+
+Automatic sizing only fills a gap. It is not used, and the origin is `default` with `default_ctx` as the size, when:
+
+- the config file names `default_ctx` and does not say `auto_ctx: true` (the shipped `deploy/engine.json` does, so it keeps its 24576);
+- `auto_ctx` is `false`;
+- the model's layout is set by hand: `gpu_layers`, `tensor_split`, `tensor_overrides`, `cpu_moe`, `cpu_moe_layers`,
+  `kv_offload`, `fit: false`, or a request that sets `num_gpu` above 0 (a fixed layout was tuned for one size);
+- the free memory cannot be read, or the model file does not say what its attention looks like;
+- the model needs more than what is free even for `default_ctx` (the runtime then fits what it can, as it always did).
+
+`context_note` in `/api/ps` says which of these applied.
+
+The automatic size is the largest multiple of 256 tokens whose cache and buffers fit next to the weights, and it is never
+used when it is smaller than `default_ctx`:
+
+1. Free memory is read per card (`nvidia-smi`, `amd-smi`, `rocm-smi` or sysfs) and as available RAM from `/proc/meminfo`,
+   lowered to the room left under the limit of the engine's own cgroup, or of any cgroup above it (versions 1 and 2, so a
+   service's `MemoryMax` counts). Cards hidden by `CUDA_VISIBLE_DEVICES` (or
+   `HIP_VISIBLE_DEVICES`), left out of `devices`, or not the `main_gpu` under `split_mode: none` are not counted.
+2. Each card keeps a safety margin of 10 percent of its free memory, at least 512 MiB, and each card takes
+   `load_overhead_mb` off. The usable total is the sum over cards, capped at `vram_budget_mb` less the models already
+   loaded, with the overhead taken off after the cap. Idle models are not counted as free; when only an unloaded idle
+   model leaves room for `default_ctx`, `default_ctx` is used and loading evicts it as it always did.
+3. The weights are the model file, projector and draft model, less any per-layer embedding tensors (those stay in the
+   memory-mapped file and are not placed on the cards).
+4. The cache is sized by `kv_cache_mb` for the `kv_cache_type`: layers with a sliding window keep only the window
+   (`sliding_window` plus the micro-batch, rounded up to 256, for each parallel slot), layers without attention (hybrid
+   and recurrent models, a zero in `head_count_kv`, all but every `full_attention_interval` layer) keep nothing, and a
+   draft model's cache counts at the same context. The attention buffer that grows with the context is added: 2 bytes
+   per token and micro-batch row with `flash_attn: on`, `4 x heads` when it is off or `auto` with an unquantized (`f16`, `bf16`, `f32`) cache;
+   `auto` counts as on only when both the key and value cache types are quantized (`-ctk`, `-ctv`, `--cache-type-k` and
+   `--cache-type-v` in `extra_args` override `kv_cache_type`), since the runtime requires flash attention for a quantized cache. A model with a projector sets 512 MiB aside for the vision encoder.
+5. If that fits on the cards it is used. A dense model is never traded layers for context: if the cards leave less than
+   `default_ctx`, `default_ctx` is used and the runtime fits what it can. Only a mixture of experts model whose cache and
+   non-expert weights fit on the cards may put its expert tensors in half of the available RAM (after its margin), and
+   then the size is `gpu+ram`. A CPU-only load uses half of the available RAM alone.
+
+`nvidia-smi` lists cards in PCI order, while CUDA numbers them fastest first, so the engine does not assume the two agree
+and leaves the runtime's environment alone. A `CUDA_VISIBLE_DEVICES` made of `GPU-` ids (upper case, each card once) is
+matched to the cards exactly; a repeated card or any other spelling means `default_ctx`. A numeric list ends at its first invalid index, as CUDA
+does, and a list left with no cards means `default_ctx` too. When some of the cards are picked
+by index, `devices` or `main_gpu`, the size is worked out from the cards with the least free memory, unless every card
+has the same name and size.
+
+A model already loaded with an automatic size, or at `default_ctx` because the automatic size did not fit, keeps it, so a
+second request with no `num_ctx` reuses the runner. Only a request that needs a new size waits for a model that is
+loading to finish, so it never reads memory that a load is still filling. Memory is read before the pool is locked. If the held model was unloaded in the meantime, the size is worked out again.
+A model sized automatically may take all of the free memory and budget, so two models that must stay loaded together
+need a `ctx` setting each.
+
+`/api/ps` shows `context_origin`, `context_free_mb` (the free memory the size was worked out from, `null` when it was not),
+`context_placement` (`gpu`, `gpu+ram` or `ram`) and `context_note` next to `context_length`.
+
+Worked example, a dense 8192 MiB model with 40 layers, 8 KV heads and 128 key and value length (81920 bytes per token with
+an f16 cache; 1.0625 bytes per element with q8_0), on a card with 12000 MiB free and `load_overhead_mb` 100 (mask term
+`4 x 40` bytes per token without flash attention):
+
+- the card's usable memory is 12000 - 1200 - 100 = 10700 MiB with a 100 MiB overhead, and the weights take 8192;
+- the rest, 2508 MiB, is divided by the cost per token (cache plus mask), which gives 15360 tokens after rounding down to
+  256, so the size is 15360 (`gpu`). With `flash_attn: on` it is 29696.
+
+A dense 20000 MiB model on that card does not fit, so `default_ctx` is used and the runtime offloads what it can.
+
+For a mixture of experts model of 20000 MiB whose expert tensors are 18000 MiB, with 64000 MiB of RAM available, the cache
+and the 2000 MiB of other weights must sit on the 10100 MiB card, so the cache is at most 8100 MiB and the size is 63232
+(`gpu+ram`) for 49152 bytes of cache per token.
+
+Known limits: the memory a hybrid model keeps per sequence (a few hundred MiB) comes out of the safety margin and is not
+sized; the sliding-window pattern of architectures not in the engine's table (`gemma2`, `gemma3`, `gemma3n`, `gpt-oss`,
+`cohere2`) is treated as full attention, which over-sizes their cache; multi-head latent attention models are sized as if
+they kept a value cache; and the free memory of RPC workers is not read.

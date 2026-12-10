@@ -16,7 +16,11 @@ MOST_HEADER_VALUES = 1_000_000
 MOST_ARRAY_DEPTH = 8
 LARGEST_WHOLE_NUMBER = 2 ** 63
 INLINE_VISION_PREFIXES = ("v.", "mm.")
-TENSOR_TYPE_AND_OFFSET_BYTES = 4 + 8
+PER_LAYER_EMBEDDING_MARKER = "per_layer_token_embd"
+EXPERT_MARKER = "_exps"
+DEFAULT_ALIGNMENT = 32
+TENSOR_TYPE_BYTES = 4
+TENSOR_TYPE_AND_OFFSET_BYTES = TENSOR_TYPE_BYTES + 8
 
 UINT8, INT8, UINT16, INT16, UINT32, INT32, FLOAT32, BOOL, STRING, ARRAY, UINT64, INT64, FLOAT64 = range(13)
 SCALAR_FORMATS = {
@@ -40,6 +44,8 @@ class GgufInfo:
     metadata: dict = field(default_factory=dict)
     parameter_count: int = 0
     has_inline_vision: bool = False
+    per_layer_embedding_bytes: int = 0
+    expert_bytes: int = 0
 
     @property
     def architecture(self) -> str:
@@ -164,6 +170,7 @@ def _read_header(path: Path, handle: BinaryIO) -> GgufInfo:
         raise GgufError(f"the GGUF header has {kv_count} keys; the engine reads at most {MOST_KEYS}")
     reader.count_values(tensor_count)
     info = GgufInfo(version=version)
+    offsets = []
     for _ in range(kv_count):
         key = reader.string("key", MOST_KEY_BYTES)
         info.metadata[key] = reader.value(reader.scalar(UINT32))
@@ -178,8 +185,27 @@ def _read_header(path: Path, handle: BinaryIO) -> GgufInfo:
         for _ in range(dimensions):
             elements *= reader.scalar(UINT64)
         info.parameter_count += elements
-        handle.seek(TENSOR_TYPE_AND_OFFSET_BYTES, 1)
+        handle.seek(TENSOR_TYPE_BYTES, 1)
+        offsets.append((name, reader.scalar(UINT64)))
+    info.per_layer_embedding_bytes = _bytes_of_tensors_named(handle, info, offsets, PER_LAYER_EMBEDDING_MARKER)
+    info.expert_bytes = _bytes_of_tensors_named(handle, info, offsets, EXPERT_MARKER)
     return info
+
+
+def _bytes_of_tensors_named(handle: BinaryIO, info: GgufInfo, offsets: list[tuple[str, int]], marker: str) -> int:
+    if not any(marker in name for name, _ in offsets):
+        return 0
+    alignment = whole_number(info.metadata.get("general.alignment")) or DEFAULT_ALIGNMENT
+    data_start = -(-handle.tell() // alignment) * alignment
+    file_end = handle.seek(0, os.SEEK_END)
+    ends = sorted(offset for _, offset in offsets)
+    total = 0
+    for name, offset in offsets:
+        if marker not in name:
+            continue
+        later = [end for end in ends if end > offset]
+        total += max(0, (later[0] if later else file_end - data_start) - offset)
+    return total
 
 
 def plain_metadata(info: GgufInfo) -> dict:

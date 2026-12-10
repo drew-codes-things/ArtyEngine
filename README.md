@@ -143,7 +143,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 
 | Endpoint | In the engine |
 |---|---|
-| `GET /api/version`, `GET /api/tags`, `GET /api/ps` | Version, models in the store, loaded models with context and VRAM |
+| `GET /api/version`, `GET /api/tags`, `GET /api/ps` | Version, models in the store, loaded models with context (and where it came from) and VRAM |
 | `POST /api/chat`, `POST /api/generate` | Streamed or not; tools, `think`, `format`, images, `keep_alive`, `num_ctx`, `num_gpu: 0` |
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
 | `POST /api/show`, `POST /api/pull`, `DELETE /api/delete` | Model details; Hugging Face pulls; deletes from the engine's own store |

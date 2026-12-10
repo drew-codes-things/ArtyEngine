@@ -6,6 +6,11 @@ from pathlib import Path
 SMI_TIMEOUT_SECONDS = 10
 MIB = 1024 * 1024
 DRM_FOLDER = Path("/sys/class/drm")
+MEMINFO = Path("/proc/meminfo")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+SELF_CGROUP = Path("/proc/self/cgroup")
+UUID_PREFIX = "GPU-"
+UNLIMITED_BYTES = 2 ** 60
 AMD_DRIVER = "amdgpu"
 AMD_SMI_MEMORY = ["amd-smi", "metric", "--mem-usage", "--json"]
 ROCM_SMI_MEMORY = ["rocm-smi", "--showmeminfo", "vram", "--json"]
@@ -41,14 +46,27 @@ def _query(arguments: list[str]) -> list[list[str]]:
     return [[cell.strip() for cell in line.split(",")] for line in output.splitlines() if line.strip()]
 
 
+def nvidia_cards() -> list[GpuMemory]:
+    cards = []
+    for row in _query(["--query-gpu=memory.total,memory.used"]):
+        try:
+            cards.append(GpuMemory(total_mb=int(row[0]), used_mb=int(row[1]), source="nvidia-smi"))
+        except (ValueError, IndexError):
+            return []
+    return cards
+
+
+def nvidia_uuids() -> list[str]:
+    return [row[0] for row in _query(["--query-gpu=uuid"]) if row]
+
+
+def nvidia_names() -> list[str]:
+    return [row[0] for row in _query(["--query-gpu=name"]) if row]
+
+
 def nvidia_card_memory() -> GpuMemory | None:
-    rows = _query(["--query-gpu=memory.total,memory.used"])
-    if not rows:
-        return None
-    try:
-        return GpuMemory(total_mb=int(rows[0][0]), used_mb=int(rows[0][1]), source="nvidia-smi")
-    except (ValueError, IndexError):
-        return None
+    cards = nvidia_cards()
+    return cards[0] if cards else None
 
 
 def _json_output(command: list[str]):
@@ -93,13 +111,17 @@ def _largest(cards: list[GpuMemory]) -> GpuMemory | None:
     return max(cards, key=lambda card: card.total_mb, default=None)
 
 
-def amd_smi_memory() -> GpuMemory | None:
+def amd_smi_cards() -> list[GpuMemory]:
     cards = []
     for usage in _memory_usages(_json_output(AMD_SMI_MEMORY)):
         total, used = _mebibytes(usage.get("total_vram")), _mebibytes(usage.get("used_vram"))
         if total and used is not None:
             cards.append(GpuMemory(total_mb=total, used_mb=used, source="amd-smi"))
-    return _largest(cards)
+    return cards
+
+
+def amd_smi_memory() -> GpuMemory | None:
+    return _largest(amd_smi_cards())
 
 
 def _bytes_in_mib(value) -> int | None:
@@ -109,10 +131,10 @@ def _bytes_in_mib(value) -> int | None:
         return None
 
 
-def rocm_smi_memory() -> GpuMemory | None:
+def rocm_smi_cards() -> list[GpuMemory]:
     data = _json_output(ROCM_SMI_MEMORY)
     if not isinstance(data, dict):
-        return None
+        return []
     cards = []
     for card in data.values():
         if not isinstance(card, dict) or ROCM_SMI_TOTAL not in card or ROCM_SMI_USED not in card:
@@ -120,7 +142,11 @@ def rocm_smi_memory() -> GpuMemory | None:
         total, used = _bytes_in_mib(card[ROCM_SMI_TOTAL]), _bytes_in_mib(card[ROCM_SMI_USED])
         if total and used is not None:
             cards.append(GpuMemory(total_mb=total, used_mb=used, source="rocm-smi"))
-    return _largest(cards)
+    return cards
+
+
+def rocm_smi_memory() -> GpuMemory | None:
+    return _largest(rocm_smi_cards())
 
 
 def driver_name(device: Path) -> str:
@@ -146,18 +172,173 @@ def _sysfs_number(path: Path) -> int | None:
         return None
 
 
-def sysfs_memory(drm: Path | None = None) -> GpuMemory | None:
+def sysfs_cards(drm: Path | None = None) -> list[GpuMemory]:
     cards = []
     for card in amd_cards(drm):
         total = _sysfs_number(card / "device" / "mem_info_vram_total")
         used = _sysfs_number(card / "device" / "mem_info_vram_used")
         if total and used is not None:
             cards.append(GpuMemory(total_mb=total // MIB, used_mb=used // MIB, source=f"sysfs {card.name}"))
-    return _largest(cards)
+    return cards
+
+
+def sysfs_memory(drm: Path | None = None) -> GpuMemory | None:
+    return _largest(sysfs_cards(drm))
 
 
 def amd_card_memory(drm: Path | None = None) -> GpuMemory | None:
     return amd_smi_memory() or rocm_smi_memory() or sysfs_memory(drm)
+
+
+def amd_cards_memory(drm: Path | None = None) -> list[GpuMemory]:
+    return amd_smi_cards() or rocm_smi_cards() or sysfs_cards(drm)
+
+
+def card_memories(backend: str = "cuda") -> list[GpuMemory]:
+    if backend in NVIDIA_BACKENDS:
+        return nvidia_cards()
+    if backend in AMD_BACKENDS:
+        return amd_cards_memory()
+    return []
+
+
+def _cgroup_number(path: Path) -> int | None:
+    try:
+        text = path.read_text().strip()
+    except OSError:
+        return None
+    if not text.isdigit() or int(text) >= UNLIMITED_BYTES:
+        return None
+    return int(text)
+
+
+def own_cgroup_paths(listing: Path = SELF_CGROUP) -> dict[str, str]:
+    try:
+        lines = listing.read_text().splitlines()
+    except OSError:
+        return {}
+    paths = {}
+    for line in lines:
+        _, _, rest = line.partition(":")
+        controllers, _, path = rest.partition(":")
+        if not path.startswith("/") or ".." in path.split("/"):
+            path = "/"
+        if controllers == "":
+            paths["v2"] = path
+        elif "memory" in controllers.split(","):
+            paths["v1"] = path
+    return paths
+
+
+def _walk_up(folder: Path, root: Path):
+    current = folder
+    while True:
+        yield current
+        if current == root or root not in current.parents:
+            return
+        current = current.parent
+
+
+def _room_in(folder: Path, root: Path, limit_file: str, usage_file: str) -> int | None:
+    rooms = []
+    for level in _walk_up(folder, root):
+        limit, usage = _cgroup_number(level / limit_file), _cgroup_number(level / usage_file)
+        if limit is not None and usage is not None:
+            rooms.append(max(0, limit - usage))
+    return min(rooms) // MIB if rooms else None
+
+
+def cgroup_room_mb(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+    own = own_cgroup_paths(listing)
+    candidates = []
+    if "v2" in own:
+        candidates.append(_room_in(root / own["v2"].lstrip("/"), root, "memory.max", "memory.current"))
+    if "v1" in own:
+        candidates.append(_room_in(root / "memory" / own["v1"].lstrip("/"), root / "memory", "memory.limit_in_bytes",
+                                   "memory.usage_in_bytes"))
+    if not own:
+        candidates.append(_room_in(root, root, "memory.max", "memory.current"))
+        candidates.append(_room_in(root / "memory", root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"))
+    found = [room for room in candidates if room is not None]
+    return min(found) if found else None
+
+
+def host_memory_available_mb(meminfo: Path = MEMINFO, cgroup: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+    try:
+        lines = meminfo.read_text().splitlines()
+        available = next(int(line.split()[1]) * 1024 // MIB for line in lines if line.startswith("MemAvailable:"))
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+    room = cgroup_room_mb(cgroup, listing)
+    return available if room is None else min(available, room)
+
+
+def device_numbers(value: str | None) -> list[int] | None:
+    if value is None:
+        return None
+    text = value.strip()
+    if text in ("", "-1"):
+        return []
+    parts = [part.strip() for part in text.split(",")]
+    return [int(part) for part in parts] if all(part.isdigit() for part in parts) else None
+
+
+def visible_cards(cards: list[GpuMemory], visible: str | None) -> list[GpuMemory] | None:
+    numbers = device_numbers(visible)
+    if visible is not None and numbers is None:
+        return None
+    if numbers is None:
+        return list(cards)
+    if len(set(numbers)) != len(numbers):
+        return None
+    valid = []
+    for number in numbers:
+        if number >= len(cards):
+            break
+        valid.append(number)
+    return [cards[number] for number in valid]
+
+
+def names_cards_by_uuid(visible: str | None) -> bool:
+    if not visible:
+        return False
+    parts = [part.strip() for part in visible.split(",")]
+    return all(part.startswith(UUID_PREFIX) for part in parts)
+
+
+def cards_by_uuid(cards: list[GpuMemory], uuids: list[str], visible: str) -> list[GpuMemory] | None:
+    if len(uuids) != len(cards):
+        return None
+    chosen = []
+    for part in (part.strip() for part in visible.split(",")):
+        matches = [position for position, uuid in enumerate(uuids) if uuid.startswith(part)]
+        if len(matches) != 1 or matches[0] in chosen:
+            return None
+        chosen.append(matches[0])
+    return [cards[position] for position in chosen]
+
+
+def cards_are_alike(cards: list[GpuMemory], names) -> bool:
+    if len({card.total_mb for card in cards}) != 1:
+        return False
+    found = names()
+    return len(found) == len(cards) and len(set(found)) == 1
+
+
+def smallest_cards(cards: list[GpuMemory], chosen: list[GpuMemory], names) -> list[GpuMemory]:
+    if len(chosen) >= len(cards) or cards_are_alike(cards, names):
+        return chosen
+    return sorted(cards, key=lambda card: card.free_mb)[:len(chosen)]
+
+
+def named_devices(cards: list[GpuMemory], names: list[str]) -> list[GpuMemory] | None:
+    chosen = []
+    for name in names:
+        digits = name.strip().lstrip("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+        if not digits.isdigit() or int(digits) >= len(cards):
+            return None
+        chosen.append(cards[int(digits)])
+    return chosen
 
 
 def card_memory(backend: str = "cuda") -> GpuMemory | None:
