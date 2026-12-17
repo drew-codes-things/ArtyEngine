@@ -200,8 +200,11 @@ may contain. What the engine adds, for chats to local models that are not stream
 - Automatic choice: when the reply text holds exactly one JSON object `{"name": ..., "arguments": {...}}` that names a
   declared tool and fits its schema, it becomes a tool call and leaves the text. Anything else stays text. Calls for
   tools that were not declared are never made up.
-- A reply cut off by the length limit in the middle of a call answers 502 instead of passing a broken call on.
+- A reply cut off by the length limit answers 502 only when a call in it is incomplete or invalid. Complete, valid calls
+  pass, and `finish_reason` stays `length` to note the cut. When a retry was needed, the usage and timings of both
+  attempts are added together.
 
 Schemas are checked with a JSON Schema subset (types, enums, required, items, bounds, patterns, `anyOf`, `oneOf`). A
 tool whose schema uses anything else (`$ref`, `allOf` and the like) has its calls taken as they come, with a log line.
-Streamed chats and remote models are not changed.
+Streamed chats and remote models are not changed: the brain's interactive chat streams, so for now these checks apply
+to non-streamed replies only.

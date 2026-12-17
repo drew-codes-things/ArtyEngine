@@ -97,3 +97,25 @@ def test_alternatives_work():
 def test_a_schema_it_cannot_reason_about_raises(schema):
     with pytest.raises(Unsupported):
         fits(schema, "x")
+
+
+@pytest.mark.parametrize("value", [1, 1.0, -3.0])
+def test_an_integer_schema_accepts_a_whole_number_written_with_a_fraction(value):
+    assert fits({"type": "integer"}, value)
+
+
+def test_an_integer_schema_refuses_a_real_fraction_and_a_boolean():
+    assert not fits({"type": "integer"}, 1.5) and not fits({"type": "integer"}, True)
+
+
+@pytest.mark.parametrize("schema,value", [
+    ({"enum": [1, 0]}, True), ({"enum": [1, 0]}, False), ({"const": 1}, True), ({"enum": [True]}, 1), ({"const": False}, 0),
+    ({"enum": [[1]]}, [True]),
+])
+def test_a_boolean_never_matches_a_number_in_an_enum_or_const(schema, value):
+    assert not fits(schema, value)
+
+
+@pytest.mark.parametrize("schema,value", [({"enum": [True, 2]}, True), ({"const": 1}, 1), ({"const": 1}, 1.0), ({"enum": [[True]]}, [True])])
+def test_equal_values_still_match_in_an_enum_or_const(schema, value):
+    assert fits(schema, value)

@@ -4,7 +4,7 @@ JSON_TYPES = {
     "object": lambda value: isinstance(value, dict),
     "array": lambda value: isinstance(value, list),
     "string": lambda value: isinstance(value, str),
-    "integer": lambda value: isinstance(value, int) and not isinstance(value, bool),
+    "integer": lambda value: (isinstance(value, int) and not isinstance(value, bool)) or (isinstance(value, float) and value.is_integer()),
     "number": lambda value: isinstance(value, (int, float)) and not isinstance(value, bool),
     "boolean": lambda value: isinstance(value, bool),
     "null": lambda value: value is None,
@@ -18,6 +18,16 @@ UNSUPPORTED_KEYWORDS = frozenset({
 
 class Unsupported(Exception):
     pass
+
+
+def same(first, second) -> bool:
+    if isinstance(first, bool) != isinstance(second, bool):
+        return False
+    if isinstance(first, list) and isinstance(second, list):
+        return len(first) == len(second) and all(same(a, b) for a, b in zip(first, second))
+    if isinstance(first, dict) and isinstance(second, dict):
+        return first.keys() == second.keys() and all(same(first[key], second[key]) for key in first)
+    return first == second
 
 
 def type_names(schema: dict) -> list:
@@ -91,9 +101,9 @@ def fits(schema, value) -> bool:
     names = type_names(schema)
     if any(name not in JSON_TYPES for name in names):
         raise Unsupported(f"type {schema['type']!r} is not a JSON schema type")
-    if "const" in schema and value != schema["const"]:
+    if "const" in schema and not same(value, schema["const"]):
         return False
-    if "enum" in schema and value not in schema["enum"]:
+    if "enum" in schema and not any(same(value, option) for option in schema["enum"]):
         return False
     if names and not any(JSON_TYPES[name](value) for name in names):
         return False

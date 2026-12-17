@@ -99,7 +99,7 @@ def test_required_drops_the_free_text_before_a_call():
 def test_required_recovers_a_spoken_call_without_asking_again():
     upstream = Upstream(reply(f"Okay {SPOKEN}"))
     answer = ask(upstream, "required")
-    assert len(upstream.bodies) == 1 and message_of(answer)["tool_calls"] and message_of(answer)["content"] == "Okay"
+    assert len(upstream.bodies) == 1 and message_of(answer)["tool_calls"] and message_of(answer)["content"] == ""
 
 
 def test_required_asks_once_more_with_a_correction_when_no_call_came_back():
@@ -171,3 +171,53 @@ def test_the_original_request_is_not_changed_by_the_retry():
     upstream = Upstream(reply("no"), reply("", [made()], "tool_calls"))
     toolcalls.answer_with_calls(upstream.post, body)
     assert json.dumps(body) == before
+
+
+def test_required_drops_the_text_around_a_call_recovered_from_text():
+    answer = ask(Upstream(reply(f"Sure thing! {SPOKEN} done")), "required")
+    assert message_of(answer)["content"] == "" and message_of(answer)["tool_calls"]
+
+
+def test_complete_valid_calls_in_a_cut_reply_pass_with_the_cut_noted():
+    answer = ask(Upstream(reply("", [made()], "length")))
+    assert message_of(answer)["tool_calls"] and answer["choices"][0]["finish_reason"] == "length"
+
+
+def test_a_call_recovered_from_a_cut_reply_keeps_the_cut_noted():
+    answer = ask(Upstream(reply(f"{SPOKEN} and more", None, "length")))
+    assert message_of(answer)["tool_calls"] and answer["choices"][0]["finish_reason"] == "length"
+
+
+def test_an_invalid_made_call_in_a_cut_reply_is_an_error():
+    with pytest.raises(toolcalls.TruncatedCall):
+        ask(Upstream(reply("", [made(), made(arguments='{"expression": 4}')], "length")))
+
+
+def test_the_retry_adds_the_first_attempts_usage():
+    first = {**reply("no"), "usage": {"prompt_tokens": 10, "completion_tokens": 3, "total_tokens": 13},
+             "timings": {"prompt_n": 10, "predicted_n": 3, "prompt_ms": 5.0, "predicted_ms": 7.0, "predicted_per_second": 9.0}}
+    second = {**reply("", [made()], "tool_calls"), "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16},
+              "timings": {"prompt_n": 12, "predicted_n": 4, "prompt_ms": 6.0, "predicted_ms": 8.0, "predicted_per_second": 20.0}}
+    answer = ask(Upstream(first, second), "required")
+    assert answer["usage"] == {"prompt_tokens": 22, "completion_tokens": 7, "total_tokens": 29}
+    assert answer["timings"] == {"prompt_n": 22, "predicted_n": 7, "prompt_ms": 11.0, "predicted_ms": 15.0, "predicted_per_second": 20.0}
+
+
+def test_a_retry_without_usage_on_either_side_adds_none():
+    answer = ask(Upstream(reply("no"), reply("", [made()], "tool_calls")), "required")
+    assert "usage" not in answer and "timings" not in answer
+
+
+@pytest.mark.parametrize("content,rest", [
+    (f"<tool_call>{SPOKEN}</tool_call>", ""),
+    (f"Here: <tool_call>\n{SPOKEN}\n</tool_call> bye", "Here: bye"),
+    (f"[{SPOKEN}, ]", ""),
+    (f"Okay, {SPOKEN},", "Okay"),
+])
+def test_leftover_markup_goes_with_a_recovered_call(content, rest):
+    assert message_of(ask(Upstream(reply(content))))["content"] == rest
+
+
+def test_markup_is_kept_when_no_call_was_recovered():
+    text = "<tool_call> nothing valid here, [1, 2] </tool_call>,"
+    assert message_of(ask(Upstream(reply(text))))["content"] == text
