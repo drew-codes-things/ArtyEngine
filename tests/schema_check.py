@@ -1,4 +1,5 @@
 import json
+import re
 
 JSON_TYPES = {
     "object": lambda value: isinstance(value, dict),
@@ -16,23 +17,30 @@ def type_names(schema) -> list:
     return kind if isinstance(kind, list) else [kind] if kind else []
 
 
-def fits(schema: dict, value) -> bool:
-    if "const" in schema and value != schema["const"]:
+def fits_number(schema: dict, value) -> bool:
+    if "minimum" in schema and value < schema["minimum"]:
         return False
-    if "enum" in schema and value not in schema["enum"]:
+    if "maximum" in schema and value > schema["maximum"]:
         return False
-    names = type_names(schema)
-    if names and not any(JSON_TYPES[name](value) for name in names):
+    if "exclusiveMinimum" in schema and value <= schema["exclusiveMinimum"]:
         return False
-    if "anyOf" in schema and not any(fits(option, value) for option in schema["anyOf"]):
+    return not ("exclusiveMaximum" in schema and value >= schema["exclusiveMaximum"])
+
+
+def fits_string(schema: dict, value: str) -> bool:
+    if "minLength" in schema and len(value) < schema["minLength"]:
         return False
-    if "oneOf" in schema and sum(fits(option, value) for option in schema["oneOf"]) != 1:
+    if "maxLength" in schema and len(value) > schema["maxLength"]:
         return False
-    if isinstance(value, dict):
-        return fits_object(schema, value)
-    if isinstance(value, list) and "items" in schema:
-        return all(fits(schema["items"], item) for item in value)
-    return True
+    return "pattern" not in schema or re.search(schema["pattern"], value) is not None
+
+
+def fits_array(schema: dict, value: list) -> bool:
+    if "minItems" in schema and len(value) < schema["minItems"]:
+        return False
+    if "maxItems" in schema and len(value) > schema["maxItems"]:
+        return False
+    return "items" not in schema or all(fits(schema["items"], item) for item in value)
 
 
 def fits_object(schema: dict, value: dict) -> bool:
@@ -49,8 +57,31 @@ def fits_object(schema: dict, value: dict) -> bool:
     return True
 
 
+def fits(schema: dict, value) -> bool:
+    if "const" in schema and value != schema["const"]:
+        return False
+    if "enum" in schema and value not in schema["enum"]:
+        return False
+    names = type_names(schema)
+    if names and not any(JSON_TYPES[name](value) for name in names):
+        return False
+    if "anyOf" in schema and not any(fits(option, value) for option in schema["anyOf"]):
+        return False
+    if "oneOf" in schema and sum(fits(option, value) for option in schema["oneOf"]) != 1:
+        return False
+    if isinstance(value, dict):
+        return fits_object(schema, value)
+    if isinstance(value, list):
+        return fits_array(schema, value)
+    if isinstance(value, str):
+        return fits_string(schema, value)
+    if JSON_TYPES["number"](value):
+        return fits_number(schema, value)
+    return True
+
+
 def tool_schemas(tools: list) -> dict:
-    return {tool["function"]["name"]: tool["function"]["parameters"] for tool in tools}
+    return {tool["function"]["name"]: tool["function"].get("parameters", {}) for tool in tools}
 
 
 def accepts_call(tools: list, text: str) -> bool:
@@ -64,25 +95,25 @@ def accepts_call(tools: list, text: str) -> bool:
     return schema is not None and fits(schema, call["arguments"])
 
 
-def sample(schema: dict):
+def sample(schema: dict, everything: bool = False):
     if "const" in schema:
         return schema["const"]
     if "enum" in schema:
         return schema["enum"][0]
     if "anyOf" in schema or "oneOf" in schema:
-        return sample((schema.get("anyOf") or schema["oneOf"])[0])
+        return sample((schema.get("anyOf") or schema["oneOf"])[0], everything)
     kind = type_names(schema)[0]
     if kind == "object":
-        return {name: sample(schema["properties"][name]) for name in schema.get("required", [])}
+        names = schema.get("properties", {}) if everything else schema.get("required", [])
+        return {name: sample(schema["properties"][name], everything) for name in names}
     if kind == "array":
-        return []
+        return [sample(schema["items"], everything)] if everything and "items" in schema else []
     return {"string": "text", "integer": 1, "number": 1.5, "boolean": True, "null": None}[kind]
 
 
 def wrong_value(schema: dict):
-    names = type_names(schema)
     if "enum" in schema:
         return {"not": "in the list"}
-    if "string" in names:
+    if "string" in type_names(schema):
         return {"not": "a string"}
     return "not the declared type"

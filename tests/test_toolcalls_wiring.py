@@ -1,4 +1,5 @@
 import json
+import urllib.request
 from pathlib import Path
 
 import pytest
@@ -26,6 +27,14 @@ def engine(tmp_path):
     running.close()
 
 
+def declares_properties(schema) -> bool:
+    return bool(schema.get("properties"))
+
+
+def closed_tools_only(sent: dict) -> bool:
+    return all((schema.get("additionalProperties") is False) == declares_properties(schema) for schema in sent.values())
+
+
 def sent_tools(engine) -> dict:
     return {tool["function"]["name"]: tool["function"]["parameters"] for tool in engine.upstream_requests()[-1]["body"]["tools"]}
 
@@ -38,7 +47,7 @@ def test_a_v1_chat_with_tools_sends_closed_schemas_to_the_runtime(engine):
     v1_chat(engine, tools=TOOLS)
     sent = sent_tools(engine)
     assert set(sent) == {tool["function"]["name"] for tool in TOOLS}
-    assert all(schema["additionalProperties"] is False for schema in sent.values())
+    assert closed_tools_only(sent)
 
 
 def test_a_v1_chat_keeps_tool_choice_and_gets_the_call_back(engine):
@@ -55,11 +64,10 @@ def test_a_plain_answer_is_still_allowed_with_tools(engine):
 
 def test_a_streamed_v1_chat_with_tools_still_streams(engine):
     request = json.dumps({"model": "qwen3:14b", "stream": True, "tools": TOOLS, "messages": [{"role": "user", "content": "hi"}]}).encode()
-    import urllib.request
     with urllib.request.urlopen(urllib.request.Request(f"{engine.url}/v1/chat/completions", request, {"Content-Type": "application/json"})) as response:
         text = response.read().decode()
     assert "plain " in text and "words" in text and text.rstrip().endswith("[DONE]")
-    assert engine.upstream_requests()[-1]["body"]["tools"][0]["function"]["parameters"]["additionalProperties"] is False
+    assert closed_tools_only(sent_tools(engine))
 
 
 def test_an_inexpressible_tool_goes_through_as_it_was(engine):
@@ -69,7 +77,7 @@ def test_an_inexpressible_tool_goes_through_as_it_was(engine):
 
 def test_an_api_chat_with_tools_sends_closed_schemas_too(engine):
     http_json(f"{engine.url}/api/chat", {"model": "qwen3:14b", "stream": False, "tools": TOOLS, "messages": [{"role": "user", "content": "hi"}]})
-    assert all(schema["additionalProperties"] is False for schema in sent_tools(engine).values())
+    assert closed_tools_only(sent_tools(engine))
 
 
 def test_a_v1_chat_without_tools_sends_none(engine):

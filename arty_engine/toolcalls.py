@@ -5,11 +5,11 @@ log = logging.getLogger("arty-engine.toolcalls")
 
 SCHEMA_TYPES = frozenset({"object", "array", "string", "number", "integer", "boolean", "null"})
 SCHEMA_KEYWORDS = frozenset({
-    "type", "properties", "required", "items", "enum", "const", "anyOf", "oneOf", "additionalProperties", "description",
+    "type", "properties", "required", "items", "enum", "const", "additionalProperties", "description",
     "title", "default", "examples", "format", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
     "minLength", "maxLength", "minItems", "maxItems", "nullable",
 })
-SUBSCHEMA_LISTS = ("anyOf", "oneOf")
+UNTOUCHED_ALTERNATIVES = ("anyOf", "oneOf")
 
 
 class Inexpressible(Exception):
@@ -38,6 +38,10 @@ def check_enum(values) -> None:
         raise Inexpressible("enum must be a non-empty list")
 
 
+def declares_properties(schema: dict) -> bool:
+    return bool(schema.get("properties"))
+
+
 def tighten_object(schema: dict) -> dict:
     properties = schema.get("properties", {})
     if not isinstance(properties, dict):
@@ -49,28 +53,24 @@ def tighten_object(schema: dict) -> dict:
     if "additionalProperties" in schema:
         extra = schema["additionalProperties"]
         return {**tightened, "additionalProperties": tighten_schema(extra) if isinstance(extra, dict) else extra}
-    return closed(tightened)
+    return closed(tightened) if declares_properties(schema) else tightened
 
 
 def tighten_schema(schema) -> dict:
     if not isinstance(schema, dict):
         raise Inexpressible("a schema must be an object")
+    if any(key in schema for key in UNTOUCHED_ALTERNATIVES):
+        return schema
     unknown = sorted(set(schema) - SCHEMA_KEYWORDS)
     if unknown:
         raise Inexpressible(f"keyword {unknown[0]} is not supported")
-    if not any(key in schema for key in ("type", "enum", "const", *SUBSCHEMA_LISTS)):
-        raise Inexpressible("a schema needs a type, enum, const, anyOf or oneOf")
+    if not any(key in schema for key in ("type", "enum", "const")):
+        raise Inexpressible("a schema needs a type, enum or const")
     if "type" in schema:
         check_type(schema["type"])
     if "enum" in schema:
         check_enum(schema["enum"])
     tightened = dict(schema)
-    for key in SUBSCHEMA_LISTS:
-        if key in schema:
-            options = schema[key]
-            if not isinstance(options, list) or not options:
-                raise Inexpressible(f"{key} must be a non-empty list")
-            tightened[key] = [tighten_schema(option) for option in options]
     if "items" in schema:
         tightened["items"] = tighten_schema(schema["items"])
     if schema.get("type") == "object":
@@ -79,8 +79,6 @@ def tighten_schema(schema) -> dict:
 
 
 def tighten_parameters(parameters) -> dict:
-    if parameters is None:
-        return {"type": "object", "properties": {}, "additionalProperties": False}
     if not isinstance(parameters, dict) or parameters.get("type") != "object":
         raise Inexpressible("parameters must be an object schema")
     return tighten_schema(parameters)
@@ -90,6 +88,8 @@ def tighten_tool(tool: dict) -> dict:
     function = tool_function(tool)
     if function is None or not isinstance(function.get("name"), str) or not function["name"]:
         raise Inexpressible("the tool has no function name")
+    if "parameters" not in function:
+        return tool
     tightened = copy.deepcopy(tool)
     tightened["function"]["parameters"] = tighten_parameters(function.get("parameters"))
     return tightened

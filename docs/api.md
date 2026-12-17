@@ -189,13 +189,13 @@ the model file, as it does for pulled models.
 
 ## Tool calls
 
-When a chat to a local model (`/api/chat`, `/v1/chat/completions`) carries `tools`, the engine closes each tool's
-parameter schema before it reaches the runtime: every object that does not say otherwise gets
-`additionalProperties: false`, and a tool without `parameters` takes no arguments. The runtime builds the grammar
-that limits what the model may write for a call from those schemas while it generates, so a call names one of the
-given tools and its arguments parse and match the schema (types, required fields, enums, no invented fields). Plain
-answers stay allowed unless `tool_choice` requires a call; streaming is unchanged.
+When a chat to a local model (`/api/chat`, `/v1/chat/completions`) carries `tools`, the engine tightens each tool's
+parameter schema before it reaches the runtime: an object that declares properties and does not say otherwise gets
+`additionalProperties: false`, nested objects included. Objects that declare no properties, `anyOf` and `oneOf`
+alternatives, and tools without `parameters` are sent as they are. The tool-call grammar itself is the runtime's own;
+the engine only hands it the stricter schemas.
 
-A tool whose schema is not a plain JSON schema object (a `$ref`, `allOf`, a property with no type, a required name
-that is not declared, an empty enum, a repeated tool name) goes through exactly as sent, and the engine logs
-`tool <name> keeps its schema unconstrained` with the reason. Remote models get their tools untouched.
+A tool whose schema it cannot reason about (a `$ref`, `allOf`, a property with no type, a required name that is not
+declared, an empty enum, a repeated tool name) goes through exactly as sent, and the engine logs
+`tool <name> keeps its schema unconstrained` with the reason. Remote models get their tools untouched. `tool_choice`
+and streaming are not changed.
