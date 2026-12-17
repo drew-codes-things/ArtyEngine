@@ -1,18 +1,30 @@
-import copy
+import json
 import logging
+import re
+import uuid
+
+from .schemacheck import Unsupported, fits
 
 log = logging.getLogger("arty-engine.toolcalls")
 
-SCHEMA_TYPES = frozenset({"object", "array", "string", "number", "integer", "boolean", "null"})
-SCHEMA_KEYWORDS = frozenset({
-    "type", "properties", "required", "items", "enum", "const", "additionalProperties", "description",
-    "title", "default", "examples", "format", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
-    "minLength", "maxLength", "minItems", "maxItems", "nullable",
-})
-UNTOUCHED_ALTERNATIVES = ("anyOf", "oneOf")
+REQUIRED_CHOICE = "required"
+NO_CALLS_CHOICE = "none"
+CORRECTION = {"role": "user", "content": "Call one of the given tools now. Answer with the tool call only."}
+CALL_OPENER = re.compile(r'\{\s*"name"\s*:')
+EMPTY_FENCE = re.compile(r"```(?:json)?\s*```")
+LENGTH_STOP = "length"
+TOOL_STOP = "tool_calls"
 
 
-class Inexpressible(Exception):
+class ToolCallError(Exception):
+    pass
+
+
+class NoValidCall(ToolCallError):
+    pass
+
+
+class TruncatedCall(ToolCallError):
     pass
 
 
@@ -20,108 +32,145 @@ def tool_function(tool) -> dict | None:
     if not isinstance(tool, dict) or tool.get("type") != "function":
         return None
     function = tool.get("function")
-    return function if isinstance(function, dict) else None
+    if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+        return None
+    return function
 
 
-def closed(schema: dict) -> dict:
-    return {**schema, "additionalProperties": False}
+def declared_tools(tools) -> dict:
+    if not isinstance(tools, list):
+        return {}
+    functions = [tool_function(tool) for tool in tools]
+    return {function["name"]: function.get("parameters") or {} for function in functions if function}
 
 
-def check_type(value) -> None:
-    kinds = value if isinstance(value, list) else [value]
-    if not kinds or not all(isinstance(kind, str) and kind in SCHEMA_TYPES for kind in kinds):
-        raise Inexpressible(f"type {value!r} is not a JSON schema type")
+def forced_name(tool_choice) -> str | None:
+    if isinstance(tool_choice, dict):
+        function = tool_choice.get("function")
+        return function.get("name") if isinstance(function, dict) else None
+    return None
 
 
-def check_enum(values) -> None:
-    if not isinstance(values, list) or not values:
-        raise Inexpressible("enum must be a non-empty list")
+def requires_call(tool_choice) -> bool:
+    return tool_choice == REQUIRED_CHOICE or forced_name(tool_choice) is not None
 
 
-def declares_properties(schema: dict) -> bool:
-    return bool(schema.get("properties"))
+def arguments_fit(schema: dict, arguments) -> bool:
+    try:
+        return fits(schema, arguments)
+    except Unsupported as problem:
+        log.warning("a tool schema cannot be checked, so its call is taken as it is: %s", problem)
+        return True
 
 
-def tighten_object(schema: dict) -> dict:
-    properties = schema.get("properties", {})
-    if not isinstance(properties, dict):
-        raise Inexpressible("properties must be an object")
-    required = schema.get("required", [])
-    if not isinstance(required, list) or any(name not in properties for name in required):
-        raise Inexpressible("required names a property that is not declared")
-    tightened = {**schema, "properties": {name: tighten_schema(sub) for name, sub in properties.items()}}
-    if "additionalProperties" in schema:
-        extra = schema["additionalProperties"]
-        return {**tightened, "additionalProperties": tighten_schema(extra) if isinstance(extra, dict) else extra}
-    return closed(tightened) if declares_properties(schema) else tightened
+def parsed_arguments(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        value = json.loads(raw) if raw else {}
+    except ValueError:
+        return None
+    return value if isinstance(value, dict) else None
 
 
-def tighten_schema(schema) -> dict:
-    if not isinstance(schema, dict):
-        raise Inexpressible("a schema must be an object")
-    if any(key in schema for key in UNTOUCHED_ALTERNATIVES):
-        return schema
-    unknown = sorted(set(schema) - SCHEMA_KEYWORDS)
-    if unknown:
-        raise Inexpressible(f"keyword {unknown[0]} is not supported")
-    if not any(key in schema for key in ("type", "enum", "const")):
-        raise Inexpressible("a schema needs a type, enum or const")
-    if "type" in schema:
-        check_type(schema["type"])
-    if "enum" in schema:
-        check_enum(schema["enum"])
-    tightened = dict(schema)
-    if "items" in schema:
-        tightened["items"] = tighten_schema(schema["items"])
-    if schema.get("type") == "object":
-        return tighten_object(tightened)
-    return tightened
+def is_valid_call(call, tools: dict, only: str | None) -> bool:
+    function = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(function, dict) or function.get("name") not in tools:
+        return False
+    if only is not None and function["name"] != only:
+        return False
+    arguments = parsed_arguments(function.get("arguments"))
+    return arguments is not None and arguments_fit(tools[function["name"]], arguments)
 
 
-def tighten_parameters(parameters) -> dict:
-    if not isinstance(parameters, dict) or parameters.get("type") != "object":
-        raise Inexpressible("parameters must be an object schema")
-    return tighten_schema(parameters)
-
-
-def tighten_tool(tool: dict) -> dict:
-    function = tool_function(tool)
-    if function is None or not isinstance(function.get("name"), str) or not function["name"]:
-        raise Inexpressible("the tool has no function name")
-    if "parameters" not in function:
-        return tool
-    tightened = copy.deepcopy(tool)
-    tightened["function"]["parameters"] = tighten_parameters(function.get("parameters"))
-    return tightened
-
-
-def duplicated_names(tools: list) -> set:
-    seen, repeated = set(), set()
-    for tool in tools:
-        function = tool_function(tool)
-        name = function.get("name") if function else None
-        (repeated if name in seen else seen).add(name)
-    return repeated
-
-
-def tighten_tools(tools: list) -> list:
-    repeated = duplicated_names(tools)
-    result = []
-    for tool in tools:
-        function = tool_function(tool)
-        name = function.get("name") if function else None
+def objects_in(text: str) -> list[tuple[int, int, dict]]:
+    decoder = json.JSONDecoder()
+    found, position = [], 0
+    while (start := text.find("{", position)) != -1:
         try:
-            if name in repeated:
-                raise Inexpressible("the name is used by more than one tool")
-            result.append(tighten_tool(tool))
-        except Inexpressible as problem:
-            log.warning("tool %s keeps its schema unconstrained: %s", name, problem)
-            result.append(tool)
-    return result
+            value, end = decoder.raw_decode(text, start)
+        except ValueError:
+            position = start + 1
+            continue
+        found.append((start, end, value))
+        position = end
+    return found
 
 
-def constrain_body(body: dict) -> dict:
-    tools = body.get("tools")
-    if not isinstance(tools, list) or not tools:
-        return body
-    return {**body, "tools": tighten_tools(tools)}
+def call_in(value, tools: dict):
+    if not isinstance(value, dict) or set(value) != {"name", "arguments"}:
+        return None
+    arguments = value["arguments"]
+    if value["name"] not in tools or not isinstance(arguments, dict) or not arguments_fit(tools[value["name"]], arguments):
+        return None
+    return value["name"], arguments
+
+
+def tool_call(name: str, arguments: dict) -> dict:
+    return {"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function",
+            "function": {"name": name, "arguments": json.dumps(arguments)}}
+
+
+def spoken_call(content: str, tools: dict):
+    candidates = objects_in(content)
+    if len(candidates) != 1:
+        return None
+    start, end, value = candidates[0]
+    if not (call := call_in(value, tools)):
+        return None
+    rest = EMPTY_FENCE.sub("", content[:start] + content[end:]).strip()
+    return tool_call(*call), rest
+
+
+def is_cut_mid_call(message: dict, content: str) -> bool:
+    if message.get("tool_calls"):
+        return True
+    finished = [(start, end) for start, end, _ in objects_in(content)]
+    return any(not any(start <= opener.start() < end for start, end in finished) for opener in CALL_OPENER.finditer(content))
+
+
+def message_and_choice(reply: dict):
+    choices = reply.get("choices") if isinstance(reply, dict) else None
+    choice = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+    message = choice.get("message") if choice else None
+    return (message, choice) if isinstance(message, dict) else (None, None)
+
+
+def with_calls(reply: dict, choice: dict, message: dict, calls: list, content: str) -> dict:
+    shaped = {**message, "content": content, "tool_calls": calls}
+    return {**reply, "choices": [{**choice, "message": shaped, "finish_reason": TOOL_STOP}, *reply["choices"][1:]]}
+
+
+def settle(reply: dict, tools: dict, tool_choice):
+    message, choice = message_and_choice(reply)
+    if message is None:
+        return reply if not requires_call(tool_choice) else None
+    content = message.get("content") if isinstance(message.get("content"), str) else ""
+    if choice.get("finish_reason") == LENGTH_STOP and is_cut_mid_call(message, content):
+        raise TruncatedCall("the reply was cut off in the middle of a tool call; raise the output limit and ask again")
+    only = forced_name(tool_choice)
+    made = message.get("tool_calls") or []
+    if made:
+        if all(is_valid_call(call, tools, only) for call in made):
+            return with_calls(reply, choice, message, made, "") if requires_call(tool_choice) else reply
+        return None if requires_call(tool_choice) else reply
+    if recovered := spoken_call(content, tools):
+        call, rest = recovered
+        if only is None or call["function"]["name"] == only:
+            return with_calls(reply, choice, message, [call], rest)
+    return None if requires_call(tool_choice) else reply
+
+
+def answer_with_calls(post, body: dict) -> dict:
+    tools = declared_tools(body.get("tools"))
+    tool_choice = body.get("tool_choice")
+    if not tools or tool_choice == NO_CALLS_CHOICE:
+        return post(body)
+    settled = settle(post(body), tools, tool_choice)
+    if settled is not None:
+        return settled
+    log.info("no valid tool call came back although one was required; asking once more")
+    settled = settle(post({**body, "messages": [*body["messages"], CORRECTION]}), tools, tool_choice)
+    if settled is None:
+        raise NoValidCall("the model did not make a valid tool call, even after being asked once more")
+    return settled

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import gpu, recipes, remote, translate
+from . import gpu, recipes, remote, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
@@ -890,7 +890,7 @@ def make_handler(engine: Engine):
             def answer(upstream, load_seconds: float, splitter):
                 if not stream:
                     try:
-                        reply = translate.chat_reply(model.name, upstream.post(body), load_seconds, started,
+                        reply = translate.chat_reply(model.name, self._posted_with_calls(upstream, body), load_seconds, started,
                                                      keep_thinking=keep_thinking, splitter=splitter)
                     finally:
                         engine.report_leak_signs(model.name, splitter)
@@ -916,6 +916,14 @@ def make_handler(engine: Engine):
                 answer_within_context(RunnerChat(runner.base_url, runner.headers), load_seconds, splitter)
 
             engine.with_runner(model, options, keep_alive, run)
+
+        def _posted_with_calls(self, upstream, body: dict) -> dict:
+            if isinstance(upstream, remote.RemoteChat):
+                return upstream.post(body)
+            try:
+                return toolcalls.answer_with_calls(upstream.post, body)
+            except toolcalls.ToolCallError as error:
+                raise ApiError(502, str(error)) from error
 
         def _stream_all_but_the_last(self, translator: translate.StreamTranslator, events, shape) -> list[dict]:
             first = next(events, None)

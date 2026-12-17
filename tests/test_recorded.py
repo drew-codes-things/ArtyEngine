@@ -13,27 +13,13 @@ UPSTREAM = json.loads((FIXTURES / "runner_recorded.json").read_text())
 REQUEST_FIELDS = ("messages", "tools", "response_format", "chat_template_kwargs", "max_tokens", "stream")
 
 
-CALCULATE_AS_RECORDED = {"type": "function", "function": {"name": "calculate", "description": "Work out arithmetic exactly.", "parameters": {
-    "type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}}
-CALCULATE_CLOSED = {"type": "function", "function": {"name": "calculate", "description": "Work out arithmetic exactly.", "parameters": {
-    "type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"], "additionalProperties": False}}}
-
-
 def request_part(body: dict) -> dict:
     return {field: body.get(field) for field in REQUEST_FIELDS}
 
 
-def as_sent_to_the_runtime(body: dict) -> dict:
-    part = request_part(body)
-    if part["tools"]:
-        assert part["tools"] == [CALCULATE_AS_RECORDED]
-        part["tools"] = [CALCULATE_CLOSED]
-    return part
-
-
 def replay(body):
     for recorded in UPSTREAM.values():
-        if as_sent_to_the_runtime(recorded["body"]) == request_part(body):
+        if request_part(recorded["body"]) == request_part(body):
             return {"json": recorded["json"]} if "json" in recorded else {"sse": recorded["sse"]}
     return {"error": "no recording for this request", "status": 500}
 
@@ -59,7 +45,7 @@ def test_recorded_brain_requests_get_the_recorded_reply_shape(engine, case):
     reply = http_json(f"{engine.url}/api/chat", recorded["request"])
     assert shape(reply) == shape(recorded["reply"])
     sent = engine.upstream_requests()[-1]["body"]
-    assert request_part(sent) == as_sent_to_the_runtime(UPSTREAM[case]["body"])
+    assert request_part(sent) == request_part(UPSTREAM[case]["body"])
 
 
 def test_recorded_stream_matches_the_recorded_chunks(engine):

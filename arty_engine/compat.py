@@ -447,8 +447,16 @@ class CompatRoutes:
             if body.get("stream"):
                 self._relay_events(self._runner_events(runner, path, body))
                 return
-            self._send_json(200, self._engine_shaped(runner_json(runner, path, body)))
+            self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, body)))
         self._with_local(model, request, keep_alive, run)
+
+    def _reply_with_calls(self, runner, path: str, body: dict):
+        if path != "/v1/chat/completions":
+            return runner_json(runner, path, body)
+        try:
+            return toolcalls.answer_with_calls(lambda sent: runner_json(runner, path, sent), body)
+        except toolcalls.ToolCallError as error:
+            raise RelayError(502, str(error)) from error
 
     def v1_models(self):
         models = self.engine.listed_models() + self.engine.remotes.models()
@@ -470,7 +478,7 @@ class CompatRoutes:
             return
         if model.is_embedding:
             raise RelayError(400, f'"{model.name}" does not support chat')
-        body = toolcalls.constrain_body(with_model_defaults(request, model))
+        body = with_model_defaults(request, model)
         body["messages"] = chat_messages(request.get("messages"), model)
         self._relay(model, request, keep_alive, "/v1/chat/completions", body)
 

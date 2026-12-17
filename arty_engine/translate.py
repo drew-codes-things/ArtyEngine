@@ -4,8 +4,6 @@ import os
 import time
 from datetime import datetime, timezone
 
-from . import remote, toolcalls
-
 CONTEXT_OVERFLOW = "exceeds the available context size"
 OPTION_FIELDS = {
     "temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p", "typical_p": "typical_p",
@@ -290,7 +288,7 @@ def chat_body(request: dict, model, stream: bool) -> dict:
             "stream": stream,
             **sampling_fields(options), **thinking_fields(request.get("think"), "thinking" in capabilities)}
     if tools:
-        body["tools"] = tools if remote.is_remote(model) else toolcalls.tighten_tools(tools)
+        body["tools"] = tools
     shaped = response_format(request.get("format"))
     if shaped:
         body["response_format"] = shaped

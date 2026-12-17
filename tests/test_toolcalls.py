@@ -1,210 +1,173 @@
 import json
-from pathlib import Path
 
 import pytest
 
 from arty_engine import toolcalls
-from schema_check import accepts_call, fits, sample, tool_schemas, wrong_value
 
-TOOLS = json.loads((Path(__file__).parent / "fixtures" / "brain_tools.json").read_text())
-TOOL_NAMES = [tool["function"]["name"] for tool in TOOLS]
-TIGHT = toolcalls.tighten_tools(TOOLS)
-
-
-def call_text(name, arguments) -> str:
-    return json.dumps({"name": name, "arguments": arguments})
-
-
-def schema_of(name) -> dict:
-    return tool_schemas(TIGHT)[name]
+CALCULATE = {"type": "function", "function": {"name": "calculate", "parameters": {
+    "type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}}
+WEATHER = {"type": "function", "function": {"name": "weather", "parameters": {
+    "type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
+ODD = {"type": "function", "function": {"name": "odd", "parameters": {"$ref": "#/nowhere"}}}
+TOOLS = [CALCULATE, WEATHER]
+SPOKEN = '{"name": "calculate", "arguments": {"expression": "2+2"}}'
 
 
-def declares_properties(name) -> bool:
-    return bool(tool_schemas(TOOLS)[name].get("properties"))
+def reply(content="", calls=None, finish="stop"):
+    message = {"role": "assistant", "content": content}
+    if calls:
+        message["tool_calls"] = calls
+    return {"id": "r", "choices": [{"index": 0, "finish_reason": finish, "message": message}]}
 
 
-@pytest.mark.parametrize("name", TOOL_NAMES)
-def test_the_shipped_samples_fit_the_original_schema(name):
-    original = tool_schemas(TOOLS)[name]
-    assert fits(original, sample(original)) and fits(original, sample(original, everything=True))
+def made(name="calculate", arguments='{"expression": "2+2"}'):
+    return {"id": "c1", "type": "function", "function": {"name": name, "arguments": arguments}}
 
 
-@pytest.mark.parametrize("name", TOOL_NAMES)
-@pytest.mark.parametrize("everything", [False, True])
-def test_a_valid_call_to_each_tool_is_accepted(name, everything):
-    assert accepts_call(TIGHT, call_text(name, sample(tool_schemas(TOOLS)[name], everything)))
+class Upstream:
+    def __init__(self, *replies):
+        self.replies, self.bodies = list(replies), []
+
+    def post(self, body):
+        self.bodies.append(body)
+        return self.replies.pop(0)
 
 
-@pytest.mark.parametrize("name", TOOL_NAMES)
-def test_a_call_with_an_argument_the_tool_does_not_declare_is_rejected_when_it_declares_arguments(name):
-    arguments = {**sample(schema_of(name)), "invented_argument": 1}
-    assert accepts_call(TIGHT, call_text(name, arguments)) is not declares_properties(name)
+def ask(upstream, tool_choice=None, tools=None):
+    body = {"messages": [{"role": "user", "content": "go"}], "tools": tools or TOOLS}
+    if tool_choice is not None:
+        body["tool_choice"] = tool_choice
+    return toolcalls.answer_with_calls(upstream.post, body)
 
 
-@pytest.mark.parametrize("name", TOOL_NAMES)
-def test_a_call_missing_a_required_argument_is_rejected(name):
-    required = schema_of(name).get("required", [])
-    if not required:
-        pytest.skip("the tool has no required arguments")
-    for missing in required:
-        arguments = {key: value for key, value in sample(schema_of(name)).items() if key != missing}
-        assert not accepts_call(TIGHT, call_text(name, arguments))
+def message_of(answer):
+    return answer["choices"][0]["message"]
 
 
-@pytest.mark.parametrize("name", TOOL_NAMES)
-def test_a_call_with_a_wrongly_typed_argument_is_rejected(name):
-    properties = schema_of(name)["properties"]
-    if not properties:
-        pytest.skip("the tool takes no arguments")
-    for broken, schema in properties.items():
-        arguments = {**sample(schema_of(name)), broken: wrong_value(schema)}
-        assert not accepts_call(TIGHT, call_text(name, arguments))
+def test_a_spoken_call_in_auto_becomes_a_tool_call_and_leaves_the_text():
+    answer = ask(Upstream(reply(f"Sure.\n{SPOKEN}")))
+    call = message_of(answer)["tool_calls"][0]
+    assert call["function"] == {"name": "calculate", "arguments": '{"expression": "2+2"}'}
+    assert call["type"] == "function" and call["id"]
+    assert message_of(answer)["content"] == "Sure." and answer["choices"][0]["finish_reason"] == "tool_calls"
 
 
-@pytest.mark.parametrize("name", TOOL_NAMES)
-def test_a_call_to_a_tool_that_was_not_given_is_rejected(name):
-    assert not accepts_call(TIGHT, call_text(name + "_x", sample(schema_of(name))))
+def test_a_spoken_call_in_a_code_fence_leaves_no_fence_behind():
+    answer = ask(Upstream(reply(f"```json\n{SPOKEN}\n```")))
+    assert message_of(answer)["content"] == "" and message_of(answer)["tool_calls"]
 
 
-@pytest.mark.parametrize("text", ['{"name": "calculate", "arguments": {', "not json", "[]", '{"name": "calculate"}'])
-def test_text_that_is_not_a_call_is_rejected(text):
-    assert not accepts_call(TIGHT, text)
-
-
-def test_the_original_tools_are_not_changed():
-    before = json.dumps(TOOLS)
-    toolcalls.tighten_tools(TOOLS)
-    assert json.dumps(TOOLS) == before
-
-
-def test_a_tool_without_parameters_is_left_as_it_is(caplog):
-    tool = {"type": "function", "function": {"name": "ping"}}
-    assert toolcalls.tighten_tools([tool]) == [tool]
-    assert caplog.text == ""
-
-
-@pytest.mark.parametrize("parameters", [
-    {"type": "object"},
-    {"type": "object", "properties": {}},
-    {"type": "object", "properties": {"a": {"type": "object"}, "b": {"anyOf": [{"type": "object"}, {"type": "string"}]}}},
+@pytest.mark.parametrize("text", [
+    '{"name": "calculate", "arguments": {"expression": 4}}',
+    '{"name": "calculate", "arguments": {}}',
+    '{"name": "launch", "arguments": {"expression": "1"}}',
+    '{"name": "calculate", "arguments": {"expression": "1"}, "extra": 1}',
+    f"{SPOKEN} and then {SPOKEN}",
+    "no call here",
+    '{"name": "calculate", "arguments": "2+2"}',
 ])
-def test_an_object_that_declares_no_properties_stays_open(parameters):
-    tool = {"type": "function", "function": {"name": "free", "parameters": parameters}}
-    tools = toolcalls.tighten_tools([tool])
-    assert accepts_call(tools, call_text("free", {}))
-    assert accepts_call(tools, call_text("free", {"a": {"x": 1}}))
+def test_text_that_is_not_one_valid_call_stays_text(text):
+    answer = ask(Upstream(reply(text)))
+    assert message_of(answer)["content"] == text and "tool_calls" not in message_of(answer)
 
 
-def test_alternatives_are_passed_through_untouched():
-    alternatives = {"anyOf": [{"type": "object", "properties": {"a": {"type": "string"}}}, {"type": "null"}]}
-    tool = {"type": "function", "function": {"name": "alt", "parameters": {
-        "type": "object", "properties": {"choice": alternatives}}}}
-    assert toolcalls.tighten_tools([tool])[0]["function"]["parameters"]["properties"]["choice"] == alternatives
+def test_a_call_to_an_undeclared_tool_is_never_invented():
+    answer = ask(Upstream(reply('{"name": "weather", "arguments": {"city": "Leeds"}}')), tools=[CALCULATE])
+    assert "tool_calls" not in message_of(answer)
 
 
-def test_an_enum_argument_only_takes_its_values():
-    tool = {"type": "function", "function": {"name": "pick", "parameters": {
-        "type": "object", "properties": {"unit": {"type": "string", "enum": ["c", "f"]}}, "required": ["unit"]}}}
-    tools = toolcalls.tighten_tools([tool])
-    assert accepts_call(tools, call_text("pick", {"unit": "c"}))
-    assert not accepts_call(tools, call_text("pick", {"unit": "k"}))
+def test_a_runtime_made_call_in_auto_is_left_alone():
+    original = reply("hello", [made()], "tool_calls")
+    assert ask(Upstream(original)) == original
 
 
-def test_nested_objects_are_closed_too():
-    tool = {"type": "function", "function": {"name": "nest", "parameters": {
-        "type": "object", "properties": {"inner": {"type": "object", "properties": {"a": {"type": "integer"}}}}}}}
-    tools = toolcalls.tighten_tools([tool])
-    assert accepts_call(tools, call_text("nest", {"inner": {"a": 1}}))
-    assert not accepts_call(tools, call_text("nest", {"inner": {"b": 1}}))
+def test_a_reply_without_tools_is_passed_on_untouched():
+    upstream = Upstream(reply(SPOKEN))
+    body = {"messages": [], "tools": []}
+    assert toolcalls.answer_with_calls(upstream.post, body) == reply(SPOKEN)
 
 
-def test_an_open_object_the_author_asked_for_stays_open():
-    tool = {"type": "function", "function": {"name": "free", "parameters": {
-        "type": "object", "properties": {}, "additionalProperties": True}}}
-    assert accepts_call(toolcalls.tighten_tools([tool]), call_text("free", {"anything": 1}))
+def test_choice_none_is_never_turned_into_a_call():
+    assert "tool_calls" not in message_of(ask(Upstream(reply(SPOKEN)), "none"))
 
 
-INEXPRESSIBLE = {
-    "reference": {"type": "object", "properties": {"a": {"$ref": "#/$defs/a"}}, "$defs": {"a": {"type": "string"}}},
-    "all of": {"type": "object", "properties": {}, "allOf": [{"type": "object"}]},
-    "untyped property": {"type": "object", "properties": {"a": {}}},
-    "required but undeclared": {"type": "object", "properties": {}, "required": ["a"]},
-    "bad type": {"type": "object", "properties": {"a": {"type": "text"}}},
-    "empty enum": {"type": "object", "properties": {"a": {"type": "string", "enum": []}}},
-    "root not an object": {"type": "array", "items": {"type": "string"}},
-    "empty schema": {},
-}
+def test_required_drops_the_free_text_before_a_call():
+    answer = ask(Upstream(reply("Let me think about it.", [made()], "tool_calls")), "required")
+    assert message_of(answer)["content"] == "" and len(message_of(answer)["tool_calls"]) == 1
 
 
-@pytest.mark.parametrize("label", sorted(INEXPRESSIBLE))
-def test_a_schema_that_cannot_be_expressed_is_left_alone_and_logged(label, caplog):
-    tool = {"type": "function", "function": {"name": "odd", "parameters": INEXPRESSIBLE[label]}}
-    with caplog.at_level("WARNING", logger="arty-engine.toolcalls"):
-        assert toolcalls.tighten_tools([tool]) == [tool]
-    assert "odd" in caplog.text and "unconstrained" in caplog.text
+def test_required_recovers_a_spoken_call_without_asking_again():
+    upstream = Upstream(reply(f"Okay {SPOKEN}"))
+    answer = ask(upstream, "required")
+    assert len(upstream.bodies) == 1 and message_of(answer)["tool_calls"] and message_of(answer)["content"] == "Okay"
 
 
-def test_one_odd_tool_does_not_stop_the_others_being_tightened(caplog):
-    odd = {"type": "function", "function": {"name": "odd", "parameters": {}}}
-    tools = toolcalls.tighten_tools([odd, TOOLS[0]])
-    assert tools[0] == odd and tools[1]["function"]["parameters"].get("additionalProperties") is False
+def test_required_asks_once_more_with_a_correction_when_no_call_came_back():
+    upstream = Upstream(reply("I would rather chat."), reply("", [made()], "tool_calls"))
+    answer = ask(upstream, "required")
+    assert len(upstream.bodies) == 2 and upstream.bodies[1]["messages"][-1] == toolcalls.CORRECTION
+    assert upstream.bodies[1]["messages"][:-1] == upstream.bodies[0]["messages"]
+    assert message_of(answer)["tool_calls"]
 
 
-def test_a_repeated_tool_name_is_left_alone(caplog):
-    tools = [TOOLS[0], TOOLS[0]]
-    assert toolcalls.tighten_tools(tools) == tools
+def test_required_fails_clearly_when_the_retry_has_no_call_either():
+    upstream = Upstream(reply("no"), reply("still no"))
+    with pytest.raises(toolcalls.NoValidCall, match="valid tool call"):
+        ask(upstream, "required")
+    assert len(upstream.bodies) == 2
 
 
-@pytest.mark.parametrize("junk", ["text", 3, None, {}, {"type": "function"}, {"type": "function", "function": "x"}])
-def test_a_malformed_tool_entry_never_raises(junk):
-    assert toolcalls.tighten_tools([junk]) == [junk]
+def test_required_treats_a_call_that_breaks_its_schema_as_no_call():
+    upstream = Upstream(reply("", [made(arguments='{"expression": 4}')], "tool_calls"), reply("", [made()], "tool_calls"))
+    assert message_of(ask(upstream, "required"))["tool_calls"][0]["function"]["arguments"] == '{"expression": "2+2"}'
+    assert len(upstream.bodies) == 2
 
 
-def test_a_body_without_tools_is_returned_as_it_is():
-    body = {"messages": []}
-    assert toolcalls.constrain_body(body) is body
-    assert toolcalls.constrain_body({"tools": []}) == {"tools": []}
+def test_required_treats_unparsable_arguments_as_no_call():
+    upstream = Upstream(reply("", [made(arguments="{broken")], "tool_calls"), reply("", [made()], "tool_calls"))
+    ask(upstream, "required")
+    assert len(upstream.bodies) == 2
 
 
-def test_the_body_keeps_every_other_field():
-    body = {"messages": [1], "stream": True, "tool_choice": "required", "tools": TOOLS[:1]}
-    shaped = toolcalls.constrain_body(body)
-    assert {key: value for key, value in shaped.items() if key != "tools"} == {key: value for key, value in body.items() if key != "tools"}
-    assert shaped["tools"] == toolcalls.tighten_tools(TOOLS[:1])
+def test_a_named_tool_choice_only_accepts_that_tool():
+    choice = {"type": "function", "function": {"name": "weather"}}
+    upstream = Upstream(reply("", [made()], "tool_calls"), reply("", [made("weather", '{"city": "Leeds"}')], "tool_calls"))
+    answer = ask(upstream, choice)
+    assert message_of(answer)["tool_calls"][0]["function"]["name"] == "weather" and len(upstream.bodies) == 2
 
 
-BOUNDED_TOOL = {"type": "function", "function": {"name": "bounded", "parameters": {
-    "type": "object", "required": ["count", "code", "tags"], "properties": {
-        "count": {"type": "integer", "minimum": 1, "maximum": 5},
-        "code": {"type": "string", "pattern": "^[a-z]+$", "minLength": 2},
-        "tags": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["a", "b"]}}}}}}
-GOOD_BOUNDED = {"count": 3, "code": "ab", "tags": ["a", "b"]}
+def test_a_schema_it_cannot_check_lets_the_call_through():
+    upstream = Upstream(reply("", [made("odd", "{}")], "tool_calls"))
+    assert message_of(ask(upstream, "required", tools=[ODD]))["tool_calls"]
+    assert len(upstream.bodies) == 1
 
 
-def test_the_oracle_treats_a_missing_additional_properties_as_open():
-    original = tool_schemas([BOUNDED_TOOL])["bounded"]
-    assert fits(original, {**GOOD_BOUNDED, "extra": 1})
-    assert not fits(toolcalls.tighten_tools([BOUNDED_TOOL])[0]["function"]["parameters"], {**GOOD_BOUNDED, "extra": 1})
+@pytest.mark.parametrize("choice", [None, "required"])
+def test_a_call_cut_off_by_the_length_limit_is_an_error(choice):
+    upstream = Upstream(reply('{"name": "calculate", "arguments": {"expression": "2+', None, "length"))
+    with pytest.raises(toolcalls.TruncatedCall, match="cut off"):
+        ask(upstream, choice)
+    assert len(upstream.bodies) == 1
 
 
-@pytest.mark.parametrize("arguments", [
-    GOOD_BOUNDED,
-    {**GOOD_BOUNDED, "count": 1},
-    {**GOOD_BOUNDED, "count": 5, "code": "zz"},
-])
-def test_a_call_inside_every_bound_is_accepted(arguments):
-    assert accepts_call(toolcalls.tighten_tools([BOUNDED_TOOL]), call_text("bounded", arguments))
+def test_a_made_call_cut_off_by_the_length_limit_is_an_error():
+    with pytest.raises(toolcalls.TruncatedCall):
+        ask(Upstream(reply("", [made(arguments='{"expression": "2+')], "length")))
 
 
-@pytest.mark.parametrize("arguments", [
-    {**GOOD_BOUNDED, "count": 0},
-    {**GOOD_BOUNDED, "count": 6},
-    {**GOOD_BOUNDED, "count": True},
-    {**GOOD_BOUNDED, "code": "a"},
-    {**GOOD_BOUNDED, "code": "AB"},
-    {**GOOD_BOUNDED, "tags": []},
-    {**GOOD_BOUNDED, "tags": ["c"]},
-    {**GOOD_BOUNDED, "tags": "a"},
-])
-def test_a_call_outside_a_bound_is_rejected(arguments):
-    assert not accepts_call(toolcalls.tighten_tools([BOUNDED_TOOL]), call_text("bounded", arguments))
+def test_a_long_plain_answer_cut_by_the_length_limit_is_not_an_error():
+    answer = ask(Upstream(reply("A very long story", None, "length")))
+    assert message_of(answer)["content"] == "A very long story"
+
+
+def test_a_complete_call_inside_a_cut_reply_is_not_called_truncated():
+    answer = ask(Upstream(reply(f"{SPOKEN} and more words", None, "length")))
+    assert message_of(answer)["tool_calls"]
+
+
+def test_the_original_request_is_not_changed_by_the_retry():
+    body = {"messages": [{"role": "user", "content": "go"}], "tools": TOOLS, "tool_choice": "required"}
+    before = json.dumps(body)
+    upstream = Upstream(reply("no"), reply("", [made()], "tool_calls"))
+    toolcalls.answer_with_calls(upstream.post, body)
+    assert json.dumps(body) == before

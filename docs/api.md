@@ -189,13 +189,19 @@ the model file, as it does for pulled models.
 
 ## Tool calls
 
-When a chat to a local model (`/api/chat`, `/v1/chat/completions`) carries `tools`, the engine tightens each tool's
-parameter schema before it reaches the runtime: an object that declares properties and does not say otherwise gets
-`additionalProperties: false`, nested objects included. Objects that declare no properties, `anyOf` and `oneOf`
-alternatives, and tools without `parameters` are sent as they are. The tool-call grammar itself is the runtime's own;
-the engine only hands it the stricter schemas.
+The tools in a request go to the runtime exactly as sent, and the runtime's own tool-call grammar decides what a call
+may contain. What the engine adds, for chats to local models that are not streamed (`/api/chat` and
+`/v1/chat/completions`), is a check of the reply against the request's tools:
 
-A tool whose schema it cannot reason about (a `$ref`, `allOf`, a property with no type, a required name that is not
-declared, an empty enum, a repeated tool name) goes through exactly as sent, and the engine logs
-`tool <name> keeps its schema unconstrained` with the reason. Remote models get their tools untouched. `tool_choice`
-and streaming are not changed.
+- `tool_choice: "required"` (or a named function): the reply must hold a valid call, that is a declared tool whose
+  arguments parse and fit its schema. Free text beside the call is dropped. A JSON call written as plain text is turned
+  into a call. If there is still no valid call, the engine asks once more with a short corrective message, and answers
+  502 if that fails too.
+- Automatic choice: when the reply text holds exactly one JSON object `{"name": ..., "arguments": {...}}` that names a
+  declared tool and fits its schema, it becomes a tool call and leaves the text. Anything else stays text. Calls for
+  tools that were not declared are never made up.
+- A reply cut off by the length limit in the middle of a call answers 502 instead of passing a broken call on.
+
+Schemas are checked with a JSON Schema subset (types, enums, required, items, bounds, patterns, `anyOf`, `oneOf`). A
+tool whose schema uses anything else (`$ref`, `allOf` and the like) has its calls taken as they come, with a log line.
+Streamed chats and remote models are not changed.
