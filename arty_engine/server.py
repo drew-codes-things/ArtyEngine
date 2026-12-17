@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import gpu, recipes, remote, toolcalls, translate
+from . import gpu, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
@@ -899,7 +899,7 @@ def make_handler(engine: Engine):
                 translator = translate.StreamTranslator(model.name, load_seconds, started, keep_thinking=keep_thinking,
                                                         splitter=splitter)
                 try:
-                    last_chunks = self._stream_all_but_the_last(translator, upstream.stream(body), shape)
+                    last_chunks = self._stream_all_but_the_last(translator, self._streamed_with_calls(upstream, body), shape)
                 finally:
                     engine.report_leak_signs(model.name, splitter)
                 for chunk in last_chunks:
@@ -924,6 +924,11 @@ def make_handler(engine: Engine):
                 return toolcalls.answer_with_calls(upstream.post, body)
             except toolcalls.ToolCallError as error:
                 raise ApiError(502, str(error)) from error
+
+        def _streamed_with_calls(self, upstream, body: dict):
+            if isinstance(upstream, remote.RemoteChat):
+                return upstream.stream(body)
+            return streamcalls.guarded_stream(upstream.stream, body, lambda message: ApiError(502, message))
 
         def _stream_all_but_the_last(self, translator: translate.StreamTranslator, events, shape) -> list[dict]:
             first = next(events, None)

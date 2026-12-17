@@ -190,7 +190,7 @@ the model file, as it does for pulled models.
 ## Tool calls
 
 The tools in a request go to the runtime exactly as sent, and the runtime's own tool-call grammar decides what a call
-may contain. What the engine adds, for chats to local models that are not streamed (`/api/chat` and
+may contain. What the engine adds, for chats to local models (`/api/chat` and
 `/v1/chat/completions`), is a check of the reply against the request's tools:
 
 - `tool_choice: "required"` (or a named function): the reply must hold a valid call, that is a declared tool whose
@@ -206,5 +206,18 @@ may contain. What the engine adds, for chats to local models that are not stream
 
 Schemas are checked with a JSON Schema subset (types, enums, required, items, bounds, patterns, `anyOf`, `oneOf`). A
 tool whose schema uses anything else (`$ref`, `allOf` and the like) has its calls taken as they come, with a log line.
-Streamed chats and remote models are not changed: the brain's interactive chat streams, so for now these checks apply
-to non-streamed replies only.
+Remote models are not changed.
+
+Streamed chats to local models (`stream: true` on `/api/chat` and `/v1/chat/completions`) get the same checks while
+streaming. Ordinary text is sent as it comes. Only text that could still turn into a call is held back: a `{` that is
+followed by `"name"` or `"arguments"`, a `<tool_call>` tag or a code fence that leads to one. Text that cannot be a
+call is released as soon as the next piece shows it, so plain text is never held more than a few characters (the
+longest undecided opening is under 48 characters, plus any blanks before it). An object that opens like a call is
+held until it is complete, then sent as `tool_calls` deltas if it is a valid call, or as the text it was if not.
+`tool_choice: "required"` holds the whole reply, which is short, because free text is dropped anyway. Then:
+
+- No valid call in a required reply: one corrective retry, before anything was sent, so a second failure is still a
+  502 with the usual error body. Usage and timings of both attempts are added together.
+- A call cut off by the length limit, with nothing sent yet, is a 502. If text already went out, the stream ends with
+  an error event (an `error` object on `/v1/chat/completions`, an `error` line on `/api/chat`) and no `[DONE]`.
+- A client that leaves while text is held closes the runtime's stream.

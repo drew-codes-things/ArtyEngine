@@ -7,7 +7,7 @@ import urllib.request
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-from . import remote, toolcalls, translate
+from . import remote, streamcalls, toolcalls, translate
 from .runner import RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
 
@@ -445,10 +445,16 @@ class CompatRoutes:
     def _relay(self, model, request: dict, keep_alive, path: str, body: dict) -> None:
         def run(runner, load_seconds):
             if body.get("stream"):
-                self._relay_events(self._runner_events(runner, path, body))
+                self._relay_events(self._events_with_calls(runner, path, body))
                 return
             self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, body)))
         self._with_local(model, request, keep_alive, run)
+
+    def _events_with_calls(self, runner, path: str, body: dict):
+        if path != "/v1/chat/completions":
+            return self._runner_events(runner, path, body)
+        return streamcalls.guarded_stream(lambda sent: self._runner_events(runner, path, sent), body,
+                                          lambda message: RelayError(502, message))
 
     def _reply_with_calls(self, runner, path: str, body: dict):
         if path != "/v1/chat/completions":
