@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from arty_engine import toolcalls
 from engine_harness import RunningEngine, error_of, http_json
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -54,7 +55,7 @@ def test_render_only_returns_the_template_the_runner_rendered(engine):
     assert shown["_debug_info"] == {"rendered_template": RENDERED}
     assert shown["model"] == "qwen3:14b" and shown["done"] is True
     sent = upstream(engine, "/apply-template")[-1]
-    assert sent["messages"] == BRAIN_BODY["messages"] and sent["tools"] == TOOLS
+    assert sent["messages"] == BRAIN_BODY["messages"] and sent["tools"] == toolcalls.tighten_tools(TOOLS)
     assert sent["chat_template_kwargs"] == {"enable_thinking": False} and "stream" not in sent
     assert upstream(engine, "/v1/chat/completions") == []
 

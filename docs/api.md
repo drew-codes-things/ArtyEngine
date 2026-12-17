@@ -186,3 +186,16 @@ the new one. `/api/copy` (`source`, `destination`) writes a second manifest for 
 
 Note: a template given to `/api/create` is stored and shown, but the runtime renders chats with the template inside
 the model file, as it does for pulled models.
+
+## Tool calls
+
+When a chat to a local model (`/api/chat`, `/v1/chat/completions`) carries `tools`, the engine closes each tool's
+parameter schema before it reaches the runtime: every object that does not say otherwise gets
+`additionalProperties: false`, and a tool without `parameters` takes no arguments. The runtime builds the grammar
+that limits what the model may write for a call from those schemas while it generates, so a call names one of the
+given tools and its arguments parse and match the schema (types, required fields, enums, no invented fields). Plain
+answers stay allowed unless `tool_choice` requires a call; streaming is unchanged.
+
+A tool whose schema is not a plain JSON schema object (a `$ref`, `allOf`, a property with no type, a required name
+that is not declared, an empty enum, a repeated tool name) goes through exactly as sent, and the engine logs
+`tool <name> keeps its schema unconstrained` with the reason. Remote models get their tools untouched.

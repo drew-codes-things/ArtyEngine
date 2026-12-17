@@ -7,7 +7,7 @@ import urllib.request
 from http import HTTPStatus
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
-from . import remote, translate
+from . import remote, toolcalls, translate
 from .runner import RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
 
@@ -470,7 +470,7 @@ class CompatRoutes:
             return
         if model.is_embedding:
             raise RelayError(400, f'"{model.name}" does not support chat')
-        body = with_model_defaults(request, model)
+        body = toolcalls.constrain_body(with_model_defaults(request, model))
         body["messages"] = chat_messages(request.get("messages"), model)
         self._relay(model, request, keep_alive, "/v1/chat/completions", body)
 

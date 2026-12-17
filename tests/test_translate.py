@@ -4,7 +4,7 @@ import re
 
 import pytest
 
-from arty_engine import translate
+from arty_engine import toolcalls, translate
 from arty_engine.runner import FOREVER, parse_keep_alive
 from arty_engine.store import ModelStore
 from fake_store import build_store
@@ -53,7 +53,7 @@ def test_a_json_job_beside_tools_keeps_the_tools_and_asks_for_no_tool_calls(stor
     request = {"stream": False, "format": "json", "think": False, "tools": [WEATHER_TOOL],
                "messages": [{"role": "system", "content": "set-up"}, {"role": "user", "content": "classify"}]}
     body = translate.chat_body(request, store.get("qwen3:14b"), stream=False)
-    assert body["tools"] == [WEATHER_TOOL]
+    assert body["tools"] == toolcalls.tighten_tools([WEATHER_TOOL])
     assert body["response_format"] == {"type": "json_object"}
     assert body["tool_choice"] == "none"
 
@@ -61,7 +61,7 @@ def test_a_json_job_beside_tools_keeps_the_tools_and_asks_for_no_tool_calls(stor
 def test_a_chat_with_tools_and_no_format_may_still_call_them(store):
     request = {"stream": False, "tools": [WEATHER_TOOL], "messages": [{"role": "user", "content": "weather?"}]}
     body = translate.chat_body(request, store.get("qwen3:14b"), stream=False)
-    assert body["tools"] == [WEATHER_TOOL] and "tool_choice" not in body
+    assert body["tools"] == toolcalls.tighten_tools([WEATHER_TOOL]) and "tool_choice" not in body
 
 
 def test_a_json_job_without_tools_sends_no_tool_choice(store):

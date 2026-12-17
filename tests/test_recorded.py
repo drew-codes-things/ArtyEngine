@@ -3,6 +3,7 @@ from pathlib import Path
 
 import pytest
 
+from arty_engine import toolcalls
 from engine_harness import RunningEngine, http_json, stream_chat
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -14,7 +15,10 @@ REQUEST_FIELDS = ("messages", "tools", "response_format", "chat_template_kwargs"
 
 
 def request_part(body: dict) -> dict:
-    return {field: body.get(field) for field in REQUEST_FIELDS}
+    part = {field: body.get(field) for field in REQUEST_FIELDS}
+    if part["tools"]:
+        part["tools"] = toolcalls.tighten_tools(part["tools"])
+    return part
 
 
 def replay(body):
