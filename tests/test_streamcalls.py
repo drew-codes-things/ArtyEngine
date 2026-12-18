@@ -7,6 +7,7 @@ from arty_engine import streamcalls, toolcalls
 CALCULATE = {"type": "function", "function": {"name": "calculate", "parameters": {
     "type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"]}}}
 TOOLS = [CALCULATE]
+LONGEST_HOLD_CHARS = 48
 SPOKEN = '{"name": "calculate", "arguments": {"expression": "2+2"}}'
 CUT = '{"name": "calculate", "arguments": {"expression": "2+'
 MADE = {"index": 0, "id": "c1", "type": "function", "function": {"name": "calculate", "arguments": '{"expression": "2+2"}'}}
@@ -84,6 +85,9 @@ def test_plain_text_passes_through_unchanged():
     "```python\nprint(1)\n```\nthat is all",
     'Here {"a": 1} is data and {"name": "x"} is not a call',
     "<b>bold</b> and a < b",
+    'payload = {"name": name, "arguments": args}\n' + "then plain words follow here, a long tail of text. " * 6,
+    '{"name": "calculate", // pick one\n "arguments": {"expression": "1"}}' + " and a long tail of plain words after it. " * 6,
+    '{"name": "my-package", "version": "1.0.0", "scripts": {"test": "pytest"}, "description": "' + "word " * 30 + '"}',
 ])
 def test_plain_text_is_never_held_beyond_the_bound(text):
     guard = streamcalls.PromptCalls(toolcalls.declared_tools(TOOLS), None)
@@ -91,7 +95,7 @@ def test_plain_text_is_never_held_beyond_the_bound(text):
     for index, event in enumerate(pieces(text, 1), start=1):
         released += text_of(guard.feed(event))
         assert text[:index].startswith(released)
-        assert index - len(released) <= streamcalls.LONGEST_HOLD_CHARS
+        assert index - len(released) <= LONGEST_HOLD_CHARS
     released += text_of(guard.feed(chunk({}, "stop")))
     assert released == text
 
@@ -236,3 +240,39 @@ def test_the_body_is_sent_as_given():
     source = Source(stream_of("hi"))
     list(guarded(source))
     assert source.bodies[0]["tools"] == TOOLS
+
+
+def test_a_native_call_does_not_jump_ahead_of_held_text():
+    guard = streamcalls.PromptCalls(toolcalls.declared_tools(TOOLS), None)
+    sent = []
+    sent += guard.feed(chunk({"content": "Let me see. {"}))
+    sent += guard.feed(chunk({"content": "stuff", "tool_calls": [MADE]}))
+    sent += guard.feed(chunk({}, "tool_calls"))
+    order = [("text" if event["choices"][0]["delta"].get("content") else "call") for event in sent
+             if event["choices"] and (event["choices"][0]["delta"].get("content") or event["choices"][0]["delta"].get("tool_calls"))]
+    assert order == ["text", "text", "call"] or order == ["text", "call"]
+    assert text_of(sent) == "Let me see. {stuff"
+
+
+def test_summed_usage_and_timings_cover_both_attempts_wherever_they_come():
+    first = stream_of("chatty")
+    first[-2] = chunk({}, "stop", timings={"predicted_n": 4})
+    first[-1] = {"id": "x", "choices": [], "usage": {"completion_tokens": 4}}
+    second = [chunk({"role": "assistant"}), chunk({"tool_calls": [MADE]}), chunk({}, "tool_calls", timings={"predicted_n": 6}),
+              {"id": "x", "choices": [], "usage": {"completion_tokens": 6}}]
+    events = list(guarded(Source(first, second), "required"))
+    assert events[-1]["usage"] == {"completion_tokens": 10}
+    assert [event["timings"] for event in events if event.get("timings")] == [{"predicted_n": 10}]
+
+
+def test_a_call_like_object_with_a_trailing_comma_is_released_as_soon_as_it_breaks():
+    broken = '{"name": "calculate", "arguments": {"expression": "1"},}'
+    text = broken + " then a long tail of plain words. " * 4
+    guard = streamcalls.PromptCalls(toolcalls.declared_tools(TOOLS), None)
+    released = ""
+    for index, event in enumerate(pieces(text, 1), start=1):
+        released += text_of(guard.feed(event))
+        if index > len(broken):
+            assert index - len(released) <= 1
+    released += text_of(guard.feed(chunk({}, "stop")))
+    assert released == text

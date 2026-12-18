@@ -7,11 +7,13 @@ from . import toolcalls
 
 log = logging.getLogger("arty-engine.streamcalls")
 
-LONGEST_HOLD_CHARS = 48
 LONGEST_BLANK_RUN = 16
 OPENER_KEYS = ("name", "arguments")
 CALL_FRAMES = ("```json", "<tool_call>", "</tool_call>", "```")
 FRAME_START = re.compile(r"[{<`]")
+OPENING_KEY = re.compile(r'\{\s*"(name|arguments)"\s*:\s*')
+UNFINISHED_TOKEN = re.compile(r"[\w.+\\-]{0,6}")
+UNTERMINATED_STRING = "Unterminated string"
 BLANKS = " \n\t\r"
 WITHOUT_STATS = ("usage", "timings")
 REFUTED = "refuted"
@@ -127,14 +129,39 @@ def frames_then_object(tail: str):
     return opener_verdict(tail[position + 1:]), position
 
 
+def may_still_grow(tail: str, error: json.JSONDecodeError) -> bool:
+    if error.msg.startswith(UNTERMINATED_STRING):
+        return True
+    return UNFINISHED_TOKEN.fullmatch(tail[error.pos:]) is not None
+
+
+def names_a_declared_tool(tail: str, position: int, tools: dict):
+    opening = OPENING_KEY.match(tail, position)
+    if opening is None or opening.group(1) != "name":
+        return True
+    value = tail[opening.end():]
+    if not value:
+        return UNDECIDED
+    if value[0] != '"':
+        return False
+    try:
+        name, _ = json.JSONDecoder().raw_decode(value)
+    except ValueError:
+        return UNDECIDED
+    return name in tools
+
+
 def judged(tail: str, tools: dict):
     verdict, position = frames_then_object(tail)
     if verdict != "open":
         return verdict, 0
+    named = names_a_declared_tool(tail, position, tools)
+    if named is not True:
+        return (UNDECIDED if named == UNDECIDED else REFUTED), 0
     try:
         value, end = json.JSONDecoder().raw_decode(tail, position)
-    except ValueError:
-        return UNDECIDED, 0
+    except json.JSONDecodeError as error:
+        return (UNDECIDED if may_still_grow(tail, error) else REFUTED), 0
     return ("call" if toolcalls.call_in(value, tools) else "object"), end
 
 
@@ -193,13 +220,19 @@ class PromptCalls:
         text = delta.get("content") if isinstance(delta.get("content"), str) else ""
         carried = {key: value for key, value in delta.items() if key != "content"}
         out = []
-        if carried.get("reasoning_content") or carried.get("tool_calls"):
+        calls = carried.pop("tool_calls", None)
+        if carried.get("reasoning_content"):
             out.append(reshaped(event, carried, None))
-        elif carried and not choice.get("finish_reason"):
+        elif carried and not calls and not choice.get("finish_reason"):
             self.prelude.append(reshaped(event, carried, None))
         if text and (released := self.hold.feed(text)):
             self.sent_text = True
             out.append(content_chunk(event, released))
+        if calls:
+            if held := self.hold.take():
+                self.sent_text = True
+                out.append(content_chunk(event, held))
+            out.append(reshaped(event, {"tool_calls": calls}, None))
         sent = self._send(out)
         return sent + self.finish(event) if choice.get("finish_reason") else sent
 
@@ -255,8 +288,10 @@ def replayed(events: list[dict], settled: dict, earlier: dict):
         shown.append(call_chunk(template, message["tool_calls"]))
     final = reshaped(template, {}, choice["finish_reason"], keep_stats=True)
     ordered = [*shown, final, *trailing]
-    target = next((event for event in reversed(ordered) if event.get("usage")), final)
-    ordered[ordered.index(target)] = toolcalls.with_usage_of_both(target, earlier) if earlier else target
+    for name in WITHOUT_STATS:
+        if earlier.get(name):
+            index = next((at for at in range(len(ordered) - 1, -1, -1) if ordered[at].get(name)), ordered.index(final))
+            ordered[index] = toolcalls.with_usage_of_both(ordered[index], {name: earlier[name]})
     return ordered
 
 
