@@ -66,6 +66,12 @@ class ReleaseInfo:
                            default=False)
 
 
+def runs_a_pinned_release(binary: str) -> bool:
+    values = json.loads(RELEASE_FILE.read_text())
+    folder = Path(binary).resolve().parent.name
+    return any(folder.startswith(f"{release}-") for release in [values["release"], *(values.get(OTHER_RELEASES) or {})])
+
+
 def asset_name(platform: str) -> str:
     return f"arty-runtime-{platform}.zip"
 

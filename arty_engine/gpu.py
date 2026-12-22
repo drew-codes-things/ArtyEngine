@@ -212,7 +212,7 @@ def _cgroup_number(path: Path) -> int | None:
     return int(text)
 
 
-def own_cgroup_paths(listing: Path = SELF_CGROUP) -> dict[str, str]:
+def own_cgroup_paths(listing: Path = SELF_CGROUP, controller: str = "memory") -> dict[str, str]:
     try:
         lines = listing.read_text().splitlines()
     except OSError:
@@ -225,7 +225,7 @@ def own_cgroup_paths(listing: Path = SELF_CGROUP) -> dict[str, str]:
             path = "/"
         if controllers == "":
             paths["v2"] = path
-        elif "memory" in controllers.split(","):
+        elif controller in controllers.split(","):
             paths["v1"] = path
     return paths
 
@@ -261,6 +261,31 @@ def cgroup_room_mb(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int
         candidates.append(_room_in(root / "memory", root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"))
     found = [room for room in candidates if room is not None]
     return min(found) if found else None
+
+
+def _text(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _whole_cpus(quota: str, period: str) -> int | None:
+    if not quota.isdigit() or not period.isdigit() or int(period) == 0:
+        return None
+    return max(1, int(quota) // int(period))
+
+
+def cgroup_cpu_limit(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+    own = own_cgroup_paths(listing, "cpu")
+    limits = []
+    for level in _walk_up(root / own.get("v2", "/").lstrip("/"), root):
+        quota, _, period = _text(level / "cpu.max").partition(" ")
+        limits.append(_whole_cpus(quota, period))
+    older_root = root / "cpu"
+    for level in _walk_up(older_root / own.get("v1", "/").lstrip("/"), older_root):
+        limits.append(_whole_cpus(_text(level / "cpu.cfs_quota_us"), _text(level / "cpu.cfs_period_us")))
+    return min((limit for limit in limits if limit is not None), default=None)
 
 
 def host_memory_available_mb(meminfo: Path = MEMINFO, cgroup: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
