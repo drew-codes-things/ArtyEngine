@@ -319,6 +319,60 @@ def test_a_pull_takes_a_helper_file_only_when_no_other_file_matches(names, taken
     assert pull.choose_hf_files([{"rfilename": name} for name in names], "Q8_0")[0]["rfilename"] == taken
 
 
+@pytest.mark.parametrize("size, recommendable", [(2600, False), (5700, True)])
+def test_a_file_with_under_half_the_weights_of_the_largest_is_a_helper(engine_for, size, recommendable):
+    entry = by_file(advice(engine_for([*MAIN_FILES, sibling("tiny-Q8_0.gguf", size)])))["tiny-Q8_0.gguf"]
+    assert ("holds about" not in (entry["not_recommended_because"] or "")) is recommendable
+
+
+def test_the_size_of_a_file_is_told_before_its_name(engine_for):
+    answer = advice(engine_for([*MAIN_FILES, sibling("model-draft-F16.gguf", 900)]))
+    assert "holds about" in by_file(answer)["model-draft-F16.gguf"]["not_recommended_because"]
+
+
+@pytest.mark.parametrize("word", ["draft", "mtp", "dflash", "eagle3", "projector", "vocoder", "vae", "imatrix", "lora",
+                                  "adapter"])
+def test_every_helper_word_marks_a_file(engine_for, word):
+    helper = f"model-{word}-F16.gguf"
+    entry = by_file(advice(engine_for([*MAIN_FILES, sibling(helper, 15000)])))[helper]
+    assert "name marks it" in entry["not_recommended_because"]
+
+
+@pytest.mark.parametrize("name", ["deflora-F16.gguf", "vaelith-F16.gguf"])
+def test_a_helper_word_inside_a_longer_word_does_not_mark_a_file(engine_for, name):
+    assert by_file(advice(engine_for([*MAIN_FILES, sibling(name, 15000)])))[name]["recommendable"]
+
+
+def test_a_file_of_unknown_format_does_not_make_the_real_files_look_small(engine_for):
+    answer = advice(engine_for([*MAIN_FILES, sibling("model.gguf", 32000)]))
+    assert answer["recommended"]["file"] == "model-Q8_0.gguf"
+
+
+def test_a_small_file_of_unknown_format_is_not_judged_by_its_size(engine_for):
+    entry = by_file(advice(engine_for()))["model-special.gguf"]
+    assert "does not know" in entry["not_recommended_because"]
+
+
+def test_a_split_model_counts_as_the_largest_file(engine_for):
+    listing = [sibling("model-F16-00001-of-00002.gguf", 8000), sibling("model-F16-00002-of-00002.gguf", 7000),
+               sibling("tiny-F16.gguf", 900)]
+    answer = advice(engine_for(listing))
+    assert answer["recommended"] is None
+    assert "holds about" in by_file(answer)["tiny-F16.gguf"]["not_recommended_because"]
+
+
+def test_a_file_list_is_never_read_past_the_size_limit(monkeypatch):
+    asked = []
+
+    class Listing(io.BytesIO):
+        def read(self, size=-1):
+            asked.append(size)
+            return super().read(size)
+    monkeypatch.setattr(pull, "_open", lambda url: Listing(b'{"siblings": []}'))
+    pull.get_json("https://example.invalid/list", "somewhere")
+    assert asked == [16 * 1024 * 1024 + 1]
+
+
 @pytest.fixture
 def card_room(monkeypatch):
     monkeypatch.setattr(advisor, "gpu_usable_mb", lambda reading, main: 10000)
