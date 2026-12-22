@@ -1,6 +1,5 @@
 import json
 import logging
-import math
 import os
 import re
 import secrets
@@ -22,6 +21,7 @@ from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST,
 from .scrub import scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
+from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .model_settings import (FAIL, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for, run_arguments,
                              run_settings)
@@ -48,10 +48,6 @@ PRIVATE_FOLDER_MODE = 0o700
 LOG_DRAIN_SECONDS = 2
 DEATH_WAIT_SECONDS = 3.0
 DEATH_POLL_SECONDS = 0.1
-DURATION_PART = re.compile(r"(\d+(?:\.\d+)?)(ms|h|m|s)")
-DURATION_UNITS = {"ms": 0.001, "s": 1, "m": 60, "h": 3600}
-FOREVER = None
-LONGEST_KEEP_ALIVE_SECONDS = 100 * 365 * 24 * 3600
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
 
@@ -70,36 +66,6 @@ class WorkersDown(LoadError):
 
 class WorkersBusy(WorkersDown):
     pass
-
-
-def parse_keep_alive(value, default) -> float | None:
-    if value is None or value == "":
-        return parse_keep_alive(default, 300)
-    if isinstance(value, bool):
-        raise ValueError(f"keep_alive must be a duration, got {value!r}")
-    if isinstance(value, (int, float)):
-        return seconds_or_forever(value)
-    text = str(value).strip()
-    try:
-        number = float(text)
-    except ValueError:
-        number = None
-    if number is not None:
-        return seconds_or_forever(number)
-    if text.startswith("-"):
-        return FOREVER
-    parts = DURATION_PART.findall(text)
-    if not parts or "".join(amount + unit for amount, unit in parts) != text:
-        raise ValueError(f"keep_alive {value!r} is not a duration like 10m, 30s or -1")
-    return seconds_or_forever(sum(float(amount) * DURATION_UNITS[unit] for amount, unit in parts))
-
-
-def seconds_or_forever(seconds) -> float | None:
-    if isinstance(seconds, float) and math.isnan(seconds):
-        raise ValueError("keep_alive can't be NaN")
-    if seconds < 0 or seconds > LONGEST_KEEP_ALIVE_SECONDS:
-        return FOREVER
-    return float(seconds)
 
 
 def _compact_tool_filter(match: re.Match) -> str:
