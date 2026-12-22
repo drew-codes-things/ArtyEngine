@@ -89,19 +89,23 @@ def test_fp4_needs_the_cards_and_the_runtime_build(engine_for, monkeypatch, tmp_
     assert ("without the FP4 speed-up" in speed) is not native
 
 
+def install(tmp_path, name, file, repo=REPO, metadata=QWEN3):
+    root = tmp_path / "engine0" / "own"
+    add_model(root, name, "latest", metadata, {"blk.0.w": (10, 10)})
+    path = parse_name(name).manifest_path(root)
+    manifest = json.loads(path.read_text())
+    manifest["layers"][0]["from"] = file
+    write_manifest(root, parse_name(name), {**engine_manifest(manifest["layers"], manifest["config"]),
+                                            "source": {"name": f"hf.co/{repo}:Q8_0"}})
+
+
 def test_an_installed_file_of_the_model_gives_the_context_cost_and_the_measured_speed(engine_for, tmp_path):
     report = tmp_path / "bench.json"
     report.write_text(json.dumps({"num_ctx": 24576, "speed:model-q8:latest": {"generate_tokens_per_second": 41.5},
                                   "cpu:model-q8:latest": {"results": [{"asked_threads": "engine's choice",
                                                                         "generate_tokens_per_second": 3.5}]}}))
     engine = engine_for(bench_report=str(report))
-    root = tmp_path / "engine0" / "own"
-    add_model(root, "model-q8", "latest", QWEN3, {"blk.0.w": (10, 10)})
-    path = parse_name("model-q8").manifest_path(root)
-    manifest = json.loads(path.read_text())
-    manifest["layers"][0]["from"] = "model-Q8_0.gguf"
-    write_manifest(root, parse_name("model-q8"), {**engine_manifest(manifest["layers"], manifest["config"]),
-                                                  "source": {"name": f"hf.co/{REPO}:Q8_0"}})
+    install(tmp_path, "model-q8", "model-Q8_0.gguf")
     answer = advice(engine, num_ctx=8192)
     assert answer["context_memory_mb"] > 0 and answer["notes"] == []
     assert answer["recommended"]["speed"] == ("measured by the engine's bench: 41.5 tokens per second generating at context 24576")
@@ -134,6 +138,38 @@ def test_a_request_that_can_not_be_answered_says_why(engine_for, body, status):
 def test_a_repo_without_model_files_is_not_found(engine_for):
     engine = engine_for([{"rfilename": "README.md"}])
     assert error_of(lambda: advice(engine))[0] == 404
+
+
+MAIN_FILES = [sibling("model-Q4_K_M.gguf", 4700), sibling("model-Q8_0.gguf", 8100)]
+
+
+@pytest.mark.parametrize("helper, size, why", [
+    ("tiny-F16.gguf", 900, "holds about"), ("draft/tiny-F16.gguf", 900, "holds about"),
+    ("model-draft-F16.gguf", 15000, "name marks it"), ("model.mtp.F16.gguf", 15000, "name marks it"),
+])
+def test_a_helper_file_beside_the_model_is_listed_and_never_recommended(engine_for, helper, size, why):
+    answer = advice(engine_for([*MAIN_FILES, sibling(helper, size)]))
+    assert answer["recommended"]["file"] == "model-Q8_0.gguf" and answer["better"] is None
+    entry = by_file(answer)[helper]
+    assert not entry["recommendable"] and why in entry["not_recommended_because"]
+
+
+def test_a_repo_whose_every_file_carries_a_helper_word_is_advised_on(engine_for):
+    answer = advice(engine_for([sibling("x-draft-Q4_K_M.gguf", 600), sibling("x-draft-Q8_0.gguf", 1000)]))
+    assert answer["recommended"]["file"] == "x-draft-Q8_0.gguf"
+
+
+def test_a_model_only_split_and_a_helper_leaves_nothing_to_recommend(engine_for):
+    listing = [sibling("model-Q8_0-00001-of-00002.gguf", 5000), sibling("model-Q8_0-00002-of-00002.gguf", 3000),
+               sibling("model-draft-F16.gguf", 900)]
+    assert advice(engine_for(listing))["recommended"] is None
+
+
+def test_an_installed_helper_does_not_give_the_context_cost(engine_for, tmp_path):
+    engine = engine_for([*MAIN_FILES, sibling("tiny-F16.gguf", 900)])
+    install(tmp_path, "tiny", "tiny-F16.gguf")
+    answer = advice(engine)
+    assert answer["context_memory_mb"] is None and "is not counted" in answer["notes"][0]
 
 
 def test_asking_downloads_and_changes_nothing(engine_for, tmp_path):

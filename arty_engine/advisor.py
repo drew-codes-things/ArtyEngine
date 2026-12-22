@@ -17,6 +17,9 @@ from .store import MODEL_LAYER, ModelNotFound, parse_name
 log = logging.getLogger("arty-engine.advisor")
 
 SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.I)
+HELPER_NAME = re.compile(r"(?<![a-z])(draft|mtp|dflash|eagle3|projector|vocoder|vae|imatrix|lora|adapter)(?![a-z])", re.I)
+HELPER_SHARE_OF_WEIGHTS = 0.5
+MOST_BITS_PER_WEIGHT = 32.0
 CUDA_BUILD = re.compile(r"cuda-(\d+)\.(\d+)")
 FIRST_CUDA_WITH_FP4 = (12, 8)
 NATIVE_FP4_COMPUTE_MAJOR = 12
@@ -124,7 +127,30 @@ def offers_in(siblings: list, repo_name: str) -> tuple[list, int]:
         else:
             offers.append(single_offer(siblings, entry, repo_name))
     offers += [split_offer(stem, entries) for stem, entries in split.items()]
-    return offers, projector_mb(siblings, projectors)
+    return marked_helpers(offers), projector_mb(siblings, projectors)
+
+
+def weights_of(offer: Offer) -> float:
+    return offer.size_mb / (offer.known.bits if offer.known else MOST_BITS_PER_WEIGHT)
+
+
+def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool) -> str:
+    if offer.known and offer.size_mb is not None and weights_of(offer) < HELPER_SHARE_OF_WEIGHTS * most_weights:
+        return (f"it holds about {weights_of(offer) / most_weights:.0%} as many weights as the largest model file listed, so it "
+                "looks like a helper file (such as a draft model) or another model")
+    if some_names_are_plain and HELPER_NAME.search(offer.file):
+        return "its name marks it as a helper file (such as a draft model), so the engine can't be sure it is the model"
+    return ""
+
+
+def marked_helpers(offers: list) -> list:
+    most_weights = max((weights_of(offer) for offer in offers if offer.size_mb is not None), default=0)
+    some_names_are_plain = any(not HELPER_NAME.search(offer.file) for offer in offers)
+    marked = []
+    for offer in offers:
+        reason = helper_reason(offer, most_weights, some_names_are_plain)
+        marked.append(replace(offer, problem=reason, helper=True) if reason else offer)
+    return marked
 
 
 def projector_mb(siblings: list, projectors: list) -> int:
@@ -281,7 +307,8 @@ def advise(engine, request: dict) -> dict:
     named = installed_model(engine, name)
     settings_name = named.name if named else name
     settings = engine.config.settings_for(settings_name, engine.resolved_name)
-    models = ([named] if named else []) + list(installed.values())
+    helpers = {offer.file for offer in offers if offer.helper}
+    models = ([named] if named else []) + [model for file, model in installed.items() if file not in helpers]
     ctx, cache_mb, context_note = context_cost(engine, models, settings, asked)
     beside = cache_mb + (projector + VISION_BUFFER_MB if projector else 0)
     hardware = hardware_of(engine, settings_name, settings, cpu_only, beside)

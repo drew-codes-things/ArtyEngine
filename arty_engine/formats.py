@@ -84,6 +84,7 @@ class Offer:
     pull: str = ""
     problem: str = ""
     measured: str = ""
+    helper: bool = False
 
     @property
     def name(self) -> str:

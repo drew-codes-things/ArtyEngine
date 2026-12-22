@@ -147,6 +147,9 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
 
 - A format the engine does not know, a split file (the engine cannot pull those yet) and a file another file's pull
   name would hide are listed but never recommended.
+- A helper file beside the model (a draft model and the like) is listed but never recommended: a file holding less than
+  half as many weights as the largest one, going by its size and format, or else one whose name marks it as a helper
+  while other files' names do not. Projectors (`mmproj`) are not listed; their memory is counted.
 - `MXFP4` and `NVFP4` work on every card. They get the FP4 speed-up only when every NVIDIA card in the machine has
   compute capability 12.x and the runtime is a pinned build for CUDA 12.8 or newer; elsewhere they run without it, the
   `speed` words say so, and they are chosen by quality and size like any other format. The ternary formats `TQ1_0` and `TQ2_0` have no CUDA or
