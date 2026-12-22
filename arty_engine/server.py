@@ -15,7 +15,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -28,6 +28,7 @@ from .gguf import GgufError
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
 from .processor import cpu_load_choice, read_processor, summary
+from .promptdisk import note_timings
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
@@ -200,6 +201,7 @@ class Engine:
         if self.is_installed(new):
             raise NameTaken(f"{new} is already a model here; nothing was overwritten")
         self.pool.unload(old)
+        self.pool.prompts.forget(old)
         moved_to.parent.mkdir(parents=True, exist_ok=True)
         os.link(path, moved_to)
         path.unlink()
@@ -394,16 +396,21 @@ def stream_cut(events: remote.EventStream, detail: str) -> ApiError:
 class RunnerChat:
     base_url: str
     headers: dict | None = None
+    timings: dict = field(default_factory=dict)
 
     @property
     def url(self) -> str:
         return f"{self.base_url}/v1/chat/completions"
 
     def post(self, body: dict) -> dict:
-        return post_json(self.url, body, headers=self.headers)
+        reply = post_json(self.url, body, headers=self.headers)
+        note_timings(reply, self.timings)
+        return reply
 
     def stream(self, body: dict):
-        return stream_events(self.url, body, self.headers)
+        for event in stream_events(self.url, body, self.headers):
+            note_timings(event, self.timings)
+            yield event
 
 
 def runtime_release_name(binary: str) -> str:
@@ -669,7 +676,8 @@ def make_handler(engine: Engine):
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
-                                  "load_times": engine.pool.records.describe(), "main_model": engine.warm.status()})
+                                  "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
+                                  "saved_prompts": engine.pool.prompts.describe()})
 
         def show(self):
             request = self._body()
@@ -720,6 +728,7 @@ def make_handler(engine: Engine):
                 raise ApiError(405, str(error)) from error
             finally:
                 engine.pull_lock.release()
+            engine.pool.prompts.forget(display)
             engine.names.record_delete(display)
             log.info("deleted %s and %d blobs only it used", display, len(removed))
             self.send_response(200)
@@ -774,6 +783,7 @@ def make_handler(engine: Engine):
             else:
                 self._send_json(200, SUCCESS)
             engine.pool.unload(made, rest=False)
+            engine.pool.prompts.forget(made)
             log.info("made %s from %s", made, request.get("from") or "a recipe")
 
         def copy(self):
@@ -794,6 +804,7 @@ def make_handler(engine: Engine):
             finally:
                 engine.pull_lock.release()
             engine.pool.unload(made, rest=False)
+            engine.pool.prompts.forget(made)
             self._send_json(200, {"status": "success"})
 
         def _blob_body(self):
@@ -972,7 +983,9 @@ def make_handler(engine: Engine):
             def run(runner: Runner, load_seconds: float):
                 splitter = (translate.LeakSplitter(named_leaker=runner.plan.named_thinking_leaker)
                             if runner.plan.may_leak_thinking else None)
-                answer_within_context(RunnerChat(runner.base_url, runner.headers), load_seconds, splitter)
+                upstream = RunnerChat(runner.base_url, runner.headers)
+                answer_within_context(upstream, load_seconds, splitter)
+                engine.pool.prompts.note_chat(runner, body, upstream.timings)
 
             engine.with_runner(model, options, keep_alive, run)
 
@@ -1117,6 +1130,7 @@ def make_handler(engine: Engine):
             display = parse_name(name).display
             if replaced:
                 engine.pool.unload(display, rest=False)
+                engine.pool.prompts.forget(display)
                 return
             if engine.pool.holds(display):
                 engine.refresh_loaded_record(display)

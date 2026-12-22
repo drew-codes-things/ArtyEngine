@@ -8,10 +8,12 @@ from http import HTTPStatus
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import remote, streamcalls, toolcalls, translate
+from .promptdisk import is_fixed_prompt_file, note_timings
 from .runner import RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
 
 OPENAI_PREFIX = "/v1/"
+CHAT_PATH = "/v1/chat/completions"
 RUNNER_TIMEOUT_SECONDS = 3600
 SLOT_ACTIONS = ("save", "restore", "erase")
 SAMPLE_LINE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?(\s.*)$")
@@ -280,7 +282,7 @@ def check_slot_file_name(name) -> None:
 def check_room_for_slot_file(folder, name: str) -> None:
     if folder is None or (folder / name).exists():
         return
-    saved = sum(1 for path in folder.iterdir() if path.is_file()) if folder.is_dir() else 0
+    saved = sum(1 for path in folder.iterdir() if path.is_file() and not is_fixed_prompt_file(path.name)) if folder.is_dir() else 0
     if saved >= MOST_SLOT_FILES:
         raise RelayError(409, f"{saved} slot files are saved already (at most {MOST_SLOT_FILES}); save under one of the names "
                               "already used to overwrite it, or remove old files from the slots folder in the engine's state_dir")
@@ -409,7 +411,7 @@ class CompatRoutes:
             return {**payload, "system_fingerprint": self.server_version}
         return payload
 
-    def _runner_events(self, runner, path: str, body: dict):
+    def _runner_events(self, runner, path: str, body: dict, timings: dict):
         with runner_call(runner, path, body) as response:
             events = remote.EventStream(response)
             try:
@@ -417,6 +419,7 @@ class CompatRoutes:
                     if event.get("error"):
                         detail = event["error"]
                         raise RelayError(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
+                    note_timings(event, timings)
                     yield event
             except OSError as error:
                 raise relay_cut(events, f": {error}") from error
@@ -444,23 +447,31 @@ class CompatRoutes:
 
     def _relay(self, model, request: dict, keep_alive, path: str, body: dict) -> None:
         def run(runner, load_seconds):
+            timings = {}
             if body.get("stream"):
-                self._relay_events(self._events_with_calls(runner, path, body))
-                return
-            self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, body)))
+                self._relay_events(self._events_with_calls(runner, path, body, timings))
+            else:
+                self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, body, timings)))
+            if path == CHAT_PATH:
+                self.engine.pool.prompts.note_chat(runner, body, timings)
         self._with_local(model, request, keep_alive, run)
 
-    def _events_with_calls(self, runner, path: str, body: dict):
-        if path != "/v1/chat/completions":
-            return self._runner_events(runner, path, body)
-        return streamcalls.guarded_stream(lambda sent: self._runner_events(runner, path, sent), body,
+    def _events_with_calls(self, runner, path: str, body: dict, timings: dict):
+        if path != CHAT_PATH:
+            return self._runner_events(runner, path, body, timings)
+        return streamcalls.guarded_stream(lambda sent: self._runner_events(runner, path, sent, timings), body,
                                           lambda message: RelayError(502, message))
 
-    def _reply_with_calls(self, runner, path: str, body: dict):
-        if path != "/v1/chat/completions":
+    def _reply_with_calls(self, runner, path: str, body: dict, timings: dict):
+        if path != CHAT_PATH:
             return runner_json(runner, path, body)
+
+        def post(sent: dict) -> dict:
+            reply = runner_json(runner, path, sent)
+            note_timings(reply, timings)
+            return reply
         try:
-            return toolcalls.answer_with_calls(lambda sent: runner_json(runner, path, sent), body)
+            return toolcalls.answer_with_calls(post, body)
         except toolcalls.ToolCallError as error:
             raise RelayError(502, str(error)) from error
 
@@ -486,7 +497,7 @@ class CompatRoutes:
             raise RelayError(400, f'"{model.name}" does not support chat')
         body = with_model_defaults(request, model)
         body["messages"] = chat_messages(request.get("messages"), model)
-        self._relay(model, request, keep_alive, "/v1/chat/completions", body)
+        self._relay(model, request, keep_alive, CHAT_PATH, body)
 
     def v1_completions(self):
         request = self._body()
@@ -648,8 +659,11 @@ class CompatRoutes:
         if not isinstance(adapters, list):
             raise RelayError(400, "adapters must be a list of {id, scale} objects")
         result = {}
-        self._with_local(model, {}, self.engine.keep_alive({}, model), lambda runner, load_seconds: result.update(
-            payload=runner_json(runner, "/lora-adapters", adapters)))
+
+        def run(runner, load_seconds):
+            runner.prompt_launch = ""
+            result.update(payload=runner_json(runner, "/lora-adapters", adapters))
+        self._with_local(model, {}, self.engine.keep_alive({}, model), run)
         self._send_json(200, result["payload"])
 
     def metrics(self):
