@@ -166,3 +166,21 @@ def test_ps_shows_the_threads_a_request_asked_for(tmp_path):
         assert (entry["threads"], entry["prompt_threads"], entry["why"]) == (1, 1, SET_BY_HAND)
     finally:
         running.close()
+
+
+@pytest.mark.parametrize("extra_args", [["-ctk", "q4_0", "-ctv", "q4_0"], ["--cache-type-k=q4_0", "--cache-type-v", "q4_0"]])
+def test_cache_types_given_as_arguments_decide_whether_the_model_fits(tmp_path, extra_args):
+    room = ((12288, 12288 - 65),)
+    arguments, _ = loaded_arguments(*make_pool(tmp_path / "default", cards=room), cpu_only=False)
+    assert thread_arguments(arguments) == CHOSEN
+    arguments, _ = loaded_arguments(*make_pool(tmp_path / "smaller", cards=room, extra_args={MODEL: extra_args}), cpu_only=False)
+    assert thread_arguments(arguments) == {}
+
+
+def test_a_larger_cache_given_as_arguments_no_longer_fits(tmp_path):
+    room = ((12288, 12288 - 200),)
+    arguments, _ = loaded_arguments(*make_pool(tmp_path / "default", cards=room), cpu_only=False)
+    assert thread_arguments(arguments) == {}
+    arguments, _ = loaded_arguments(*make_pool(tmp_path / "larger", cards=room, extra_args={MODEL: ["-ctk", "f32", "-ctv", "f32"]}),
+                                    cpu_only=False)
+    assert thread_arguments(arguments) == CHOSEN

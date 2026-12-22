@@ -704,7 +704,10 @@ class RunnerPool:
         cards = self.memories()
         if not cards:
             return False
-        weights_and_cache_mb = self.full_estimate_mb(plan) - self.config.load_overhead_mb
+        cache_types = cache_types_in(plan.extra_args, plan.run.get("kv_cache_type", self.config.kv_cache_type))
+        estimates = [self.full_estimate_mb(replace(plan, load_options={**plan.load_options, "kv_cache_type": kind}))
+                     for kind in cache_types]
+        weights_and_cache_mb = sum(estimates) / len(estimates) - self.config.load_overhead_mb
         return weights_and_cache_mb > sum(card.free_mb for card in cards)
 
     def _workers_for(self, plan: LaunchPlan) -> list[rpc.RpcWorker]:
