@@ -14,6 +14,12 @@ durations (nanoseconds). A value the server did not report, or reported as negat
 `"unavailable"` rather than 0. With `--show-inputs` each rate becomes `{"value", "unit", "samples"}`, where the
 samples list the tokens and seconds behind it. `unavailable_speeds` counts the rates a median left out.
 
+`--parts cpu` (not run unless asked for) loads each model in `--cpu-models` without a GPU once per count in
+`--thread-counts`, such as `0,4,6`, where `0` leaves the choice to the engine. A count is sent as `num_thread`, so it sets
+both the generation and the prompt threads. The result holds the prompt and generation speed for each count, what
+`/api/ps` said about the threads, and what the engine read about the machine. Only a machine that does nothing else gives
+numbers worth comparing.
+
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It
 stops without benching when that port already answers before the start, when the unit is not running, or when the

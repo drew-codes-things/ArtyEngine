@@ -147,6 +147,36 @@ def speed(base: str, model: str, system_prompt: str, tools: list, context: int =
     }
 
 
+def thread_counts(text: str) -> list[int]:
+    counts = [int(part) for part in text.split(",")]
+    if any(count < 0 for count in counts):
+        raise argparse.ArgumentTypeError("thread counts are whole numbers of 0 or more")
+    return counts
+
+
+def cpu_speed(base: str, model: str, system_prompt: str, tools: list, counts: list[int], context: int = DEFAULT_CONTEXT_TOKENS,
+              stop: Callable[[], bool] = never, show_inputs: bool = False) -> dict:
+    results, stopped_early = [], False
+    for count in counts:
+        if stop():
+            stopped_early = True
+            break
+        unload_all(base)
+        chosen = {"num_thread": count} if count else {}
+        request = {"model": model, "stream": False, "think": False, "keep_alive": -1, "tools": tools,
+                   "options": {"temperature": 0, "seed": 1, "num_gpu": 0, "num_ctx": context, "num_predict": STORY_TOKENS, **chosen}}
+        replies = [call(base, "/api/chat", {**request, "messages": long_prompt(f"Run {attempt}. {system_prompt}")})
+                   for attempt in range(SPEED_REPEATS)]
+        loaded = next(iter(call(base, "/api/ps").get("models", [])), {})
+        prompt_speeds, speeds = [prompt_rate([reply]) for reply in replies], [generated_rate([reply]) for reply in replies]
+        results.append({"asked_threads": count or "engine's choice", "processor": loaded.get("processor"),
+                        "prompt_tokens_per_second": shown(median_rate(prompt_speeds), replies, "prompt_eval_count",
+                                                          "prompt_eval_duration", show_inputs),
+                        "generate_tokens_per_second": shown(median_rate(speeds), replies, "eval_count", "eval_duration", show_inputs),
+                        "unavailable_speeds": unavailable_count(prompt_speeds + speeds)})
+    return {"machine": call(base, "/api/status").get("processor"), "results": results, "stopped_early": stopped_early}
+
+
 def safe_arithmetic(expression: str) -> str:
     def evaluate(node):
         if isinstance(node, ast.Expression):
@@ -341,6 +371,9 @@ def main() -> int:
     parser.add_argument("--code-models", default="bonsai2.5-27b-ptq1:latest,qwen3.8-27b-q2:latest")
     parser.add_argument("--vision-model", default="qwen2.5vl:7b")
     parser.add_argument("--speed-models", default="bonsai2.5-27b-ptq1:latest,qwen3.8-27b-q2:latest")
+    parser.add_argument("--cpu-models", default="qwen3-0.6b-q8:latest", help="models the cpu part runs without a GPU")
+    parser.add_argument("--thread-counts", type=thread_counts, default=[0],
+                        help="thread counts the cpu part compares, such as 0,4,6 (0 leaves the choice to the engine)")
     parser.add_argument("--support", required=True, help="folder with eval_scoring.py, e2e_battery.py and eval_images/")
     parser.add_argument("--system-prompt", required=True)
     parser.add_argument("--tools", required=True, help="the brain's native tool definitions (JSON list)")
@@ -369,6 +402,9 @@ def main() -> int:
     jobs = []
     if "speed" in parts:
         jobs += [(f"speed:{model}", partial(speed, base, model, system_prompt, tools, context, arguments.show_inputs)) for model in arguments.speed_models.split(",")]
+    if "cpu" in parts:
+        jobs += [(f"cpu:{model}", partial(cpu_speed, base, model, system_prompt, tools, arguments.thread_counts, context, stop,
+                                          arguments.show_inputs)) for model in arguments.cpu_models.split(",")]
     if "chat" in parts:
         jobs.append((f"chat:{arguments.model}", partial(chat_eval, base, arguments.model, system_prompt, tools, context, stop)))
     if "code" in parts:
