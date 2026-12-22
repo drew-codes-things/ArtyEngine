@@ -27,6 +27,7 @@ from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
+from .guessahead import Guess, GuessAhead
 from .loadmode import LoadChoice, LoadRecords
 from .model_settings import (FAIL, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
                              run_arguments, run_settings)
@@ -47,6 +48,7 @@ WORKER_RECHECK_SECONDS = 5.0
 WORKER_WATCH_SECONDS = 15.0
 RANK_POOLING = 4
 SLOTS_FOLDER = "slots"
+GUESS_FILE = "guess_ahead.json"
 KEYS_FOLDER = "keys"
 KEY_BYTES = 32
 PRIVATE_FILE_MODE = 0o600
@@ -173,11 +175,12 @@ class LaunchPlan:
     thread_choice: ThreadChoice = ThreadChoice(RUNTIME_DEFAULT)
     load_choice: LoadChoice = LoadChoice(loadmode.RUNTIME_DEFAULT)
     purpose: str = ""
+    guess: Guess = Guess()
 
     @property
     def key(self) -> tuple:
         return (self.model.load_digest, self.ctx, self.speculative.draft, self.speculative.spec_type, self.cpu_only,
-                json.dumps(self.load_options, sort_keys=True), self.runtime_name)
+                json.dumps(self.load_options, sort_keys=True), self.runtime_name, self.guess.arguments)
 
     @property
     def uses_named_runtime(self) -> bool:
@@ -366,7 +369,7 @@ def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) 
             arguments += ["--spec-ngram-mod-n-min", str(settings.ngram_min)]
         if settings.ngram_max:
             arguments += ["--spec-ngram-mod-n-max", str(settings.ngram_max)]
-    return arguments
+    return arguments + list(plan.guess.arguments)
 
 
 class RunnerPool:
@@ -407,6 +410,7 @@ class RunnerPool:
         self.state_dir = Path(config.state_dir)
         self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
         self.prompts = PromptKeeper(self, self.state_dir / SLOTS_FOLDER, safe_file_name)
+        self.guesses = GuessAhead(config, self.backend, self.state_dir / GUESS_FILE)
         self._remove_stale_key_files()
         self._reaper = threading.Thread(target=self._reap_forever, name="keep-alive-reaper", daemon=True)
         self._watcher = threading.Thread(target=self._watch_workers_forever, name="rpc-worker-watch", daemon=True)
@@ -442,6 +446,7 @@ class RunnerPool:
         leakers = {resolve(name) for name in self.leaker_names}
         plan.may_leak_thinking = may_leak_thinking(model, donor or model, leakers)
         plan.named_thinking_leaker = model.name in leakers
+        plan.guess = self.guesses.choose(plan, resolve)
         return plan
 
     @staticmethod
@@ -875,16 +880,16 @@ class RunnerPool:
                 "interrupted": interrupted, "recorded": recorded,
                 "chosen": loadmode.fastest(seconds, modes) if recorded else ""}
 
-    def _unload_everything_idle(self) -> None:
+    def _unload_everything_idle(self, what: str = "the load test") -> None:
         with self.state:
             if any(runner.in_flight for runner in self.runners.values()):
-                raise LoadTestRefused("a model is answering a request; start the load test when it is done")
+                raise LoadTestRefused(f"a model is answering a request; start {what} when it is done")
             idle = list(self.runners.values())
             for runner in idle:
                 runner.stopping = True
             self.runners.clear()
         for runner in idle:
-            log.info("unloading %s for a load test", runner.name)
+            log.info("unloading %s for %s", runner.name, what)
             self._stop(runner)
 
     def _time_one_load(self, plan: LaunchPlan, estimate: int) -> float:

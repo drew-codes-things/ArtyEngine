@@ -16,10 +16,11 @@ from collections import Counter
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
+from . import advisor, gpu, guesstest, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
@@ -433,7 +434,7 @@ def ps_entry(runner: Runner) -> dict:
             "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary),
             "processor": processor_entry(runner),
             "load_mode": {"mode": runner.plan.run.get("load_mode"), "why": runner.plan.load_choice.why},
-            "load_seconds": round(runner.load_seconds, 3)}
+            "load_seconds": round(runner.load_seconds, 3), "guess_ahead": runner.plan.guess.describe()}
 
 
 def built_one_by_one(items: list, name_of, build, listing: str) -> list[dict]:
@@ -631,7 +632,7 @@ def make_handler(engine: Engine):
                             "/api/embeddings": self.embeddings, "/api/pull": self.pull, "/api/tags": self.tags, "/api/ps": self.ps,
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
                             "/api/formats": self.formats,
-                            "/api/rename": self.rename, "/api/load-test": self.load_test,
+                            "/api/rename": self.rename, "/api/load-test": self.load_test, "/api/guess-test": self.guess_test,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
                             "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/apply-template": self.apply_template,
@@ -672,7 +673,7 @@ def make_handler(engine: Engine):
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
-                                  "saved_prompts": engine.pool.prompts.describe()})
+                                  "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe()})
 
         def show(self):
             request = self._body()
@@ -736,17 +737,23 @@ def make_handler(engine: Engine):
                                 "from Hugging Face pulls, /api/create and /api/copy")
 
         def load_test(self):
+            self._test_on_an_idle_engine("a load test", engine.pool.time_load_modes)
+
+        def guess_test(self):
+            self._test_on_an_idle_engine("a guess test", partial(guesstest.measure, engine.pool))
+
+        def _test_on_an_idle_engine(self, what: str, test):
             if not is_this_machine(self.client_address[0]):
-                raise ApiError(403, "a load test unloads idle models, so only a request from the engine's own machine starts one")
+                raise ApiError(403, f"{what} unloads idle models, so only a request from the engine's own machine starts one")
             if came_through_a_proxy(self.headers):
-                raise ApiError(403, "a load test unloads idle models, so a request passed on by a proxy does not start one")
+                raise ApiError(403, f"{what} unloads idle models, so a request passed on by a proxy does not start one")
             model = engine.runnable_model(self._body().get("model"))
             if remote.is_remote(model):
                 raise ApiError(400, f"{model.name} is loaded by a remote server, so there is nothing to time here")
             request_id = uuid.uuid4().hex
             engine.trainer.busy(request_id)
             try:
-                result = engine.pool.time_load_modes(model)
+                result = test(model)
             except LoadTestRefused as error:
                 raise ApiError(409, str(error)) from error
             except LoadError as error:

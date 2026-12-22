@@ -1,0 +1,318 @@
+import json
+import os
+import sys
+import threading
+import time
+import urllib.request
+
+import pytest
+
+from arty_engine import cli, guesstest
+from arty_engine.config import Config
+from arty_engine.gpu import GpuMemory
+from arty_engine.guessahead import Lookup, lookup_in_help, read_runtime_help
+from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
+from arty_engine.store import ModelStore
+from engine_harness import RunningEngine, error_of, http_json
+from fake_runner import FakeLauncher, FakeProcess
+from fake_store import build_store
+
+MODEL = "qwen3:14b"
+EMBEDDER = "nomic-embed-text:latest"
+RELEASE_FOLDER = "runtime-b1-linux-x64"
+HELP = """--spec-draft-n-max N                    number of tokens to draft
+--spec-type none,draft-simple,ngram-simple,ngram-mod,ngram-cache
+                                        comma-separated list of types of speculative decoding to use
+--spec-ngram-mod-n-min N                minimum number of ngram tokens
+"""
+HELP_WITHOUT_LOOKUP = """--spec-draft-n-max N                    number of tokens to draft
+--model-draft FNAME                     draft model
+"""
+GUESSING = "--spec-type"
+
+
+class Answers:
+    def __init__(self, without=10.0, with_guessing=13.0, changed_text="", changed_speeds=None):
+        self.without = without
+        self.with_guessing = with_guessing
+        self.changed_text = changed_text
+        self.changed_speeds = changed_speeds or {}
+        self.hold = None
+
+    def replies(self, guessing: bool) -> dict:
+        def answer(body):
+            if self.hold:
+                self.hold.wait(10)
+            prompt = body["messages"][0]["content"]
+            speed = self.with_guessing if guessing else self.without
+            for start, changed in self.changed_speeds.items():
+                if guessing and prompt.startswith(start):
+                    speed = changed
+            text = "same answer"
+            if guessing and self.changed_text and prompt.startswith(self.changed_text):
+                text = "another answer"
+            timings = {"predicted_per_second": speed}
+            if guessing:
+                timings.update(draft_n=10, draft_n_accepted=6)
+            return {"json": {"choices": [{"message": {"content": text}}], "timings": timings}}
+        return {"/v1/chat/completions": answer}
+
+
+class GuessingLauncher(FakeLauncher):
+    def __init__(self, answers: Answers):
+        super().__init__()
+        self.answers = answers
+
+    def __call__(self, arguments, **kwargs):
+        process = FakeProcess(arguments, self.answers.replies(GUESSING in arguments))
+        self.launched.append(process)
+        return process
+
+
+def runtime_binary(tmp_path):
+    binary = tmp_path / RELEASE_FOLDER / "arty-runtime-server"
+    binary.parent.mkdir(parents=True, exist_ok=True)
+    if not binary.exists():
+        binary.write_text("runtime")
+    return binary
+
+
+def fake_the_machine(pool, help_text=HELP, cards=("card one",)):
+    pool.guesses.read_help = lambda binary, folders: help_text
+    pool.guesses.read_cards = lambda backend: list(cards)
+
+
+def make_pool(tmp_path, answers=None, help_text=HELP, setting=None, **settings):
+    if setting:
+        settings["model_settings"] = {MODEL: {"guess_ahead": setting}}
+    if not (tmp_path / "other").exists():
+        build_store(tmp_path / "other")
+    config = Config(store=str(tmp_path / "own"), model_roots=[str(tmp_path / "other")], state_dir=str(tmp_path / "state"),
+                    runner_binary=str(runtime_binary(tmp_path)), load_overhead_mb=100, auto_ctx=False, **settings)
+    launcher = GuessingLauncher(answers or Answers())
+    pool = RunnerPool(config, ModelStore(config.roots), launcher=launcher, memory=lambda: GpuMemory(12288, 0))
+    fake_the_machine(pool, help_text)
+    return pool, launcher
+
+
+def load(pool, launcher, model=MODEL, cpu_only=False):
+    runner, _ = pool.acquire(pool.store.get(model), 1024, cpu_only)
+    pool.release(runner, FOREVER)
+    pool.unload(model)
+    return launcher.launched[-1].arguments, runner.plan.guess
+
+
+def measured(pool, model=MODEL):
+    return guesstest.measure(pool, pool.store.get(model))
+
+
+@pytest.mark.parametrize("help_text, found", [
+    (HELP, Lookup("--spec-type", "ngram-mod")),
+    ("  --guess-kind [none|ngram-simple|ngram-map-k]   kind\n", Lookup("--guess-kind", "ngram-simple")),
+    ("-x,    --spec-kind {none,ngram-new}\n", Lookup("--spec-kind", "ngram-new")),
+    (HELP_WITHOUT_LOOKUP, None),
+    ("--spec-ngram-mod-n-min N   ngram-mod only\n--note ngram-mod   one value is not a list\n", None),
+])
+def test_the_lookup_flag_is_read_from_the_help(help_text, found):
+    assert lookup_in_help(help_text) == found
+
+
+def test_nothing_changes_before_a_measurement_and_the_help_is_not_read(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    pool.guesses.read_help = lambda binary, folders: pytest.fail("the help was read")
+    arguments, guess = load(pool, launcher)
+    assert GUESSING not in arguments and guess.why.startswith("not measured")
+
+
+def test_on_passes_the_lookup_the_help_names(tmp_path):
+    arguments, guess = load(*make_pool(tmp_path, setting="on"))
+    assert arguments[arguments.index(GUESSING) + 1] == "ngram-mod"
+    assert guess.describe() == {"setting": "on", "on": True, "why": "switched on by the guess_ahead setting"}
+
+
+@pytest.mark.parametrize("settings, why", [
+    ({"help_text": HELP_WITHOUT_LOOKUP}, "lists no lookup"),
+    ({"speculative": {MODEL: {"spec_type": "ngram-simple"}}}, "speculative is set"),
+    ({"extra_args": {MODEL: ["--spec-type", "ngram-cache"]}}, "extra_args"),
+])
+def test_on_says_why_it_changes_nothing(tmp_path, settings, why):
+    with_setting, guess = load(*make_pool(tmp_path / "on", setting="on", **settings))
+    without_setting, _ = load(*make_pool(tmp_path / "off", setting="off", **settings))
+    assert [item for item in with_setting if item == GUESSING] == [item for item in without_setting if item == GUESSING]
+    assert why in guess.why and not guess.arguments
+
+
+def test_an_argument_that_only_starts_alike_is_not_a_speculation_setting(tmp_path):
+    assert GUESSING in load(*make_pool(tmp_path, setting="on", extra_args={MODEL: ["--special"]}))[0]
+
+
+def test_an_embedding_model_never_guesses(tmp_path):
+    pool, launcher = make_pool(tmp_path, model_settings={EMBEDDER: {"guess_ahead": "on"}})
+    arguments, guess = load(pool, launcher, EMBEDDER)
+    assert GUESSING not in arguments and "embedding" in guess.why
+
+
+def test_a_wrong_setting_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="guess_ahead"):
+        Config(model_settings={MODEL: {"guess_ahead": "yes"}})
+
+
+def test_a_gain_is_saved_and_switches_auto_on(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    result = measured(pool)
+    assert result["helps"] and result["same_text"] and result["recorded"]
+    assert result["kinds"]["code edit"] == {"without_tokens_per_second": 10.0, "with_tokens_per_second": 13.0, "gain": 0.3,
+                                            "accepted_share": 0.6}
+    assert all(process.poll() is not None for process in launcher.launched) and not pool.loaded() and not pool.loading
+    arguments, guess = load(pool, launcher)
+    assert arguments[arguments.index(GUESSING) + 1] == "ngram-mod" and guess.why.startswith("used: measured")
+    restarted, second_launcher = make_pool(tmp_path)
+    assert GUESSING in load(restarted, second_launcher)[0]
+
+
+def test_both_arms_ask_at_temperature_0_with_one_seed_and_slots_together(tmp_path):
+    pool, launcher = make_pool(tmp_path, parallel=2)
+    assert "several slots" not in measured(pool)["differs"]
+    plain, guessed = [[request["body"] for request in process.server.requests] for process in launcher.launched]
+    assert sorted(map(json.dumps, plain)) == sorted(map(json.dumps, guessed))
+    assert {(body["temperature"], body["seed"], body["cache_prompt"]) for body in plain} == {(0, 7, False)}
+    assert any("grammar" in body for body in plain) and any("response_format" in body for body in plain)
+    assert any("tools" in body for body in plain)
+    assert any(body.get("chat_template_kwargs") == {"enable_thinking": True} for body in plain)
+
+
+@pytest.mark.parametrize("answers, helps", [
+    (Answers(with_guessing=10.9), False),
+    (Answers(with_guessing=11.0), True),
+    (Answers(with_guessing=10.0, changed_speeds={"Rename": 12.0, "Suggest": 9.6}), False),
+    (Answers(with_guessing=10.0, changed_speeds={"Rename": 12.0, "Suggest": 9.7}), True),
+])
+def test_auto_needs_a_gain_in_one_kind_and_no_loss_in_another(tmp_path, answers, helps):
+    pool, launcher = make_pool(tmp_path, answers)
+    assert measured(pool)["helps"] is helps
+    assert (GUESSING in load(pool, launcher)[0]) is helps
+
+
+@pytest.mark.parametrize("prompt, named", [("Rewrite", "text rewrite"), ("List some fruit", "grammar"),
+                                           ("What is the weather", "tool calls"), ("What is 17", "thinking")])
+def test_other_answers_refuse_auto(tmp_path, prompt, named):
+    pool, launcher = make_pool(tmp_path, Answers(changed_text=prompt))
+    result = measured(pool)
+    assert result["differs"] == [named] and not result["helps"] and named in result["why"]
+    assert GUESSING not in load(pool, launcher)[0]
+
+
+def test_on_says_that_the_answers_differed(tmp_path):
+    pool, launcher = make_pool(tmp_path, Answers(changed_text="Rewrite"), setting="on")
+    measured(pool)
+    assert "did not get the same answers" in load(pool, launcher)[1].why
+
+
+def another_model_file(pool):
+    path = pool.store.get(MODEL).model_path
+    os.utime(path, ns=(1, 1))
+
+
+def another_card(pool):
+    pool.guesses.cards = ["card two"]
+
+
+def another_runtime(pool):
+    binary = pool.config.runner_binary
+    os.utime(binary, ns=(1, 1))
+
+
+@pytest.mark.parametrize("change, named", [(another_model_file, "model file"), (another_card, "card"),
+                                           (another_runtime, "runtime version")])
+def test_a_change_voids_the_measurement(tmp_path, change, named):
+    pool, launcher = make_pool(tmp_path)
+    measured(pool)
+    change(pool)
+    arguments, guess = load(pool, launcher)
+    assert GUESSING not in arguments and f"void because the {named} changed" in guess.why
+
+
+def test_a_load_on_the_processor_does_not_use_the_card_s_measurement(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    measured(pool)
+    assert GUESSING not in load(pool, launcher, cpu_only=True)[0]
+
+
+@pytest.mark.parametrize("settings, why", [
+    ({"help_text": HELP_WITHOUT_LOOKUP}, "lists no lookup"),
+    ({"speculative": {MODEL: {"spec_type": "ngram-mod"}}}, "speculative is set"),
+])
+def test_there_is_nothing_to_measure_without_a_choice(tmp_path, settings, why):
+    pool, launcher = make_pool(tmp_path, **settings)
+    with pytest.raises(LoadTestRefused, match=why):
+        measured(pool)
+    assert not launcher.launched
+
+
+def test_a_measurement_does_not_start_while_a_model_answers(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    runner, _ = pool.acquire(pool.store.get(MODEL), 1024)
+    with pytest.raises(LoadTestRefused, match="the guess test"):
+        measured(pool)
+    assert len(launcher.launched) == 1 and runner.alive
+    pool.shutdown()
+
+
+@pytest.mark.time_limit(30)
+def test_a_request_stops_the_measurement_at_once(tmp_path):
+    answers = Answers()
+    answers.hold = threading.Event()
+    pool, launcher = make_pool(tmp_path, answers)
+    results = []
+    testing = threading.Thread(target=lambda: results.append(measured(pool)), daemon=True)
+    testing.start()
+    while not (launcher.launched and launcher.launched[0].server.requests):
+        time.sleep(0.01)
+    answers.hold, held = None, answers.hold
+    runner, _ = pool.acquire(pool.store.get(MODEL), 1024)
+    testing.join(10)
+    held.set()
+    assert "a request needed the engine" in results[0]["interrupted"] and not results[0]["recorded"]
+    assert launcher.launched[0].poll() is not None and runner.alive
+    assert pool.guesses.records.all() == {}
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("saved", ["not json", "[]", '{"qwen3:14b": {"helps": "yes"}}'])
+def test_a_broken_record_file_is_ignored(tmp_path, saved):
+    (tmp_path / "state").mkdir()
+    (tmp_path / "state" / "guess_ahead.json").write_text(saved)
+    pool, launcher = make_pool(tmp_path)
+    assert GUESSING not in load(pool, launcher)[0]
+
+
+def test_the_command_measures_and_the_status_says_why(tmp_path, capsys):
+    running = RunningEngine(tmp_path, {}, runner_binary=str(runtime_binary(tmp_path)), auto_ctx=False)
+    try:
+        running.engine.pool.launcher = GuessingLauncher(Answers())
+        fake_the_machine(running.engine.pool)
+        assert cli.run(["guess-test", MODEL, "--engine", running.url]) == 0
+        printed = capsys.readouterr().out
+        assert "used: measured" in printed and "60% of guesses accepted" in printed
+        http_json(f"{running.url}/api/generate", {"model": MODEL})
+        status = http_json(f"{running.url}/api/status")
+        assert status["guess_ahead"][MODEL]["on"] and status["guess_ahead"][MODEL]["measurement"]["helps"]
+        assert http_json(f"{running.url}/api/ps")["models"][0]["guess_ahead"]["on"]
+        assert error_of(lambda: http_json(f"{running.url}/api/guess-test", {"model": "nope"}))[0] == 404
+    finally:
+        running.close()
+
+
+def test_a_proxy_cannot_start_a_measurement(tmp_path):
+    running = RunningEngine(tmp_path, {})
+    try:
+        request = urllib.request.Request(f"{running.url}/api/guess-test", data=json.dumps({"model": MODEL}).encode(),
+                                         headers={"X-Forwarded-For": "10.0.0.2"}, method="POST")
+        status, body = error_of(lambda: urllib.request.urlopen(request, timeout=10))
+        assert status == 403 and "a guess test unloads idle models" in body["error"]
+    finally:
+        running.close()
+
+
+def test_the_help_of_a_real_program_is_read():
+    assert "usage" in read_runtime_help(sys.executable, []).lower()
