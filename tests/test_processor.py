@@ -219,3 +219,9 @@ def test_the_loaded_processor_library_is_named(text, name):
 ])
 def test_only_releases_this_engine_pins_count_as_known(folder, pinned):
     assert runs_a_pinned_release(f"/srv/{folder}/arty-runtime-server") is pinned
+
+
+def test_an_arm_processor_with_dot_product_is_noticed():
+    assert processor.cpuinfo_instruction_sets([{"Features": "fp asimd asimddp"}]) == ((processor.DOTPROD, True),)
+    assert processor.cpuinfo_instruction_sets([{"Features": "fp asimd"}]) == ()
+    assert dict(processor.mac_processor({"hw.physicalcpu": 4, processor.MAC_DOTPROD: 1}.get).instruction_sets)[processor.DOTPROD]
