@@ -73,6 +73,9 @@ is published as release `runtime-b12110`.
   repository has one, F16 first), checks its sha256, resumes partial downloads and keeps to a bandwidth cap. Short names listed
   in the config's `short_names_file` are pulled from the Hugging Face file it names for them and keep the short name. Pulled models go into the engine's own store. Hugging Face is the only
   source.
+- **Which file to pull.** `python3 -m arty_engine formats hf.co/<owner>/<repo>` (or `POST /api/formats`) names the
+  quantisation that suits this machine's card or processor, its quality cost, and a smaller and a better one
+  ([docs/api.md](docs/api.md#which-file-to-pull)).
 - **Speculative decoding.** Per model: a small draft model or n-gram speculation (`spec_type`, for example
   `ngram-mod`), which needs no draft model at all.
 - **Answers the way Arty expects.** Thinking comes back as `message.thinking`, tool call arguments come back as
@@ -147,6 +150,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `POST /api/chat`, `POST /api/generate` | Streamed or not; tools, `think`, `format`, images, `keep_alive`, `num_ctx`, `num_gpu: 0` |
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
 | `POST /api/show`, `POST /api/pull`, `DELETE /api/delete` | Model details; Hugging Face pulls; deletes from the engine's own store |
+| `POST /api/formats` | Which quantisation of a model suits this machine |
 | `POST /api/create`, `/api/copy`, `/api/blobs/<digest>` | Models made from a recipe, a model or sent files; second names; blob uploads |
 | `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank` | The OpenAI-style protocol, streamed as server-sent events |
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |

@@ -88,6 +88,7 @@ class Config:
     named_runtimes: dict = field(default_factory=dict)
     model_aliases: dict = field(default_factory=dict)
     short_names_file: str = ""
+    bench_report: str = ""
     restricted_words: list = field(default_factory=list)
 
     def __post_init__(self):
@@ -97,6 +98,8 @@ class Config:
         alias_targets(self.model_aliases)
         if not isinstance(self.short_names_file, str):
             raise ValueError("short_names_file must be the path of a short names list, or empty for none")
+        if not isinstance(self.bench_report, str):
+            raise ValueError("bench_report must be the path of a bench result file, or empty for none")
         if not isinstance(self.restricted_words, list) or not all(is_single_word(word) for word in self.restricted_words):
             raise ValueError("restricted_words must be a list of single words (letters, digits and -), most specific first")
         workers = parse_workers(self.rpc_workers)

@@ -19,6 +19,8 @@ SYSTEMS = {"linux": LINUX, "win32": WINDOWS, "darwin": MAC}
 BINDING_SYSTEMS = (LINUX, WINDOWS)
 AVX2, AVX512, AMX = "avx2", "avx512", "amx"
 INSTRUCTION_SETS = (AVX2, AVX512, AMX)
+DOTPROD = "dotprod"
+CPUINFO_ARM_DOTPROD = "asimddp"
 CPUINFO_FLAGS = {AVX2: "avx2", AVX512: "avx512f", AMX: "amx_tile"}
 CPUINFO = "proc/cpuinfo"
 CPU_TOPOLOGY = "sys/devices/system/cpu/cpu{number}/topology"
@@ -30,12 +32,14 @@ CORE_RECORD = struct.Struct("<BB20xH")
 GROUP_AFFINITY = struct.Struct("<QH6x")
 CPUS_PER_GROUP = 64
 WINDOWS_AVX2_FEATURE, WINDOWS_AVX512_FEATURE = 40, 41
+WINDOWS_ARM_DOTPROD_FEATURE = 43
 WINDOWS_AMX_STATE_BIT = 18
 WINDOWS_READ_PROCESS = 0x0400 | 0x0010
 WINDOWS_ALL_MODULES = 3
 MOST_WINDOWS_MODULES = 1024
 LONGEST_MODULE_NAME = 260
 MAC_AVX2, MAC_AVX512 = "hw.optional.avx2_0", "hw.optional.avx512f"
+MAC_DOTPROD = "hw.optional.arm.FEAT_DotProd"
 CORES_THAT_LEAVE_ONE_FREE = 4
 MOST_BINDABLE_CPUS = 64
 CPU_LIBRARY = re.compile(rf"{CORE_WORD}-cpu-(\w+)\.(?:so|dll)", re.IGNORECASE)
@@ -154,7 +158,8 @@ def cpuinfo_blocks(text: str) -> list[dict]:
 def cpuinfo_instruction_sets(blocks: list[dict]) -> tuple:
     flags = next((block["flags"].split() for block in blocks if "flags" in block), None)
     if flags is None:
-        return ()
+        features = next((block["Features"].split() for block in blocks if "Features" in block), ())
+        return ((DOTPROD, True),) if CPUINFO_ARM_DOTPROD in features else ()
     return tuple((name, flag in flags) for name, flag in CPUINFO_FLAGS.items())
 
 
@@ -262,9 +267,10 @@ def windows_own_mask(kernel) -> int:
 
 def windows_instruction_sets(kernel) -> tuple:
     kernel.GetEnabledXStateFeatures.restype = ctypes.c_uint64
-    return ((AVX2, bool(kernel.IsProcessorFeaturePresent(WINDOWS_AVX2_FEATURE))),
+    sets = ((AVX2, bool(kernel.IsProcessorFeaturePresent(WINDOWS_AVX2_FEATURE))),
             (AVX512, bool(kernel.IsProcessorFeaturePresent(WINDOWS_AVX512_FEATURE))),
             (AMX, bool(kernel.GetEnabledXStateFeatures() >> WINDOWS_AMX_STATE_BIT & 1)))
+    return sets + (((DOTPROD, True),) if kernel.IsProcessorFeaturePresent(WINDOWS_ARM_DOTPROD_FEATURE) else ())
 
 
 def mac_number(name: str) -> int | None:
@@ -278,6 +284,7 @@ def mac_processor(number=mac_number) -> Processor:
     efficiency = number("hw.perflevel1.physicalcpu") or 0
     cores = (Core(fast=True),) * performance + (Core(fast=False),) * efficiency
     sets = ((AVX2, bool(number(MAC_AVX2))), (AVX512, bool(number(MAC_AVX512))), (AMX, False)) if cores else ()
+    sets += ((DOTPROD, True),) if cores and number(MAC_DOTPROD) else ()
     return Processor(MAC, cores, number("hw.logicalcpu") or 0, number("hw.packages") or 0, instruction_sets=sets)
 
 

@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import gpu, recipes, remote, streamcalls, toolcalls, translate
+from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
@@ -107,6 +107,7 @@ class Engine:
         self.names = NameBook(Path(config.state_dir), config.alias_targets())
         self.pool.resolve_name = self.resolved_name
         self.pull_lock = threading.Lock()
+        self.listing_lock = threading.Lock()
         self.leak_lock = threading.Lock()
         self.replies_with_leaks: Counter[str] = Counter()
         self.internal_names = {parse_name(name).display for name in config.internal_models}
@@ -613,6 +614,7 @@ def make_handler(engine: Engine):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,
                             "/api/embeddings": self.embeddings, "/api/pull": self.pull, "/api/tags": self.tags, "/api/ps": self.ps,
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
+                            "/api/formats": self.formats,
                             "/api/rename": self.rename,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
@@ -667,6 +669,13 @@ def make_handler(engine: Engine):
                                   "details": model.details, "model_info": engine.store.gguf_metadata(model),
                                   "capabilities": model.capabilities, "modified_at": iso_time(model.modified_at),
                                   "runnable": model.runnable, **recorded_source(model)})
+
+        def formats(self):
+            request = self._body()
+            try:
+                self._send_json(200, advisor.advise(engine, request))
+            except advisor.AdviceError as error:
+                raise ApiError(error.status, str(error)) from error
 
         def delete(self):
             request = self._body()
@@ -1206,7 +1215,8 @@ def exit_on_terminate(*_) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
-                                     epilog="Other modes: arty-engine worker --help, arty-engine runtime --help")
+                                     epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
+                                            "arty-engine formats --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")

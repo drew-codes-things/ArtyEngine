@@ -35,7 +35,9 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 CHUNK_BYTES = 256 * 1024
 REQUEST_TIMEOUT_SECONDS = 60
 SPLIT_FILE = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
+HELPER_NAME = re.compile(r"(?<![a-z])(draft|mtp|dflash|eagle3|projector|vocoder|vae|imatrix|lora|adapter|embd|embeddings?)(?![a-z])", re.I)
 USER_AGENT = "arty-engine/0.1"
+MAX_LISTING_BYTES = 16 * 1024 * 1024
 PROJECTOR_PREFERENCE = ("f16", "bf16", "q8_0", "")
 HF_SOURCE = "Hugging Face"
 HF_NAME_FORM = "hf.co/<owner>/<repo>:<quant>"
@@ -107,10 +109,13 @@ def _refusal_of(error: urllib.error.HTTPError, url: str, source: str) -> PullErr
     return PullError(f"{source} answered {error.code} for {url}")
 
 
-def _get_json(url: str, source: str):
+def get_json(url: str, source: str):
     try:
         with _open(url) as response:
-            return json.loads(response.read())
+            body = response.read(MAX_LISTING_BYTES + 1)
+        if len(body) > MAX_LISTING_BYTES:
+            raise PullError(f"{source} sent {url} as more than {MAX_LISTING_BYTES} bytes, which the engine won't read")
+        return json.loads(body)
     except urllib.error.HTTPError as error:
         raise _refusal_of(error, url, source) from error
     except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
@@ -153,6 +158,7 @@ def choose_hf_files(siblings: list[dict], quant: str) -> tuple[dict, dict | None
     if not matches:
         names = ", ".join(Path(entry["rfilename"]).name for entry in models) or "none"
         raise PullError(f"no GGUF for {quant or 'Q4_K_M'} in that repo (it has: {names})", HTTPStatus.NOT_FOUND)
+    matches = [entry for entry in matches if not HELPER_NAME.search(entry["rfilename"])] or matches
     single = [entry for entry in matches if not SPLIT_FILE.search(entry["rfilename"])]
     if not single:
         raise PullError("that quant is split into several files, which the engine can't pull yet", HTTPStatus.NOT_IMPLEMENTED)
@@ -300,7 +306,7 @@ class Puller:
         repo = f"{parsed.namespace}/{parsed.model}"
         quant = "" if parsed.tag == "latest" else parsed.tag
         progress({"status": "pulling manifest"})
-        info = _get_json(HF_API.format(repo=repo), HF_SOURCE)
+        info = get_json(HF_API.format(repo=repo), HF_SOURCE)
         chosen, projector = choose_hf_files(hf_siblings(info), quant)
         if pins and pins.model_sha256 and not pins.projector_sha256:
             projector = None
