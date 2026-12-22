@@ -211,16 +211,33 @@ def smallest_acceptable(offers: list) -> Offer:
     return smallest_of_the_best(offers)
 
 
+def loses_much(offer: Offer) -> bool:
+    return offer.known.loss is not None and offer.known.loss > NOTICEABLE_LOSS
+
+
+def loses_little_enough(offer: Offer) -> bool:
+    return offer.known.loss is not None and offer.known.loss <= NOTICEABLE_LOSS
+
+
 def recommend(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
+    chosen, why = pick(offers, hardware)
+    if chosen is not None and loses_much(chosen):
+        why = f"{why}; warning: this file loses a large amount of quality"
+    return chosen, why
+
+
+def pick(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
     allowed = [offer for offer in offers if not refusal(offer, hardware)]
     if not allowed:
         return None, "none of the files can be recommended; each one says why"
     by_fit = {state: [offer for offer in allowed if fit(offer, hardware) == state] for state in (FITS, PARTLY, UNKNOWN_FIT)}
     if by_fit[FITS]:
         chosen = smallest_of_the_best(preferred(by_fit[FITS], hardware))
-        better_partly = [offer for offer in by_fit[PARTLY] if ranked_loss(offer.known) < ranked_loss(chosen.known)]
-        if ranked_loss(chosen.known) > NOTICEABLE_LOSS and better_partly:
-            return instead_of_a_large_loss(better_partly, hardware)
+        better_partly = [offer for offer in by_fit[PARTLY] if loses_little_enough(offer)]
+        if loses_much(chosen) and better_partly:
+            return smallest_acceptable(better_partly), (
+                f"{chosen.name}, which fits wholly in the {hardware.usable_mb} MiB usable on the card, loses a large amount of "
+                "quality; this better one fits with part of it in processor memory")
         rank = "the best quality" if chosen.known.loss is not None else UNMEASURED_RANK
         return chosen, (f"{rank} among the files that fit in the {hardware.usable_mb} MiB usable {hardware.place}"
                         f"{speed_reason(chosen, hardware)}")
@@ -237,15 +254,6 @@ def recommend(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
     return None, (f"no file fits: the smallest one that could be recommended needs "
                   f"{smallest.size_mb + hardware.needed_beside_weights_mb} MiB and {hardware.usable_mb + (hardware.spill_mb or 0)} "
                   "MiB is usable")
-
-
-def instead_of_a_large_loss(better_partly: list, hardware: Hardware) -> tuple[Offer | None, str]:
-    acceptable = [offer for offer in better_partly if ranked_loss(offer.known) <= NOTICEABLE_LOSS]
-    if not acceptable:
-        return None, (f"no file of this model suits this card: those that fit in the {hardware.usable_mb} MiB usable on it lose "
-                      "a large amount of quality, and none with a smaller loss than that loads, even with part in processor memory")
-    return smallest_acceptable(acceptable), (f"the files that fit wholly in the {hardware.usable_mb} MiB usable on the card lose a "
-                                             "large amount of quality; this better one fits with part of it in processor memory")
 
 
 def speed_reason(chosen: Offer, hardware: Hardware) -> str:

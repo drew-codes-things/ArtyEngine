@@ -103,10 +103,39 @@ def test_a_large_loss_that_fits_wholly_gives_way_to_a_better_file_that_fits_part
     assert "large" in why and "part of it in processor memory" in why
 
 
-def test_no_file_suits_a_card_where_every_better_file_that_loads_still_loses_a_large_amount():
+def test_the_file_that_fits_wholly_is_kept_with_a_warning_when_every_better_one_that_loads_loses_a_large_amount():
     found = offers("Q2_K", "Q3_K_S", "Q8_0", Q3_K_S=4400)
     picked, why = recommend(found, card(usable=4000, spill=1000))
-    assert picked is None and "no file of this model suits" in why
+    assert picked.name == "Q2_K" and "warning: this file loses a large amount" in why
+
+
+@pytest.mark.parametrize("hardware", [card(), card(usable=1000, spill=16000), card(usable=None)],
+                         ids=["fits", "partly", "unknown fit"])
+def test_the_only_choice_that_loses_a_large_amount_is_warned_about(hardware):
+    picked, why = recommend(offers("Q2_K"), hardware)
+    assert picked.name == "Q2_K" and "warning: this file loses a large amount" in why
+
+
+@pytest.mark.parametrize("name", ["Q3_K_M", "Q8_0", "IQ2_M"])
+def test_a_file_without_a_measured_large_loss_is_not_warned_about(name):
+    assert "warning" not in recommend(offers(name), card())[1]
+
+
+def test_a_format_without_a_figure_is_not_given_up_for_a_slower_file_on_a_guess():
+    found = offers("IQ3_M", "Q4_K_M", IQ3_M=6600, Q4_K_M=8600)
+    picked, why = recommend(found, card(usable=7500, spill=16000))
+    assert picked.name == "IQ3_M" and "large" not in why and "no quality figure" in why
+
+
+def test_a_file_that_fits_partly_replaces_a_large_loss_only_when_its_loss_was_measured():
+    found = offers("Q2_K", "IQ4_XS", IQ4_XS=4400)
+    assert chosen(found, card(usable=4000, spill=16000)) == "Q2_K"
+
+
+@pytest.mark.parametrize("names", [("Q8_0", "F16"), ("Q8_0", "Q4_K_M")], ids=["nearly equal", "worse"])
+def test_only_a_clearly_better_file_is_offered_as_better(names):
+    found = offers(*names)
+    assert alternatives(found, found[0], card(usable=24000))[1] is None
 
 
 def test_a_noticeable_loss_that_fits_wholly_still_beats_a_better_file_that_fits_partly():
