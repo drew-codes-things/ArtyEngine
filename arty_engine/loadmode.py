@@ -30,6 +30,8 @@ MIB = 1024 * 1024
 NO_LOCK_LIMIT = -1
 KEPT_TIMES = 20
 KEPT_TESTS = 200
+LONGEST_LOAD_SECONDS = 365 * 24 * 3600
+TIMED_MODES = (MAPPED, DIRECT, LOCKED)
 LOCK_FAILED = "failed to mlock"
 LOAD_FLAGS = frozenset({"-lm", "--load-mode", "--mlock", "--mmap", "--no-mmap", "-dio", "--direct-io", "-ndio", "--no-direct-io"})
 LOAD_MODE_VARIABLE = f"{LIBRARY_WORD.upper()}_ARG_LOAD_MODE"
@@ -200,6 +202,23 @@ def remembered_choice(records: "LoadRecords", facts: Facts | None) -> LoadChoice
     return LoadChoice(REMEMBERED_WITHOUT_LOCK if unsafe_to_lock else REMEMBERED, mode)
 
 
+def is_seconds(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= LONGEST_LOAD_SECONDS
+
+
+def is_list_of_seconds(value) -> bool:
+    return isinstance(value, list) and all(is_seconds(item) for item in value)
+
+
+def is_timed_test(entry) -> bool:
+    return isinstance(entry, dict) and all(mode in TIMED_MODES and is_seconds(seconds) for mode, seconds in entry.items())
+
+
+def is_model_times(entry) -> bool:
+    return (isinstance(entry, dict) and all(is_list_of_seconds(entry.get(kind, [])) for kind in ("loads", "swaps"))
+            and all(isinstance(entry.get(text, ""), str) for text in ("mode", "why")))
+
+
 class LoadRecords:
     def __init__(self, path: Path):
         self.path = path
@@ -209,17 +228,27 @@ class LoadRecords:
     def _read(self) -> tuple[dict, dict]:
         try:
             saved = json.loads(self.path.read_text())
-            tests, models = dict(saved["tests"]), dict(saved["models"])
-            if not all(isinstance(entry, dict) for entry in [*tests.values(), *models.values()]):
-                raise ValueError("an entry is not an object")
-            if not all(isinstance(seconds, (int, float)) for timed in tests.values() for seconds in timed.values()):
-                raise ValueError("a timed load is not a number")
+            if not isinstance(saved, dict):
+                raise ValueError("it is not an object")
         except FileNotFoundError:
             return {}, {}
-        except (OSError, ValueError, KeyError, TypeError, RecursionError) as error:
+        except (OSError, ValueError, RecursionError) as error:
             log.warning("could not read the saved load times in %s (%s); starting with none", self.path, error)
             return {}, {}
-        return tests, models
+        return self._sound_entries(saved, "tests", is_timed_test), self._sound_entries(saved, "models", is_model_times)
+
+    def _sound_entries(self, saved: dict, section: str, is_sound: Callable[[object], bool]) -> dict:
+        entries = saved.get(section, {})
+        if not isinstance(entries, dict):
+            log.warning("%s in %s is not an object; starting with none", section, self.path)
+            return {}
+        sound = {}
+        for name, entry in entries.items():
+            if is_sound(entry):
+                sound[name] = entry
+            else:
+                log.warning("dropped the saved load times of %r in %s of %s: they are not valid", name, section, self.path)
+        return sound
 
     def _write(self) -> None:
         temporary = self.path.with_name(self.path.name + ".partial")

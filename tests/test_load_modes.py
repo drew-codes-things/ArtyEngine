@@ -242,6 +242,54 @@ def test_broken_saved_times_start_over(tmp_path, content):
     assert not records.has_tests and records.describe() == {}
 
 
+GOOD_TEST = {MAPPED: 9.0, DIRECT: 4.0}
+GOOD_TIMES = {"loads": [1.0, 2], "swaps": [3.0], "mode": DIRECT, "why": "timed"}
+BAD_SECONDS = ["1", None, True, -1, float("nan"), float("inf"), 10 ** 400]
+
+
+def saved_times(tmp_path, tests, models):
+    path = tmp_path / "state" / "load_times.json"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"tests": tests, "models": models}))
+    return path
+
+
+@pytest.mark.parametrize("bad", [7, None, [], {"turbo": 1.0}, *({MAPPED: 1.0, DIRECT: value} for value in BAD_SECONDS)])
+def test_a_bad_saved_test_is_dropped_alone(tmp_path, caplog, bad):
+    records = LoadRecords(saved_times(tmp_path, {"bad": bad, "good": GOOD_TEST}, {MODEL: GOOD_TIMES}))
+    assert records.tests == {"good": GOOD_TEST} and records.models == {MODEL: GOOD_TIMES}
+    assert len(caplog.records) == 1 and "'bad'" in caplog.text
+
+
+@pytest.mark.parametrize("bad", [7, None, [], {"loads": 5}, {"swaps": 5}, {"loads": {}}, {"mode": 5}, {"mode": None}, {"why": ["x"]},
+                                 *({"loads": [1.0, value]} for value in BAD_SECONDS), *({"swaps": [value]} for value in BAD_SECONDS)])
+def test_a_bad_saved_model_entry_is_dropped_alone(tmp_path, caplog, bad):
+    records = LoadRecords(saved_times(tmp_path, {"good": GOOD_TEST}, {MODEL: bad, OTHER: GOOD_TIMES}))
+    assert records.tests == {"good": GOOD_TEST} and records.models == {OTHER: GOOD_TIMES}
+    assert len(caplog.records) == 1 and MODEL in caplog.text
+    records.note_load(MODEL, 1.0, 2.0, loadmode.LoadChoice("why"))
+    assert sorted(records.describe()) == sorted([MODEL, OTHER])
+
+
+@pytest.mark.parametrize("content, kept", [({"tests": 1, "models": {MODEL: GOOD_TIMES}}, ({}, {MODEL: GOOD_TIMES})),
+                                           ({"tests": {"good": GOOD_TEST}, "models": []}, ({"good": GOOD_TEST}, {}))])
+def test_a_bad_section_does_not_take_the_other_with_it(tmp_path, caplog, content, kept):
+    records = LoadRecords(saved_times(tmp_path, **content))
+    assert (records.tests, records.models) == kept and len(caplog.records) == 1
+
+
+def test_a_bad_saved_entry_does_not_break_requests_or_the_status(tmp_path):
+    saved_times(tmp_path, {}, {MODEL: {"loads": 5}})
+    running = RunningEngine(tmp_path, ANSWER, auto_ctx=False)
+    try:
+        assert http_json(f"{running.url}/api/status")["load_times"] == {}
+        http_json(f"{running.url}/api/generate", {"model": MODEL})
+        assert list(http_json(f"{running.url}/api/status")["load_times"]) == [MODEL]
+    finally:
+        running.close()
+    assert [process.returncode for process in running.launcher.launched] == [-15]
+
+
 def test_a_load_test_times_each_mode_and_the_next_load_uses_the_fastest(tmp_path):
     pool, store, launcher = make_pool(tmp_path, launcher=SlowModes({MAPPED: 0.4, DIRECT: 0.05, LOCKED: 0.4}))
     result = pool.time_load_modes(store.get(MODEL))
