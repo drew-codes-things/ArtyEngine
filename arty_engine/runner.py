@@ -1219,7 +1219,7 @@ class RunnerPool:
     def _log_path(self, name: str) -> Path:
         return self.state_dir / "logs" / f"{safe_file_name(name)}.log"
 
-    def _launch(self, plan: LaunchPlan, estimate: int) -> Runner:
+    def _launch(self, plan: LaunchPlan, estimate: int, restores_prompt: bool = True) -> Runner:
         if self.closing:
             raise LoadAborted("the engine is stopping")
         port = free_port()
@@ -1254,7 +1254,7 @@ class RunnerPool:
                 self._wait_until_ready(runner, log_path)
                 self._finish_loading(runner, started, log_path, log_offset)
                 runner.prompt_launch = self._prompt_launch(plan)
-                self.prompts.restore(runner, partial(self._check_abandoned, runner))
+                slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError:
                 self._stop(runner)
                 raise
@@ -1267,7 +1267,15 @@ class RunnerPool:
                 with self.state:
                     self.loading.pop(id(runner), None)
             key_file.unlink(missing_ok=True)
-        return runner
+        return runner if slot_is_clean else self._launch_again_without_prompt(runner, estimate)
+
+    def _launch_again_without_prompt(self, runner: Runner, estimate: int) -> Runner:
+        self._stop(runner)
+        self._check_abandoned(runner)
+        fresh = self._launch(runner.plan, estimate, restores_prompt=False)
+        fresh.unload_requested = fresh.unload_requested or runner.unload_requested
+        fresh.rests = fresh.rests and runner.rests
+        return fresh
 
     def _finish_loading(self, runner: Runner, started: float, log_path: Path, log_offset: int) -> None:
         plan = runner.plan

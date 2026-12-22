@@ -322,6 +322,46 @@ def test_a_failed_restore_falls_back_to_reading(machine, answer):
     assert "restoring failed" in engine.pool.prompts.describe()["problems"][MODEL]
 
 
+def restore_half(machine: Machine):
+    def answer(body):
+        machine.runtime.restore(body)
+        machine.runtime.slot = machine.runtime.slot[:len(machine.runtime.slot) // 2]
+        return refuse(body)
+    return answer
+
+
+def test_a_half_restored_slot_that_cannot_be_emptied_is_never_used(machine):
+    saved_by(machine)
+    machine.runtime.calls.clear()
+    machine.runtime.overrides.update(restore=restore_half(machine), erase=refuse)
+    engine = machine.start()
+    assert ask(engine, "Does it still answer?")["cache_n"] == 0
+    assert machine.runtime.calls == ["launch", "restore", "erase", "launch", "chat"] and machine.files() == []
+    assert len(engine.pool.loaded()) == 1
+
+
+def test_a_second_saved_prompt_is_not_tried_on_the_fresh_load(machine):
+    engine = saved_by(machine)
+    copies(engine, 2)
+    machine.runtime.calls.clear()
+    machine.runtime.overrides.update(restore=restore_half(machine), erase=refuse)
+    engine = machine.start()
+    assert ask(engine, "Does it still answer?")["cache_n"] == 0
+    assert machine.runtime.calls == ["launch", "restore", "erase", "launch", "chat"]
+
+
+def test_an_unload_during_a_failed_restore_still_counts_after_the_fresh_load(machine):
+    saved_by(machine)
+    engine = machine.start()
+
+    def unload_and_refuse(body):
+        engine.pool.unload(MODEL)
+        return refuse(body)
+    machine.runtime.overrides.update(restore=refuse, erase=unload_and_refuse)
+    ask(engine, "Does it still answer?")
+    assert engine.pool.loaded() == []
+
+
 def test_a_restore_that_takes_too_long_is_given_up(machine, monkeypatch):
     saved_by(machine)
     monkeypatch.setattr(promptdisk, "SHORTEST_RESTORE_LIMIT_SECONDS", 0.3)
@@ -331,6 +371,7 @@ def test_a_restore_that_takes_too_long_is_given_up(machine, monkeypatch):
     started = time.monotonic()
     ask(engine, "Does it still answer?")
     assert held.reached.is_set() and time.monotonic() - started < 10 and machine.files() == []
+    assert "erase" in machine.runtime.calls
     held.go_on.set()
 
 
@@ -342,8 +383,8 @@ def test_a_runtime_that_dies_restoring_does_not_get_the_file_again(machine):
         machine.runtime.launcher.launched[-1].returncode = 1
         return refuse(body)
     machine.runtime.overrides["restore"] = die
-    engine.pool.acquire(engine.store.get(MODEL), None)
-    assert machine.files() == []
+    runner, _ = engine.pool.acquire(engine.store.get(MODEL), None)
+    assert machine.files() == [] and runner.alive
 
 
 def test_two_requests_at_once_load_and_restore_once(machine):

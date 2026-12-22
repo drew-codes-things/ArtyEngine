@@ -403,11 +403,12 @@ class PromptKeeper:
         except OSError as error:
             log.warning("could not remove the saved prompt of %s: %s", model, error)
 
-    def restore(self, runner, check_wanted) -> None:
+    def restore(self, runner, check_wanted) -> bool:
         found = self.files.matching(runner.name, runner.prompt_launch) if runner.prompt_launch else []
         if not found:
-            return
+            return True
         record = found[0]
+        slot_is_touched = False
         started = time.monotonic()
         deadline = started + record.restore_limit_seconds
 
@@ -418,31 +419,35 @@ class PromptKeeper:
         try:
             self.files.check_contents(record, keep_going)
             keep_going()
+            slot_is_touched = True
             answer = PromptWork(runner).post(f"/slots/{SLOT}?action=restore", {"filename": self.files.path(record).name},
                                              deadline - time.monotonic())
             if answer.get("n_restored") != record.tokens:
                 raise PromptProblem(f"the runtime restored {answer.get('n_restored')!r} of {record.tokens} tokens")
-        except CALL_FAILURES as error:
+        except (*CALL_FAILURES, Interrupted) as error:
             check_wanted()
-            self._give_up_on(record, runner, error)
-            return
+            self._give_up_on(record, error)
+            return not slot_is_touched or self._slot_is_emptied(runner)
         now = time.time()
         seconds = round(time.monotonic() - started, 3)
         self.files.update(replace(record, used_at=now, restored_at=now, restore_seconds=seconds))
         log.info("restored the fixed prompt of %s (%d tokens) in %.2f s", runner.name, record.tokens, seconds)
+        return True
 
-    def _give_up_on(self, record: SavedPrompt, runner, error: Exception) -> None:
-        self._note_problem(runner.name, f"restoring failed, so the prompt is read as usual: {error}")
+    def _give_up_on(self, record: SavedPrompt, error: Exception) -> None:
+        self._note_problem(record.model, f"restoring failed, so the prompt is read as usual: {error}")
         try:
             self.files.drop(record)
         except OSError as failure:
-            log.warning("could not remove the saved prompt of %s: %s", runner.name, failure)
-        if isinstance(error, TimeoutError) or not runner.alive:
-            return
+            log.warning("could not remove the saved prompt of %s: %s", record.model, failure)
+
+    def _slot_is_emptied(self, runner) -> bool:
         try:
             PromptWork(runner).post(f"/slots/{SLOT}?action=erase", {}, ERASE_TIMEOUT_SECONDS)
-        except CALL_FAILURES as failure:
-            log.warning("could not empty the slot of %s after a failed restore: %s", runner.name, failure)
+        except (*CALL_FAILURES, Interrupted) as failure:
+            log.warning("could not empty the slot of %s after a failed restore, so it is loaded again: %s", runner.name, failure)
+            return False
+        return runner.alive
 
     def _note_problem(self, model: str, problem: str) -> None:
         log.warning("the fixed prompt of %s: %s", model, problem)
