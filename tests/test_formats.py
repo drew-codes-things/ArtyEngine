@@ -129,6 +129,34 @@ def test_the_alternatives_are_one_smaller_and_one_better():
     assert alternatives(found, picked, card(usable=5000))[1] is None
 
 
+@pytest.mark.parametrize("sizes, usable, best", [
+    ({"IQ1_S": 1900, "IQ2_M": 3100, "Q2_K": 3400}, 12000, "Q2_K"),
+    ({"IQ1_M": 2100, "IQ2_M": 3100}, 24000, "IQ2_M"),
+])
+def test_an_unmeasured_format_of_fewer_bits_does_not_win_by_being_smaller(sizes, usable, best):
+    found = offers(*sizes, **sizes)
+    hardware = card(usable=usable)
+    picked, _ = recommend(found, hardware)
+    assert picked.name == best
+
+
+@pytest.mark.parametrize("ordered", [
+    ("Q1_0", "IQ1_S", "IQ1_M", "TQ2_0", "Q2_0", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ3_XXS", "Q2_K", "IQ3_XS", "IQ3_S", "Q3_K_S",
+     "IQ3_M", "Q3_K_M"),
+    ("Q3_K_M", "IQ4_XS", "Q3_K_L", "IQ4_NL", "Q4_0"),
+])
+def test_an_unmeasured_format_ranks_by_its_bits_between_the_measured_ones(ordered):
+    losses = [ranked_loss(FORMATS[name]) for name in ordered]
+    assert losses == sorted(losses, reverse=True) and len(set(losses)) == len(losses)
+
+
+@pytest.mark.parametrize("hardware", [card(), card(usable=None)], ids=["fits", "unknown fit"])
+def test_an_unmeasured_format_is_never_called_the_best_quality(hardware):
+    picked, why = recommend(offers("IQ2_M"), hardware)
+    assert picked.name == "IQ2_M"
+    assert "best" not in why and "no quality figure" in why
+
+
 def test_quality_is_told_in_words_with_the_measured_figure():
     assert quality_words(FORMATS["Q8_0"]).startswith("practically none") and "+0.0026" in quality_words(FORMATS["Q8_0"])
     assert quality_words(FORMATS["Q2_K"]).startswith("large")

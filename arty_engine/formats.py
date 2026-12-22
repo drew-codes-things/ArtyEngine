@@ -14,6 +14,7 @@ SAME_LOSS = 0.01
 VERY_SMALL_LOSS = 0.06
 SMALL_LOSS = 0.2
 NOTICEABLE_LOSS = 0.7
+UNMEASURED_RANK = "ranked first by bits per weight (the runtime publishes no quality figure for its format)"
 FORMAT_TOKEN = re.compile(r"(?<![a-z0-9])(?:p?i?t?q\d+(?:_[a-z0-9]+)*|bf16|f16|f32|f8_e4m3|mxfp4(?:_moe)?|nvfp4)(?![a-z0-9])", re.I)
 
 
@@ -120,8 +121,13 @@ def ranked_loss(known: Format) -> float:
     if known.loss is not None:
         return known.loss
     measured = [entry for entry in FORMATS.values() if entry.loss is not None]
-    no_bigger = [entry.loss for entry in measured if entry.bits <= known.bits]
-    return min(no_bigger) if no_bigger else max(entry.loss for entry in measured)
+    no_bigger = [entry for entry in measured if entry.bits <= known.bits]
+    if not no_bigger:
+        fewest = min(entry.bits for entry in measured)
+        return max(entry.loss for entry in measured if entry.bits == fewest) * fewest / known.bits
+    below = min(no_bigger, key=lambda entry: entry.loss)
+    above = min((entry for entry in measured if entry.bits > known.bits and entry.loss < below.loss), key=lambda entry: entry.bits)
+    return below.loss + (above.loss - below.loss) * (known.bits - below.bits) / (above.bits - below.bits)
 
 
 def quality_words(known: Format | None) -> str:
@@ -211,7 +217,8 @@ def recommend(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
     by_fit = {state: [offer for offer in allowed if fit(offer, hardware) == state] for state in (FITS, PARTLY, UNKNOWN_FIT)}
     if by_fit[FITS]:
         chosen = smallest_of_the_best(preferred(by_fit[FITS], hardware))
-        return chosen, (f"the best quality among the files that fit in the {hardware.usable_mb} MiB usable {hardware.place}"
+        rank = "the best quality" if chosen.known.loss is not None else UNMEASURED_RANK
+        return chosen, (f"{rank} among the files that fit in the {hardware.usable_mb} MiB usable {hardware.place}"
                         f"{speed_reason(chosen, hardware)}")
     if by_fit[PARTLY]:
         chosen = smallest_acceptable(preferred(by_fit[PARTLY], hardware))
@@ -219,8 +226,9 @@ def recommend(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
                         "of it in processor memory")
     if by_fit[UNKNOWN_FIT]:
         chosen = smallest_acceptable(preferred(by_fit[UNKNOWN_FIT], hardware))
-        return chosen, (f"free memory could not be read, so whether it fits is unknown; this is the smallest file with a small "
-                        f"quality loss, or the best there is{speed_reason(chosen, hardware)}")
+        rank = ("the smallest file with a small quality loss, or the best there is" if chosen.known.loss is not None
+                else UNMEASURED_RANK)
+        return chosen, f"free memory could not be read, so whether it fits is unknown; this is {rank}{speed_reason(chosen, hardware)}"
     smallest = min(allowed, key=lambda offer: offer.size_mb)
     return None, (f"no file fits: the smallest one that could be recommended needs "
                   f"{smallest.size_mb + hardware.needed_beside_weights_mb} MiB and {hardware.usable_mb + (hardware.spill_mb or 0)} "

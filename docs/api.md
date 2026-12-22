@@ -156,7 +156,8 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
 - On the processor, formats with a reordered or matrix kernel for its instructions (AVX2, AVX-512, AMX, ARM dot
   product) come first, unless their quality cost is large.
 - Quality costs are the figures the runtime's own quantisation tool lists, mostly for Llama-3-8B; formats it gives no
-  figure for say "not measured". They are not measurements of this model.
+  figure for say "not measured". They are not measurements of this model. A format without a figure is ranked by its
+  bits per weight between the measured ones, and is never called the best quality.
 - Speeds read "expected" unless `bench_report` names a result of `bench/bench.py` run on this machine that holds an
   installed file of this model ([configuration.md](configuration.md)).
 - Free memory is what is free now, counting idle loaded models as free. The memory the context takes is counted only
