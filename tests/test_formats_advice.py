@@ -300,6 +300,54 @@ def test_a_quant_named_like_a_main_file_that_can_not_be_judged_is_still_recommen
     assert answer["recommended"]["file"] == "Model.Q4_K_M.gguf"
 
 
+def usable_in(siblings, repo=REPO):
+    offers, _ = advisor.offers_in(siblings, f"hf.co/{repo}")
+    return [offer.file for offer in offers if offer.known and not offer.problem]
+
+
+@pytest.mark.parametrize("unknown, size", [
+    ("X-UD-Q8_K_XL.gguf", 10500), ("X-UD-Q4_K_XL.gguf", 5300), ("owner_X-Q8_K_XL.gguf", 10500), ("X-imat-Q9_Z.gguf", 9000),
+    ("X.i1-Q8_K_XL.gguf", 10500), ("other.gguf", 16000), ("X-UD.gguf", 16000),
+])
+@pytest.mark.parametrize("known", ["X-{}.gguf", "X-{}-imat.gguf", "X-UD-{}.gguf", "X.i1-{}.gguf", "owner_X-{}.gguf"])
+def test_a_larger_file_of_unknown_format_or_name_part_does_not_block_the_known_ones(unknown, size, known):
+    files = [known.format("Q4_K_M"), known.format("Q8_0")]
+    assert usable_in([sibling(files[0], 4700), sibling(files[1], 8100), sibling(unknown, size)]) == files
+
+
+def test_the_known_files_beside_a_larger_one_of_unknown_format_are_recommended(engine_for):
+    listing = [sibling("X-Q4_K_M.gguf", 4700), sibling("X-Q8_0.gguf", 8100), sibling("X-UD-Q8_K_XL.gguf", 10500)]
+    assert advice(engine_for(listing))["recommended"]["file"] == "X-Q8_0.gguf"
+
+
+@pytest.mark.parametrize("known", ["X-Q8_0.gguf", "X-UD-Q8_0.gguf", "X-Q8_0-imat.gguf", "X.i1-Q8_0.gguf"])
+def test_a_packaging_word_is_not_part_of_the_models_name(known):
+    assert usable_in([sibling(known, 8100), sibling("X-UD.gguf", 40000)]) == [known]
+
+
+@pytest.mark.parametrize("model, main", [("X", "other.gguf"), ("X-8B", "Y-4B.gguf"), ("X-7B", "X-1.7B.gguf")])
+def test_a_file_named_like_the_repository_is_not_blocked_by_one_that_is_not(model, main):
+    file = f"{model}-Q4_K_M.gguf"
+    assert usable_in([sibling(file, 900), sibling(main, 9000)], f"acme/{model}-GGUF") == [file]
+
+
+@pytest.mark.parametrize("main, size", [("Qwen3-8B-UD-Q8_K_XL.gguf", 10500), ("Qwen3-4B-UD-Q8_K_XL.gguf", 4500),
+                                        ("Qwen3-27B.gguf", 28000)])
+@pytest.mark.parametrize("repo", ["Qwen3-GGUF", "collection"])
+def test_a_smaller_model_does_not_stand_in_for_a_larger_one_of_unknown_format(repo, main, size):
+    assert usable_in([sibling(main, size), sibling("Qwen3-1.7B-Q8_0.gguf", 1750)], f"acme/{repo}") == []
+
+
+def test_the_heaviest_file_that_can_not_be_judged_is_taken_for_the_model(engine_for):
+    listing = [sibling("small.gguf", 4000), sibling("big.gguf", 5000), sibling("tiny-Q8_0.gguf", 900)]
+    reason = by_file(advice(engine_for(listing)))["tiny-Q8_0.gguf"]["not_recommended_because"]
+    assert reason.startswith("big.gguf looks like the model")
+
+
+def test_a_helper_file_of_unknown_format_is_not_taken_for_the_model():
+    assert usable_in([sibling("X-Q8_0.gguf", 8100), sibling("other-draft.gguf", 40000)]) == ["X-Q8_0.gguf"]
+
+
 @pytest.mark.parametrize("word", ["fp16", "FP32"])
 def test_a_full_precision_word_is_not_part_of_the_models_name(engine_for, word):
     answer = advice(engine_for([sibling(f"model-{word}.gguf", 16000), sibling("model-Q8_0.gguf", 8100)]))

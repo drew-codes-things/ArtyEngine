@@ -21,8 +21,10 @@ SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.I)
 HELPER_SHARE_OF_WEIGHTS = 0.5
 MOST_BITS_PER_WEIGHT = 32.0
 REFERENCE_FEWEST_BITS = 4.0
+UNMARKED_FILE_BITS = 16.0
 MOST_FILE_BYTES = 1024 ** 4
-NAME_SEPARATORS = re.compile(r"[-._]+")
+NAME_SEPARATORS = re.compile(r"[-_]+|(?<!\d)\.|\.(?!\d)")
+PACKAGING_WORDS = frozenset({"", "gguf", "ud", "imat", "i1"})
 FULL_PRECISION_WORD = re.compile(r"(?<![a-z0-9])fp(?:16|32)(?![a-z0-9])")
 CUDA_BUILD = re.compile(r"cuda-(\d+)\.(\d+)")
 FIRST_CUDA_WITH_FP4 = (12, 8)
@@ -138,31 +140,43 @@ def offers_in(siblings: list, repo_name: str) -> tuple[list, int]:
             offers.append(single_offer(siblings, entry, repo_name))
     offers += [split_offer(stem, entries) for stem, entries in split.items()]
     split_mb = {stem: seeming_split_mb(entries) for stem, entries in split.items()}
-    return marked_helpers(offers, split_mb), projector_mb(siblings, projectors)
+    return marked_helpers(offers, split_mb, repo_name), projector_mb(siblings, projectors)
 
 
 def weights_of(offer: Offer, fewest_bits: float = 0.0) -> float:
     return offer.size_mb / max(offer.known.bits if offer.known else MOST_BITS_PER_WEIGHT, fewest_bits)
 
 
-def model_name_of(file: str) -> str:
-    name = file.rsplit("/", 1)[-1].lower().removesuffix(".gguf")
-    without_format = FULL_PRECISION_WORD.sub("", FORMAT_TOKEN.sub("", name))
-    return NAME_SEPARATORS.sub("-", without_format).strip("-")
+def name_words(name: str) -> frozenset:
+    without_format = FORMAT_TOKEN.sub("", name.rsplit("/", 1)[-1].lower().removesuffix(".gguf"))
+    return frozenset(NAME_SEPARATORS.split(FULL_PRECISION_WORD.sub("", without_format))) - PACKAGING_WORDS
+
+
+def seeming_weights(offer: Offer, split_mb: dict) -> float:
+    digits = re.search(r"\d+", offer.token)
+    named_bits = float(digits.group()) if digits else UNMARKED_FILE_BITS
+    bits = offer.known.bits if offer.known else min(named_bits, UNMARKED_FILE_BITS)
+    return split_mb.get(offer.file, offer.size_mb or 0) / max(bits, REFERENCE_FEWEST_BITS)
 
 
 def unjudged_main(offers: list, split_mb: dict, some_names_are_plain: bool) -> Offer | None:
-    def seeming_mb(offer):
-        return split_mb.get(offer.file, offer.size_mb or 0)
+    def weights(offer):
+        return seeming_weights(offer, split_mb)
 
-    largest_judged = max((offer.size_mb for offer in offers if offer.known and offer.size_mb is not None), default=0)
-    unjudged = [offer for offer in offers if (offer.known is None or offer.size_mb is None) and seeming_mb(offer) > largest_judged
-                and not (some_names_are_plain and pull.HELPER_NAME.search(offer.file))]
-    return max(unjudged, key=seeming_mb, default=None)
+    plain = [offer for offer in offers if not (some_names_are_plain and pull.HELPER_NAME.search(offer.file))]
+    judged = [offer for offer in plain if offer.known and offer.size_mb is not None]
+    most_judged = max(map(weights, judged), default=0)
+    unjudged = [offer for offer in plain if offer not in judged and most_judged < HELPER_SHARE_OF_WEIGHTS * weights(offer)]
+    return max(unjudged, key=weights, default=None)
 
 
-def doubt_reason(offer: Offer, main: Offer | None) -> str:
-    if main is None or offer.problem or offer.known is None or model_name_of(offer.file) == model_name_of(main.file):
+def is_named_like_the_model(offer: Offer, main: Offer, repo_name: str) -> bool:
+    own, others, wanted = name_words(offer.file), name_words(main.file), name_words(repo_name)
+    return own <= others or (wanted <= own and not wanted <= others)
+
+
+def doubt_reason(offer: Offer, main: Offer | None, repo_name: str) -> str:
+    if main is None or offer.problem or offer.known is None or is_named_like_the_model(offer, main, repo_name):
         return ""
     lack = "has a format the engine does not know" if main.known is None else "misses a part or a size"
     return (f"{main.file} looks like the model and {lack}, and this file is not named like it, so the engine can't tell "
@@ -178,13 +192,13 @@ def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool)
     return ""
 
 
-def marked_helpers(offers: list, split_mb: dict) -> list:
+def marked_helpers(offers: list, split_mb: dict, repo_name: str) -> list:
     most_weights = max((weights_of(offer, REFERENCE_FEWEST_BITS) for offer in offers if offer.size_mb is not None), default=0)
     some_names_are_plain = any(not pull.HELPER_NAME.search(offer.file) for offer in offers)
     main = unjudged_main(offers, split_mb, some_names_are_plain)
     marked = []
     for offer in offers:
-        reason = helper_reason(offer, most_weights, some_names_are_plain) or doubt_reason(offer, main)
+        reason = helper_reason(offer, most_weights, some_names_are_plain) or doubt_reason(offer, main, repo_name)
         marked.append(replace(offer, problem=reason, helper=True) if reason else offer)
     return marked
 

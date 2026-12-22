@@ -153,8 +153,9 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
   while other files' names do not. A format of fewer than 4 bits per weight counts as 4 when it sets what the largest
   one holds, because small models keep much of a low-bit file at higher precision. A pull passes over a file with a
   helper name when another file matches the quant. Projectors (`mmproj`) are not listed; their memory is counted.
-- When the file that looks like the model (larger than every file of a known format and size) has a format the engine
-  does not know or misses a part, only files named like it, apart from the format, can be recommended.
+- When a file of a format the engine does not know, or one that misses a part, seems to hold more than twice as many
+  weights as every file it can judge, it looks like the model. Then only files named like it or like the repository can
+  be recommended; the format and packaging words such as `UD`, `imat` and `i1` do not count as part of a name.
 - A file the list gives no size for, or a size that is not between 1 byte and 1 TiB, is never recommended.
 - `MXFP4` and `NVFP4` work on every card. They get the FP4 speed-up only when every NVIDIA card in the machine has
   compute capability 12.x and the runtime is a pinned build for CUDA 12.8 or newer; elsewhere they run without it, the
