@@ -1,0 +1,133 @@
+import pytest
+
+from arty_engine.formats import (CARD, FITS, PARTLY, PROCESSOR, TOO_BIG, UNKNOWN_FIT, FORMATS, Hardware, Offer, alternatives,
+                                 fit, format_token, quality_words, ranked_loss, recommend, refusal)
+from arty_engine.processor import DOTPROD
+from arty_engine.store import FILE_TYPE_NAMES
+
+
+SIZES = {"Q2_K": 3000, "Q4_0": 4400, "Q4_K_M": 4700, "Q5_K_M": 5400, "Q8_0": 8100, "F16": 15000, "MXFP4": 4400, "TQ2_0": 2200}
+
+
+def offers(*formats, **sizes):
+    return [Offer(f"m-{name}.gguf", sizes.get(name, SIZES.get(name, 1000)), name, pull=f"hf.co/a/b:{name}") for name in formats]
+
+
+def card(usable=12000, native=False, spill=None, backend="cuda", beside=0):
+    return Hardware(CARD, backend, native_fp4=native, no_fp4_reason="no FP4 here", usable_mb=usable, spill_mb=spill,
+                    needed_beside_weights_mb=beside)
+
+
+def cpu(*features, usable=64000):
+    return Hardware(PROCESSOR, "cpu", features=frozenset(features), usable_mb=usable)
+
+
+def chosen(found, hardware):
+    picked, _ = recommend(found, hardware)
+    return picked.name if picked else None
+
+
+@pytest.mark.parametrize("file, token", [
+    ("Qwen3-8B-Q4_K_M.gguf", "Q4_K_M"), ("qwen3-8b.q8_0.gguf", "q8_0"), ("dir/x-IQ4_XS.gguf", "IQ4_XS"),
+    ("gpt-oss-20b-mxfp4.gguf", "mxfp4"), ("m-ptq1_0.gguf", "ptq1_0"), ("m-Q4_K_XL.gguf", "Q4_K_XL"), ("model.gguf", ""),
+    ("m-F16-00001-of-00002.gguf", "F16"),
+])
+def test_the_format_is_read_from_the_file_name(file, token):
+    assert format_token(file) == token
+
+
+def test_every_format_the_engine_can_name_from_a_file_has_a_row():
+    assert set(FILE_TYPE_NAMES.values()) <= set(FORMATS)
+
+
+def test_the_best_quality_that_fits_is_chosen_and_a_near_equal_smaller_file_wins():
+    found = offers("Q2_K", "Q4_K_M", "Q5_K_M", "Q8_0", "F16")
+    assert chosen(found, card(usable=6000)) == "Q5_K_M"
+    assert chosen(found, card(usable=24000)) == "Q8_0"
+
+
+def test_the_context_and_the_rest_of_the_load_count_against_the_room():
+    found = offers("Q4_K_M", "Q5_K_M")
+    assert chosen(found, card(usable=6000)) == "Q5_K_M"
+    assert chosen(found, card(usable=6000, beside=1000)) == "Q4_K_M"
+
+
+@pytest.mark.parametrize("name", ["MXFP4", "NVFP4"])
+def test_fp4_is_never_recommended_on_a_card_without_it(name):
+    found = offers(name, "Q2_K")
+    assert chosen(found, card()) == "Q2_K"
+    assert "no FP4 here" in refusal(found[0], card())
+    assert recommend(offers(name), card())[0] is None
+
+
+def test_fp4_is_recommendable_on_a_card_that_has_it():
+    assert chosen(offers("MXFP4"), card(native=True)) == "MXFP4"
+
+
+def test_a_ternary_file_is_left_for_the_processor_on_a_cuda_card():
+    found = offers("TQ2_0", "Q4_K_M")
+    assert chosen(found, card(usable=3000, spill=8000)) == "Q4_K_M"
+    assert refusal(found[0], card(backend="vulkan")) == ""
+    assert refusal(found[0], cpu("avx2")) == ""
+
+
+def test_an_unknown_format_is_listed_and_never_recommended():
+    found = offers("Q4_K_XL", "Q2_K")
+    assert chosen(found, card()) == "Q2_K"
+    assert "does not know" in refusal(found[0], card())
+    assert recommend(offers("PTQ1_0"), card())[0] is None
+
+
+def test_one_file_is_recommended_however_poor_it_is():
+    assert chosen(offers("Q2_K"), card()) == "Q2_K"
+    assert alternatives(offers("Q2_K"), offers("Q2_K")[0], card())[1] is None
+
+
+def test_a_file_that_fits_only_partly_takes_the_smallest_with_a_small_loss():
+    found = offers("Q4_0", "Q4_K_M", "Q8_0")
+    hardware = card(usable=1000, spill=16000)
+    picked, why = recommend(found, hardware)
+    assert picked.name == "Q4_K_M" and fit(picked, hardware) == PARTLY
+    assert "part of it in processor memory" in why
+
+
+def test_nothing_that_fits_nowhere_is_recommended():
+    hardware = card(usable=1000, spill=1000)
+    picked, why = recommend(offers("Q4_K_M"), hardware)
+    assert picked is None and "no file fits" in why
+    assert fit(offers("Q4_K_M")[0], hardware) == TOO_BIG
+
+
+def test_unreadable_memory_says_so_and_still_names_a_file():
+    picked, why = recommend(offers("Q4_0", "Q4_K_M", "Q8_0"), card(usable=None))
+    assert picked.name == "Q4_K_M" and "unknown" in why
+    assert fit(picked, card(usable=None)) == UNKNOWN_FIT
+
+
+@pytest.mark.parametrize("features, best", [
+    (("avx2",), "Q4_K_M"), (("avx2", "amx"), "Q8_0"), ((DOTPROD,), "Q8_0"), ((), "Q8_0"),
+])
+def test_the_processor_prefers_formats_its_instructions_handle_fast(features, best):
+    assert chosen(offers("Q4_0", "Q4_K_M", "Q8_0", "F16"), cpu(*features)) == best
+
+
+def test_a_fast_format_of_poor_quality_does_not_beat_a_good_one():
+    assert chosen(offers("Q2_K", "Q5_1"), cpu("avx512")) == "Q5_1"
+
+
+def test_the_alternatives_are_one_smaller_and_one_better():
+    found = offers("Q2_K", "Q4_0", "Q4_K_M", "Q5_K_M", "Q8_0", "F16")
+    hardware = card(usable=5000, spill=50000)
+    picked, _ = recommend(found, hardware)
+    smaller, better = alternatives(found, picked, hardware)
+    assert (picked.name, smaller.name, better.name) == ("Q4_K_M", "Q4_0", "Q5_K_M")
+    assert fit(picked, hardware) == FITS and fit(better, hardware) == PARTLY
+    assert alternatives(found, picked, card(usable=5000))[1] is None
+
+
+def test_quality_is_told_in_words_with_the_measured_figure():
+    assert quality_words(FORMATS["Q8_0"]).startswith("practically none") and "+0.0026" in quality_words(FORMATS["Q8_0"])
+    assert quality_words(FORMATS["Q2_K"]).startswith("large")
+    assert quality_words(FORMATS["IQ4_XS"]).startswith("not measured")
+    assert quality_words(None).startswith("unknown")
+    assert ranked_loss(FORMATS["IQ4_XS"]) >= FORMATS["Q4_K_M"].loss
