@@ -108,6 +108,21 @@ because they run in the unit's control group.
 
 Before putting the engine on any address other than loopback, read [Security](security.md).
 
+## Uninstalling
+
+Stop the service first, then remove it and the engine's state. `state/slots` holds the saved prompts and slot files,
+which can contain what was sent to the models:
+
+```bash
+sudo systemctl disable --now arty-engine
+sudo rm /etc/systemd/system/arty-engine.service
+sudo systemctl daemon-reload
+sudo rm -r /srv/ai/arty-engine/state
+```
+
+If `state_dir` in `engine.json` names another folder, remove that one. The models stay in `/srv/ai/arty-engine/models`
+until you remove them.
+
 ## Upgrading an install from before 14 Nov 2026
 
 - `engine.json` names the runtime binary as `runner_binary` now, by default `/srv/ai/arty-engine/runtime/server`

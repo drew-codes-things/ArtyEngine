@@ -72,9 +72,9 @@ is published as release `runtime-b12110`.
 - **Warm main model and load times.** `main_model` is loaded at start and brought back after a crash, without ever
   unloading another model for it. A load test the owner starts times the runtime's load modes and remembers the fastest
   per model file, disk and runtime ([docs/configuration.md](docs/configuration.md#load-modes-and-load-times)).
-- **The fixed prompt on disk.** The long setup that every chat of the main model starts with is saved once in its processed
-  form and put back after a load, instead of being read again. Chats are never saved
-  ([docs/configuration.md](docs/configuration.md#the-fixed-prompt-on-disk)).
+- **The fixed prompt on disk.** For a model with `prompt_on_disk`, the long setup a program marks in its requests is saved
+  once in its processed form and put back after a load, instead of being read again. Off by default, and nothing that is
+  not marked is saved ([docs/configuration.md](docs/configuration.md#the-fixed-prompt-on-disk)).
 - **Hugging Face pulls.** `hf.co/<owner>/<repo>:<quant>` picks the matching GGUF (and a vision projector when the
   repository has one, F16 first), checks its sha256, resumes partial downloads and keeps to a bandwidth cap. Short names listed
   in the config's `short_names_file` are pulled from the Hugging Face file it names for them and keep the short name. Pulled models go into the engine's own store. Hugging Face is the only

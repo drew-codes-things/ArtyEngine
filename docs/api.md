@@ -52,6 +52,26 @@ followed by anything else, such as a keepalive, or that arrives without its newl
 
 Every answer carries `Server: arty-engine/<version>`.
 
+## Marking the fixed prompt
+
+`fixed_prompt` is an optional field of `POST /api/chat` and `POST /v1/chat/completions`. It says which part of the request
+is fixed setup, so that the engine may keep it [on disk](configuration.md#the-fixed-prompt-on-disk) when the owner has
+switched that on for the model. It is an object with one of two counts:
+
+- `{"messages": 2}`: the first 2 messages are fixed;
+- `{"characters": 5200}`: the first 5,200 characters (Unicode code points) of the first message are fixed, and what
+  follows in it is not.
+
+```json
+{"model": "qwen3:14b", "fixed_prompt": {"messages": 1},
+ "messages": [{"role": "system", "content": "You are the house assistant. ..."}, {"role": "user", "content": "Hello"}]}
+```
+
+Marked messages must be the `system` or `developer` messages the chat starts with, with a string as content. A mark on
+any other role, or one that covers more than there is, answers 400. The answer to a request does not depend on the mark,
+and the mark is not passed on to the runtime or to a remote server. Other routes do not read it. What a caller promises
+with it is in [security.md](security.md#the-fixed-prompt-on-disk).
+
 ## Models the engine cannot read
 
 A model the engine can't read or describe is left out of `/api/tags`, and a loaded one it can't describe out of

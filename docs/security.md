@@ -15,16 +15,20 @@ filter that takes out links and the runtime library's names.
 
 ## The fixed prompt on disk
 
-For the main model, and models with `prompt_on_disk`, the engine keeps the processed form of the setup that several chats
-share in `state_dir/slots/<model>`, in files starting with `_fixed-` ([how](configuration.md#the-fixed-prompt-on-disk)).
-Such a file holds the setup's tokens, so treat it like the setup text itself. The folder is open to the engine's account
-only (0700), and so are the files (0600).
+For a model with `prompt_on_disk` (off by default), the engine keeps the processed form of the text a program marks with
+`fixed_prompt` in `state_dir/slots/<model>`, in files starting with `_fixed-`
+([how](configuration.md#the-fixed-prompt-on-disk)). Such a file holds the text's tokens, so treat it like the text itself.
+The folder is open to the engine's account only (0700), and so are the files (0600), from before the first byte is written.
 
-Chats are not written: the runtime reads the fixed part alone before the slot is saved, no request reaches the slot until
-the file is written, and a file whose token count is not that of the fixed part is deleted. The engine cannot recognise
-chat text that a program puts into the system prompt itself, unless it repeats a message from one of the last 16 chats.
-If three chats carry the same private text in their system prompt, it counts as setup. Set `prompt_on_disk`
-to `false` for a model used that way.
+With the mark the caller promises that the marked text is the same for everybody and holds nothing private: no names, no
+documents, no memory of earlier chats. The engine cannot check that. It refuses a mark on a `user`, `assistant` or `tool`
+message, but private text that a program puts into a marked system message is saved. Put such text after the marked
+characters, or in a later system message that is not marked. Every program that can reach the API can set the mark, so
+switch `prompt_on_disk` on only when you trust all of them with this.
+
+Nothing else is written: the runtime reads the marked text alone before the slot is saved, no request reaches the slot
+until the file is written or given up, and a file whose token count is not that of the marked text is deleted. The files go
+when the setting is switched off, with the model, and [when the engine is uninstalled](install.md#uninstalling).
 
 Slot files saved through `/slots` are separate: they hold whole chats, and only the program that asks for them decides that.
 
