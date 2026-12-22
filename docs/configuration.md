@@ -23,6 +23,7 @@
 | `compact_tool_json` | `true` | Writes tool definitions into the prompt without spaces (fewer prompt tokens) |
 | `default_keep_alive` | `5m` | How long a model stays loaded after a request that names no `keep_alive`; `-1` keeps it loaded |
 | `load_timeout_seconds` | `600` | How long a model may take to load |
+| `main_model` | empty | A model the engine keeps loaded ([below](#the-main-model-and-idle-models)); empty for none |
 | `trainer_url` | empty | A controller that gets `/busy` and `/done` around GPU requests; empty for none |
 | `pull_rate_bytes` | `4000000` | Download cap for pulls in bytes per second; `0` for no cap |
 | `pull_keep_free_mb` | `2048` | A pull is refused (507) before it downloads anything when it would leave less than this free on the store's disk |
@@ -34,7 +35,7 @@
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
-| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
+| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
 | `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
@@ -147,6 +148,28 @@ The same is logged once at start and printed by `--check-config`. `bench/bench.p
 ([bench.md](bench.md)).
 
 RPC workers keep their own `threads` setting ([rpc.md](rpc.md#the-worker-side)).
+
+## The main model and idle models
+
+A loaded model goes to sleep (its runtime process stops) once it has been idle for its keep-alive time: the request's
+`keep_alive`, else `keep_alive` in the model's `model_settings` (such as `"30m"`, `"45s"`, `0` or `-1`), else
+`default_keep_alive`. It never goes to sleep while it is answering, and the next request for it loads it again.
+
+With `main_model` set, that model is kept warm:
+
+- it is loaded when the engine starts, and it does not use `default_keep_alive`: it stays until `keep_alive` in a request
+  or in its `model_settings` puts it to sleep;
+- it is only loaded this way when it fits beside what is already loaded, in `vram_budget_mb` and the free memory, and
+  no model is answering. Nothing is ever unloaded for it. A request for another model may unload it as usual, and it
+  comes back once there is room;
+- a request for another model stops a warm load that is still running;
+- after a crash, or a load that fails or hangs past `load_timeout_seconds`, it is tried again after 5 s, then 10, 20 and
+  so on up to 10 minutes. Five minutes of running puts the wait back to 5 s;
+- once it is unloaded (`keep_alive: 0`, a delete) or has gone to sleep, it stays that way until a request asks for it.
+
+The trainer controller (`trainer_url`) is not told about a warm load, so it never interrupts training; the load only
+happens when the card has the memory free. A model set to `rpc: always` is not kept warm. `/api/status` shows the state
+under `main_model` (`loaded`, `waiting` with the reason, or `asleep`).
 
 ## Load modes and load times
 

@@ -425,7 +425,7 @@ class CompatRoutes:
 
     def _openai_model(self, request: dict):
         model = self.engine.model(request.get("model"))
-        return model, self.engine.keep_alive(request)
+        return model, self.engine.keep_alive(request, model)
 
     def _with_local(self, model, request: dict, keep_alive, work):
         if not model.runnable:
@@ -436,7 +436,7 @@ class CompatRoutes:
     def _with_loaded(self, model, work):
         runner = self.engine.pool.borrow(model.name)
         if runner is None:
-            return self._with_local(model, {}, self.engine.keep_alive({}), lambda runner, load_seconds: work(runner))
+            return self._with_local(model, {}, self.engine.keep_alive({}, model), lambda runner, load_seconds: work(runner))
         try:
             return work(runner)
         finally:
@@ -634,7 +634,7 @@ class CompatRoutes:
             if action == "save":
                 check_room_for_slot_file(runner.plan.slot_dir, body["filename"])
             result.update(payload=runner_json(runner, f"/slots/{slot}?{urlencode({'action': action})}", body))
-        self._with_local(model, {}, self.engine.keep_alive({}), run)
+        self._with_local(model, {}, self.engine.keep_alive({}, model), run)
         self._send_json(200, result["payload"])
 
     def lora_adapters(self):
@@ -648,7 +648,7 @@ class CompatRoutes:
         if not isinstance(adapters, list):
             raise RelayError(400, "adapters must be a list of {id, scale} objects")
         result = {}
-        self._with_local(model, {}, self.engine.keep_alive({}), lambda runner, load_seconds: result.update(
+        self._with_local(model, {}, self.engine.keep_alive({}, model), lambda runner, load_seconds: result.update(
             payload=runner_json(runner, "/lora-adapters", adapters)))
         self._send_json(200, result["payload"])
 

@@ -24,6 +24,14 @@ ROOMY_RAM_MB = 64000
 LOCAL_SSD = Disk(SSD, "ext4", "/dev/nvme0n1p2")
 
 
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+
 def make_pool(tmp_path, launcher=None, disk=LOCAL_SSD, ram_mb=ROOMY_RAM_MB, lock_limit=loadmode.NO_LOCK_LIMIT, free_mb=12000,
               folder=PINNED, **settings):
     settings.setdefault("auto_ctx", False)
@@ -376,7 +384,7 @@ def test_the_load_test_route_and_the_state_routes(tmp_path):
         assert result["recorded"] and sorted(result["seconds"]) == sorted([MAPPED, DIRECT])
         http_json(f"{running.url}/api/generate", {"model": MODEL})
         status = http_json(f"{running.url}/api/status")
-        assert status["load_times"][MODEL]["last_load_seconds"] > 0
+        assert status["load_times"][MODEL]["last_load_seconds"] > 0 and status["main_model"] is None
         assert status["loaded"][0]["load_mode"] == {"mode": result["chosen"], "why": loadmode.REMEMBERED}
         assert error_of(lambda: http_json(f"{running.url}/api/load-test", {}))[0] == 400
     finally:

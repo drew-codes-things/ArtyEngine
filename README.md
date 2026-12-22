@@ -69,8 +69,9 @@ is published as release `runtime-b12110`.
   and unloads the least recently used idle models until it fits `vram_budget_mb` and the card's free memory.
   A model loaded on the CPU (`num_gpu: 0`) needs none of it, so it never unloads or waits for another model.
   `keep_alive` says how long a model stays loaded.
-- **Load times.** A load test the owner starts times the runtime's load modes and remembers the fastest per model file
-  and disk ([docs/configuration.md](docs/configuration.md#load-modes-and-load-times)).
+- **Warm main model and load times.** `main_model` is loaded at start and brought back after a crash, without ever
+  unloading another model for it. A load test the owner starts times the runtime's load modes and remembers the fastest
+  per model file and disk ([docs/configuration.md](docs/configuration.md#load-modes-and-load-times)).
 - **Hugging Face pulls.** `hf.co/<owner>/<repo>:<quant>` picks the matching GGUF (and a vision projector when the
   repository has one, F16 first), checks its sha256, resumes partial downloads and keeps to a bandwidth cap. Short names listed
   in the config's `short_names_file` are pulled from the Hugging Face file it names for them and keep the short name. Pulled models go into the engine's own store. Hugging Face is the only

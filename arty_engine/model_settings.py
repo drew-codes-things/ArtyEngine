@@ -1,5 +1,6 @@
 import math
 
+from .durations import parse_keep_alive
 from .store import ModelNotFound, parse_name
 
 RPC_AUTO, RPC_ALWAYS, RPC_NEVER = "auto", "always", "never"
@@ -15,6 +16,7 @@ KV_CACHE_TYPES = ("f32", "f16", "bf16", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0"
 NUMA_MODES = ("distribute", "isolate", "numactl")
 WITH_WORKERS = "with_workers"
 RUNTIME_CHOICE = "runtime"
+IDLE_SETTING = "keep_alive"
 LIST_SEPARATOR = ","
 
 
@@ -110,7 +112,14 @@ RUN_CHECKS = {
     "rope_freq_base": positive_number, "rope_freq_scale": positive_number, "yarn_orig_ctx": whole(0), "lora": adapters,
 }
 RPC_CHECKS = {"rpc": one_of(RPC_MODES), "rpc_workers": plain_texts, "rpc_when_down": one_of(WHEN_WORKERS_DOWN)}
-CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name}
+def idle_time(value, name: str):
+    if value == "" or not isinstance(value, (str, int, float)):
+        raise ValueError(f"{name} must be a duration like 10m, 30s or -1")
+    parse_keep_alive(value, value)
+    return value
+
+
+CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name, IDLE_SETTING: idle_time}
 LARGEST_CONTEXT = 2 ** 31 - 1
 
 

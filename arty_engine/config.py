@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .aliases import alias_targets
 from .model_settings import RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings
-from .remote import check_remote_models
+from .remote import check_remote_models, is_remote_name
 from .rpc import RpcWorker, parse_workers
 from .store import parse_name
 
@@ -89,9 +89,11 @@ class Config:
     model_aliases: dict = field(default_factory=dict)
     short_names_file: str = ""
     restricted_words: list = field(default_factory=list)
+    main_model: str = ""
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
+        check_main_model(self.main_model)
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)
@@ -143,7 +145,7 @@ class Config:
 
     def named_models(self) -> set[str]:
         named = [*self.model_settings, *self.speculative, *self.extra_args, *self.internal_models, *self.thinking_leakers,
-                 *self.model_aliases, *self.alias_targets().values()]
+                 *self.model_aliases, *self.alias_targets().values(), self.main_model]
         named += [settings.get("draft", "") for settings in self.speculative.values() if isinstance(settings, dict)]
         return {display for display in (display_or_empty(name) for name in named) if display}
 
@@ -188,6 +190,11 @@ SINGLE_WORD = re.compile(r"[a-z0-9][a-z0-9-]*", re.I)
 
 def is_single_word(word) -> bool:
     return isinstance(word, str) and bool(SINGLE_WORD.fullmatch(word))
+
+
+def check_main_model(name) -> None:
+    if not isinstance(name, str) or (name and (is_remote_name(name) or not display_or_empty(name))):
+        raise ValueError("main_model must be the name of an installed model, or empty for none")
 
 
 def check_gpu_settings(backend, runtimes) -> None:

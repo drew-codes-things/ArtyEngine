@@ -32,6 +32,7 @@ from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
+from .warm import WarmKeeper
 
 log = logging.getLogger("arty-engine")
 
@@ -109,6 +110,7 @@ class Engine:
         self.replies_with_leaks: Counter[str] = Counter()
         self.internal_names = {parse_name(name).display for name in config.internal_models}
         self.remotes = remote.Remotes(config.remote_models)
+        self.warm = WarmKeeper(self.pool, self.store)
 
     def report_leak_signs(self, model_name: str, splitter: translate.LeakSplitter | None) -> None:
         if splitter is None:
@@ -251,7 +253,8 @@ class Engine:
     def settings_naming(self, old: str) -> list[str]:
         settings = {"model_settings": list(self.config.model_settings), "speculative": list(self.config.speculative),
                     "extra_args": list(self.config.extra_args), "internal_models": list(self.config.internal_models),
-                    "thinking_leakers": list(self.config.thinking_leakers)}
+                    "thinking_leakers": list(self.config.thinking_leakers),
+                    "main_model": list(filter(None, [self.config.main_model]))}
         drafts = [f"speculative.{model}.draft: {values.get('draft')}" for model, values in self.config.speculative.items()
                   if isinstance(values, dict) and names_model(values.get("draft"), old)]
         return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] + drafts
@@ -278,9 +281,12 @@ class Engine:
             raise ApiError(501, model.unrunnable_reason)
         return model
 
-    def keep_alive(self, request: dict) -> float | None:
+    def keep_alive(self, request: dict, model) -> float | None:
+        asked = request.get("keep_alive")
+        if asked is None or asked == "":
+            asked = self.pool.idle_setting(model.name)
         try:
-            return parse_keep_alive(request.get("keep_alive"), self.config.default_keep_alive)
+            return parse_keep_alive(asked, self.config.default_keep_alive)
         except ValueError as error:
             raise ApiError(400, str(error)) from error
 
@@ -652,7 +658,7 @@ def make_handler(engine: Engine):
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
                                   "processor": {**engine.pool.processor.describe(), **choose_threads(engine.pool.processor).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
-                                  "load_times": engine.pool.records.describe()})
+                                  "load_times": engine.pool.records.describe(), "main_model": engine.warm.status()})
 
         def show(self):
             request = self._body()
@@ -748,7 +754,7 @@ def make_handler(engine: Engine):
                     self._send_json(200, {"status": "success"})
             finally:
                 engine.pull_lock.release()
-            engine.pool.unload(made)
+            engine.pool.unload(made, rest=False)
             log.info("made %s from %s", made, request.get("from") or "a recipe")
 
         def copy(self):
@@ -764,7 +770,7 @@ def make_handler(engine: Engine):
                 made = recipes.copy(engine.store, engine.resolved_name(request.get("source")), destination, engine.keep_free_bytes)
             except ModelNotFound as error:
                 raise ApiError(404, f"model '{request.get('source')}' not found") from error
-            engine.pool.unload(made)
+            engine.pool.unload(made, rest=False)
             self._send_json(200, {"status": "success"})
 
         def _blob_body(self):
@@ -812,7 +818,7 @@ def make_handler(engine: Engine):
         def chat(self):
             request = self._body()
             model = engine.model(request.get("model"))
-            keep_alive = engine.keep_alive(request)
+            keep_alive = engine.keep_alive(request, model)
             if request.get("_debug_render_only"):
                 self._render_only(request, model, keep_alive)
                 return
@@ -849,7 +855,7 @@ def make_handler(engine: Engine):
         def generate(self):
             request = self._body()
             model = engine.model(request.get("model"))
-            keep_alive = engine.keep_alive(request)
+            keep_alive = engine.keep_alive(request, model)
             if not request.get("prompt") and self._load_or_unload_checked(request, model, keep_alive, generate=True):
                 return
             if request.get("template"):
@@ -975,7 +981,7 @@ def make_handler(engine: Engine):
             model = engine.runnable_model(request.get("model"))
             if not model.is_embedding:
                 raise ApiError(400, f'"{model.name}" does not support embeddings')
-            keep_alive = engine.keep_alive(request)
+            keep_alive = engine.keep_alive(request, model)
             result = {}
 
             def run(runner: Runner, load_seconds: float):
@@ -1081,7 +1087,7 @@ def make_handler(engine: Engine):
         def _follow_pull(self, name: str, replaced: bool) -> None:
             display = parse_name(name).display
             if replaced:
-                engine.pool.unload(display)
+                engine.pool.unload(display, rest=False)
                 return
             if engine.pool.holds(display):
                 engine.refresh_loaded_record(display)
@@ -1180,6 +1186,7 @@ def serve(config: Config) -> None:
     backend = resolve_backend(config)
     engine = Engine(config, backend=backend)
     engine.pool.start_reaper()
+    engine.warm.start()
     engine.remotes.start_checks()
     host, port = config.listen.rsplit(":", 1)
     server = ThreadingHTTPServer((host, int(port)), make_handler(engine))

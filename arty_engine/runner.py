@@ -27,7 +27,7 @@ from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime,
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (FAIL, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
+from .model_settings import (FAIL, IDLE_SETTING, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
                              run_arguments, run_settings)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .runtime import SERVER, binary_in, locate_binary
@@ -54,7 +54,8 @@ DEATH_WAIT_SECONDS = 3.0
 DEATH_POLL_SECONDS = 0.1
 LOAD_TIMES_FILE = "load_times.json"
 FIRST_ANSWER_TIMEOUT_SECONDS = 120
-TEST = "test"
+WARM, TEST = "warm", "test"
+LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
 
@@ -254,6 +255,7 @@ class Runner:
     key_file: Path | None = None
     cpu_library: str = ""
     abandoned: bool = False
+    rests: bool = True
 
     @property
     def name(self) -> str:
@@ -364,6 +366,7 @@ class RunnerPool:
         warn_about_unknown_names(self.leaker_names, store, "thinking_leakers")
         warn_about_unknown_names({parse_name(name).display for name in config.model_settings}, store, "model_settings")
         warn_about_context_settings(config, store)
+        warn_about_unknown_names({parse_name(config.main_model).display} if config.main_model else set(), store, "main_model")
         self.launcher = launcher
         self.memory = memory or partial(gpu.card_memory, self.backend.name)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.name))
@@ -376,6 +379,8 @@ class RunnerPool:
         self.load_lock = threading.RLock()
         self.test_lock = threading.Lock()
         self.waiting: Counter[str] = Counter()
+        self.crashes: Counter[str] = Counter()
+        self.rested: set[str] = set()
         self.evictions = 0
         self.closing = False
         self.disks = disks
@@ -678,6 +683,7 @@ class RunnerPool:
                 with self.state:
                     runner.in_flight = 1
                     self.runners[model.name] = runner
+                    self.rested.discard(model.name)
                 return runner, runner.load_seconds
 
     def _load_and_record(self, plan: LaunchPlan, load) -> Runner:
@@ -687,6 +693,62 @@ class RunnerPool:
         used = replace(runner.plan.load_choice, mode=runner.plan.run.get("load_mode", ""))
         self.records.note_load(runner.name, runner.load_seconds, swap_seconds, used)
         return runner
+
+    def main_model(self) -> str:
+        configured = self.config.main_model
+        return parse_name(self.resolve_name(parse_name(configured).display)).display if configured else ""
+
+    def idle_setting(self, name: str):
+        configured = self.config.settings_for(name, self.resolve_name).get(IDLE_SETTING)
+        if configured is not None:
+            return configured
+        return -1 if name == self.main_model() else None
+
+    def is_rested(self, name: str) -> bool:
+        with self.state:
+            return name in self.rested
+
+    def warm_load(self, model: Model) -> str:
+        if not self.load_lock.acquire(blocking=False):
+            return BUSY
+        try:
+            with self.state:
+                if any(runner.in_flight for runner in self.runners.values()):
+                    return BUSY
+            if self.holds(model.name):
+                return LOADED
+            if not model.runnable:
+                raise LoadError(model.unrunnable_reason)
+            plan = self.plan(model, None)
+            if plan.uses_named_runtime:
+                plan.runtime = self._installed_runtime(plan)
+            self._retire(model.name)
+            if not self._fits_without_unloading(plan):
+                return NO_ROOM
+            runner = self._load_and_record(plan, partial(self._load_as_planned, purpose=WARM))
+            keep_alive = parse_keep_alive(self.idle_setting(model.name), self.config.default_keep_alive)
+            with self.state:
+                unwanted = self.closing or model.name in self.rested
+                if not unwanted:
+                    self.runners[model.name] = runner
+                    self._settle_expiry(runner, keep_alive)
+            if unwanted:
+                self._stop(runner)
+            return LOADED
+        finally:
+            self.load_lock.release()
+
+    def _fits_without_unloading(self, plan: LaunchPlan) -> bool:
+        if plan.rpc_mode == RPC_ALWAYS and self.health.workers:
+            return False
+        estimate = self.estimate_mb(plan)
+        if estimate == 0:
+            ram = self.ram()
+            return ram is None or self.full_estimate_mb(plan) <= ram
+        with self.state:
+            loaded_mb = sum(runner.estimate_mb for runner in self.runners.values())
+        card = self.memory()
+        return loaded_mb + estimate <= self.config.vram_budget_mb and (card is None or card.free_mb >= estimate)
 
     def time_load_modes(self, model: Model) -> dict:
         if not self.test_lock.acquire(blocking=False):
@@ -801,11 +863,12 @@ class RunnerPool:
             log.warning("%s; loading %s on this machine instead", error, plan.model.name)
         return self._load_as_planned(plan)
 
-    def _load_as_planned(self, plan: LaunchPlan) -> Runner:
+    def _load_as_planned(self, plan: LaunchPlan, purpose: str = "") -> Runner:
         estimate = self.estimate_mb(plan)
-        self._make_room(estimate, plan.model.name)
+        if not purpose:
+            self._make_room(estimate, plan.model.name)
         plan = replace(plan, thread_choice=self._thread_choice(plan))
-        return self._launch(replace(plan, load_choice=self._load_choice(plan)), estimate)
+        return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
         return threads_for_load(self.processor, plan.run, plan.extra_args, plan.runtime.runner_binary,
@@ -879,6 +942,7 @@ class RunnerPool:
             runner.stopping = True
             if self.runners.get(runner.name) is runner:
                 del self.runners[runner.name]
+                self.crashes[runner.name] += 1
         log.warning("the model runner for %s died with %s while answering a request", runner.name, runner.process.returncode)
         return True
 
@@ -903,6 +967,8 @@ class RunnerPool:
                 runner.expires_at = None
                 runner.expires_wall = None
                 runner.unload_requested = False
+                runner.rests = True
+                self.rested.discard(plan.model.name)
                 return runner
         return None
 
@@ -975,8 +1041,10 @@ class RunnerPool:
             if runner and runner.plan.model.load_digest == model.load_digest:
                 runner.plan.model = model
 
-    def unload(self, name: str) -> bool:
+    def unload(self, name: str, rest: bool = True) -> bool:
         with self.state:
+            if rest:
+                self.rested.add(name)
             runner = self.runners.get(name)
             for loading in self.loading.values():
                 if loading.name != name:
@@ -985,13 +1053,15 @@ class RunnerPool:
                     loading.abandoned = True
                 else:
                     loading.unload_requested = True
+                    loading.rests = rest
         if not runner:
             return False
-        self.unload_runner(runner)
+        self.unload_runner(runner, rest)
         return True
 
-    def unload_runner(self, runner: Runner) -> None:
+    def unload_runner(self, runner: Runner, rest: bool = True) -> None:
         with self.state:
+            runner.rests = rest and runner.rests
             if runner.in_flight:
                 runner.expires_at = time.monotonic()
                 runner.expires_wall = time.time()
@@ -1001,6 +1071,8 @@ class RunnerPool:
             runner.unload_requested = True
             if self.runners.get(runner.name) is runner:
                 del self.runners[runner.name]
+                if runner.rests:
+                    self.rested.add(runner.name)
             self.state.notify_all()
         self._stop(runner)
 
@@ -1014,6 +1086,8 @@ class RunnerPool:
                 self.state.wait(timeout=1)
             if runner.in_flight and runner.alive:
                 raise LoadError(f"{name} is still answering another request with different settings; try again when it is done")
+            if runner.process.poll() is not None:
+                self.crashes[name] += 1
             runner.stopping = True
             if self.runners.get(name) is runner:
                 del self.runners[name]
@@ -1116,7 +1190,7 @@ class RunnerPool:
         if not purpose:
             return
         with self.state:
-            wanted = any(self.waiting.values())
+            wanted = any(count and (purpose == TEST or name != runner.name) for name, count in self.waiting.items())
         if wanted:
             raise LoadAborted(f"a request needed the engine while {runner.name} was loading")
 
@@ -1222,6 +1296,8 @@ class RunnerPool:
                 runner.stopping = True
                 if self.runners.get(runner.name) is runner:
                     del self.runners[runner.name]
+            self.rested.update(runner.name for runner in expired if runner.rests and runner not in dead)
+            self.crashes.update(runner.name for runner in dead)
         for runner in dead:
             on_workers = f" (it used rpc worker {', '.join(worker.label for worker in runner.plan.workers)})" if runner.plan.workers else ""
             log.warning("the model runner for %s died with %s%s; the next request loads it again", runner.name,
