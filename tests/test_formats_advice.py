@@ -63,7 +63,9 @@ def test_the_engine_advises_a_file_for_this_card_and_lists_every_file(engine_for
     assert answer["smaller"]["format"] == "Q4_K_M" and answer["better"] is None
     files = by_file(answer)
     assert len(files) == 5
-    assert "compute capability 8.6" in files["model-mxfp4.gguf"]["not_recommended_because"]
+    assert files["model-mxfp4.gguf"]["recommendable"]
+    assert "without the FP4 speed-up" in files["model-mxfp4.gguf"]["speed"]
+    assert "compute capability 8.6" in files["model-mxfp4.gguf"]["speed"]
     assert files["model-F16.gguf"]["parts"] == 2 and files["model-F16.gguf"]["size_mb"] == 15000
     assert "split into 2 files" in files["model-F16.gguf"]["not_recommended_because"]
     assert files["model-special.gguf"]["format"] is None and not files["model-special.gguf"]["recommendable"]
@@ -82,7 +84,9 @@ def test_fp4_needs_the_cards_and_the_runtime_build(engine_for, monkeypatch, tmp_
     engine.engine.pool.backend = type(backend)(backend.name, backend.reason, binary, backend.library_path)
     assert runtime_release_name(binary) == (release if release != "own-build" else "external")
     answer = advice(engine)
-    assert (answer["recommended"] is not None) is native
+    speed = answer["recommended"]["speed"]
+    assert (speed == "expected: uses the card's FP4 instructions") is native
+    assert ("without the FP4 speed-up" in speed) is not native
 
 
 def test_an_installed_file_of_the_model_gives_the_context_cost_and_the_measured_speed(engine_for, tmp_path):

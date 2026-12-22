@@ -142,8 +142,6 @@ def refusal(offer: Offer, hardware: Hardware) -> str:
         return offer.problem
     if offer.known is None:
         return "the engine does not know this format, so it is never recommended"
-    if hardware.kind == CARD and offer.name in NATIVE_FP4_FORMATS and not hardware.native_fp4:
-        return f"FP4 is not recommended here: {hardware.no_fp4_reason}"
     if hardware.kind == CARD and offer.name in NO_CUDA_KERNEL_FORMATS and hardware.backend in CUDA_KERNEL_BACKENDS:
         return "the runtime has no card kernel for this ternary format, so it would run on the processor"
     return ""
@@ -174,9 +172,10 @@ def speed_words(offer: Offer, hardware: Hardware) -> str:
             return "expected slow: the card has no fast path for this format"
         if fit(offer, hardware) == PARTLY:
             return "expected much slower than a file that fits: part of it runs on the processor"
-        if offer.name in NATIVE_FP4_FORMATS:
+        if offer.name in NATIVE_FP4_FORMATS and hardware.native_fp4:
             return "expected: uses the card's FP4 instructions"
-        return "expected: the runtime has a card kernel for this format"
+        missed = f", without the FP4 speed-up: {hardware.no_fp4_reason}" if offer.name in NATIVE_FP4_FORMATS else ""
+        return f"expected: the runtime has a card kernel for this format{missed}"
     if not hardware.features:
         return "unknown: the processor's instructions could not be read"
     if is_fast(offer, hardware):

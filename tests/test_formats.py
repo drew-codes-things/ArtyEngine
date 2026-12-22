@@ -1,7 +1,8 @@
 import pytest
 
 from arty_engine.formats import (CARD, FITS, PARTLY, PROCESSOR, TOO_BIG, UNKNOWN_FIT, FORMATS, Hardware, Offer, alternatives,
-                                 fit, format_token, quality_words, ranked_loss, recommend, refusal)
+                                 fit, format_token, quality_words, ranked_loss, recommend, refusal,
+                                 speed_words)
 from arty_engine.processor import DOTPROD
 from arty_engine.store import FILE_TYPE_NAMES
 
@@ -53,15 +54,18 @@ def test_the_context_and_the_rest_of_the_load_count_against_the_room():
 
 
 @pytest.mark.parametrize("name", ["MXFP4", "NVFP4"])
-def test_fp4_is_never_recommended_on_a_card_without_it(name):
+def test_fp4_runs_on_a_card_without_it_and_only_lacks_the_speed_up(name):
     found = offers(name, "Q2_K")
-    assert chosen(found, card()) == "Q2_K"
-    assert "no FP4 here" in refusal(found[0], card())
-    assert recommend(offers(name), card())[0] is None
+    assert refusal(found[0], card()) == ""
+    assert chosen(found, card()) == name
+    words = speed_words(found[0], card())
+    assert words.startswith("expected: the runtime has a card kernel") and "without the FP4 speed-up: no FP4 here" in words
 
 
-def test_fp4_is_recommendable_on_a_card_that_has_it():
-    assert chosen(offers("MXFP4"), card(native=True)) == "MXFP4"
+def test_fp4_gets_the_speed_up_on_a_card_that_has_it():
+    found = offers("MXFP4")
+    assert chosen(found, card(native=True)) == "MXFP4"
+    assert speed_words(found[0], card(native=True)) == "expected: uses the card's FP4 instructions"
 
 
 def test_a_ternary_file_is_left_for_the_processor_on_a_cuda_card():
