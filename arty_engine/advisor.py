@@ -184,6 +184,17 @@ def doubt_reason(offer: Offer, main: Offer | None, repo_name: str) -> str:
             "whether this is a helper file")
 
 
+def most_weights_beside(offer: Offer, offers: list) -> float:
+    own = name_words(offer.file)
+
+    def weights(other):
+        others = name_words(other.file)
+        may_be_one_model = own <= others or others <= own
+        return weights_of(other, REFERENCE_FEWEST_BITS if may_be_one_model else 0.0)
+
+    return max((weights(other) for other in offers if other.size_mb is not None), default=0)
+
+
 def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool) -> str:
     if offer.known and offer.size_mb is not None and weights_of(offer) < HELPER_SHARE_OF_WEIGHTS * most_weights:
         return (f"it holds about {weights_of(offer) / most_weights:.0%} as many weights as the largest model file listed, so it "
@@ -194,12 +205,11 @@ def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool)
 
 
 def marked_helpers(offers: list, split_mb: dict, repo_name: str) -> list:
-    most_weights = max((weights_of(offer, REFERENCE_FEWEST_BITS) for offer in offers if offer.size_mb is not None), default=0)
     some_names_are_plain = any(not pull.HELPER_NAME.search(offer.file) for offer in offers)
     main = unjudged_main(offers, split_mb, some_names_are_plain)
     marked = []
     for offer in offers:
-        reason = helper_reason(offer, most_weights, some_names_are_plain) or doubt_reason(offer, main, repo_name)
+        reason = helper_reason(offer, most_weights_beside(offer, offers), some_names_are_plain) or doubt_reason(offer, main, repo_name)
         marked.append(replace(offer, problem=reason, helper=True) if reason else offer)
     return marked
 

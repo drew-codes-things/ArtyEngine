@@ -344,6 +344,22 @@ def test_the_heaviest_file_that_can_not_be_judged_is_taken_for_the_model(engine_
     assert reason.startswith("big.gguf looks like the model")
 
 
+def test_a_small_model_is_a_helper_beside_a_low_bit_file_of_a_larger_one(engine_for):
+    answer = advice(engine_for([sibling("X-8B-Q1_0.gguf", 1100), sibling("X-1.7B-Q8_0.gguf", 1750)]))
+    assert answer["recommended"]["file"] == "X-8B-Q1_0.gguf"
+    assert "holds about" in by_file(answer)["X-1.7B-Q8_0.gguf"]["not_recommended_because"]
+
+
+@pytest.mark.parametrize("low, high", [("X-IQ1_S.gguf", "X-Q8_0.gguf"), ("X-UD-IQ1_S.gguf", "X-Q8_0-imat.gguf"),
+                                       ("owner_X-IQ1_S.gguf", "X-Q8_0.gguf"), ("X-IQ1_S.gguf", "owner_X-Q8_0.gguf")])
+def test_a_low_bit_file_of_a_small_model_does_not_make_its_other_quants_helpers(low, high):
+    assert usable_in([sibling(low, 300), sibling(high, 507)]) == [low, high]
+
+
+def test_a_low_bit_format_counts_as_four_bits_when_the_names_do_not_tell_two_models_apart():
+    assert usable_in([sibling("X-Q4_K_M.gguf", 4700), sibling("tiny-X-Q8_0.gguf", 2700)]) == ["X-Q4_K_M.gguf"]
+
+
 UNSIZED = [None, 0, 10 ** 18]
 
 
