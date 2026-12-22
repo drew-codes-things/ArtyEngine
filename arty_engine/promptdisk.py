@@ -38,10 +38,9 @@ SHORTEST_FIXED_TOKENS = 1024
 SLOT = 0
 TICK_SECONDS = 5.0
 QUIET_SECONDS = 60.0
-RETRY_SECONDS = 600.0
 CALL_TIMEOUT_SECONDS = 30
 READ_TIMEOUT_SECONDS = 300
-SAVE_TIMEOUT_SECONDS = 30
+SAVE_TIMEOUT_SECONDS = 10
 ERASE_TIMEOUT_SECONDS = 2
 SHORTEST_RESTORE_LIMIT_SECONDS = 2.0
 LONGEST_RESTORE_LIMIT_SECONDS = 10.0
@@ -210,6 +209,11 @@ class PromptFiles:
             for path in self._found(f"{self.folder_name(model)}/{FILE_PREFIX}*"):
                 path.unlink(missing_ok=True)
 
+    def remove_partials(self) -> None:
+        with self.lock:
+            for path in self._found(f"*/{FILE_PREFIX}*{PARTIAL_SUFFIX}"):
+                path.unlink(missing_ok=True)
+
     def sweep(self, is_wanted) -> None:
         with self.lock:
             kept = {self.path(record, suffix) for record in self.records() if self._is_whole(record) and is_wanted(record)
@@ -272,13 +276,15 @@ class PromptWork:
             response = connection.getresponse()
             raw = response.read()
         except (OSError, http.client.HTTPException) as error:
-            if self.cancelled and not self.writing:
+            if self.runner.stopping or (self.cancelled and not self.writing):
                 raise Interrupted from error
             raise
         finally:
             with self.lock:
                 self.socket = None
             connection.close()
+        if self.runner.stopping:
+            raise Interrupted
         return answer_in(response.status, raw)
 
 
@@ -299,6 +305,10 @@ class Setup:
     launch: str
     messages: list
     fields: dict
+
+    @property
+    def identity(self) -> tuple[str, str]:
+        return self.launch, sha256_of(json.dumps(self.messages))
 
     def followed_by(self, probe: str) -> list[dict]:
         last = self.messages[-1]
@@ -352,13 +362,12 @@ def common_tokens(first: list, second: list) -> list:
 
 
 class PromptKeeper:
-    def __init__(self, pool, root: Path, folder_name, clock=time.monotonic):
+    def __init__(self, pool, root: Path, folder_name):
         self.pool = pool
-        self.clock = clock
         self.files = PromptFiles(root, folder_name, pool.config.prompt_disk_mb * MIB)
         self.keep_free_bytes = pool.config.pull_keep_free_mb * MIB
         self.waiting: dict[str, Setup] = {}
-        self.next_try: dict[str, float] = {}
+        self.failed: set[tuple[str, str]] = set()
         self.problems: dict[str, str] = {}
 
     def start(self) -> None:
@@ -442,11 +451,14 @@ class PromptKeeper:
     def note_setup(self, runner, messages: list[dict] | None, body: dict) -> None:
         if not messages or not self.pool.wants_prompt(runner):
             return
-        self.waiting[runner.name] = Setup(runner.prompt_launch, messages, {name: body[name] for name in SETUP_FIELDS if name in body})
+        setup = Setup(runner.prompt_launch, messages, {name: body[name] for name in SETUP_FIELDS if name in body})
+        if setup.identity not in self.failed:
+            self.waiting[runner.name] = setup
 
     def tick(self) -> None:
+        self.files.remove_partials()
         for runner in self.pool.loaded():
-            if runner.name in self.waiting and self.clock() >= self.next_try.get(runner.name, 0.0):
+            if runner.name in self.waiting:
                 self._keep(runner)
 
     def _keep(self, runner) -> None:
@@ -461,9 +473,9 @@ class PromptKeeper:
         except Interrupted:
             self.waiting.setdefault(runner.name, setup)
         except CALL_FAILURES as error:
-            self.waiting.setdefault(runner.name, setup)
-            self.next_try[runner.name] = self.clock() + RETRY_SECONDS
-            self._note_problem(runner.name, f"nothing was saved: {error}")
+            self.failed.add(setup.identity)
+            self._note_problem(runner.name, "nothing was saved, and it is not tried again until the marked text, the model or its "
+                                            f"settings change: {error}")
         finally:
             self.pool.end_prompt_work(runner, work)
 
@@ -531,8 +543,11 @@ class PromptKeeper:
             raise Interrupted
         try:
             answer = work.post(f"/slots/{SLOT}?action=save", {"filename": file_name}, SAVE_TIMEOUT_SECONDS)
-        except (OSError, http.client.HTTPException):
-            self.pool.unload_runner(runner, rest=False)
+        except (OSError, http.client.HTTPException) as error:
+            if not self.pool.answers(runner):
+                self.pool.unload_runner(runner, rest=False)
+            if isinstance(error, TimeoutError):
+                raise PromptProblem(f"writing it took longer than {SAVE_TIMEOUT_SECONDS} s") from error
             raise
         finally:
             self.pool.end_prompt_work(runner, work)

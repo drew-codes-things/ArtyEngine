@@ -1343,6 +1343,15 @@ class RunnerPool:
             names = ", ".join(f"{worker.label} ({worker.address})" for worker in unconfirmed)
             raise WorkersDown(f"the model runner for {runner.name} exited while loading, and rpc worker {names} did not answer")
 
+    @staticmethod
+    def answers(runner: Runner) -> bool:
+        try:
+            request = urllib.request.Request(f"{runner.base_url}/health", headers=runner.headers)
+            with urllib.request.urlopen(request, timeout=HEALTH_TIMEOUT_SECONDS) as response:
+                return response.status == 200
+        except (urllib.error.URLError, OSError):
+            return False
+
     def _wait_until_ready(self, runner: Runner, log_path: Path) -> None:
         deadline = time.monotonic() + self.config.load_timeout_seconds
         next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
@@ -1360,13 +1369,8 @@ class RunnerPool:
             if runner.plan.workers and time.monotonic() >= next_worker_check:
                 self._check_workers_while_loading(runner)
                 next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
-            try:
-                request = urllib.request.Request(f"{runner.base_url}/health", headers=runner.headers)
-                with urllib.request.urlopen(request, timeout=HEALTH_TIMEOUT_SECONDS) as response:
-                    if response.status == 200:
-                        return
-            except (urllib.error.URLError, OSError):
-                pass
+            if self.answers(runner):
+                return
             time.sleep(HEALTH_POLL_SECONDS)
         raise LoadError(f"{runner.name} did not finish loading within {self.config.load_timeout_seconds}s")
 

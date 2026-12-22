@@ -422,16 +422,88 @@ def test_a_state_with_more_than_the_fixed_part_is_thrown_away(machine):
     assert machine.files() == [] and "nothing was saved" in engine.pool.prompts.describe()["problems"][MODEL]
 
 
-def test_a_runtime_that_hangs_while_writing_is_stopped(machine, monkeypatch):
+def save_too_slowly(machine: Machine, monkeypatch) -> Held:
     monkeypatch.setattr(promptdisk, "SAVE_TIMEOUT_SECONDS", 0.3)
-    engine = machine.start()
-    ask(engine, QUESTIONS[0])
     held = Held(machine.runtime.save)
     machine.runtime.overrides["save"] = held
+    return held
+
+
+def ask_and_tick(engine: Engine, **options) -> None:
+    ask(engine, "One more question", **options)
     engine.pool.prompts.tick()
-    assert engine.pool.loaded() == [] and machine.files() == [] and engine.pool.prompts.describe()["problems"][MODEL]
-    ask(engine, "Is there a fresh one?")
+
+
+def test_a_slow_save_leaves_a_runtime_that_still_answers_alone_and_is_not_tried_again(machine, monkeypatch):
+    monkeypatch.setattr(promptdisk, "RETRY_SECONDS", 0.0, raising=False)
+    engine = machine.start()
+    held = save_too_slowly(machine, monkeypatch)
+    ask_and_tick(engine)
+    ask_and_tick(engine)
+    engine.pool.unload(MODEL)
+    ask_and_tick(engine)
+    assert machine.runtime.calls.count("launch") == 2 and machine.runtime.calls.count("save") == 1 and machine.files() == []
+    problem = engine.pool.prompts.describe()["problems"][MODEL]
+    assert "longer than 0.3 s" in problem and "not tried again until the marked text, the model or its settings change" in problem
     held.go_on.set()
+    del machine.runtime.overrides["save"]
+    ask_and_tick(engine, setup=SETUP.replace("house", "new"))
+    assert machine.runtime.calls.count("save") == 2 and len(machine.files()) == 2
+    assert engine.pool.prompts.describe()["problems"] == {}
+
+
+def test_a_request_waits_for_a_slow_save_no_longer_than_the_limit(machine, monkeypatch):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0])
+    held = save_too_slowly(machine, monkeypatch)
+    saving = in_background(engine.pool.prompts.tick)
+    assert held.reached.wait(10)
+    started = time.monotonic()
+    ask(engine, "Can I get an answer now?")
+    assert time.monotonic() - started < 5 and machine.runtime.calls.count("launch") == 1
+    held.go_on.set()
+    saving.join(10)
+
+
+def test_a_file_the_runtime_writes_after_the_limit_is_removed(machine, monkeypatch):
+    engine = machine.start()
+    held = save_too_slowly(machine, monkeypatch)
+    ask_and_tick(engine)
+    held.go_on.set()
+    while not machine.files():
+        time.sleep(0.01)
+    engine.pool.prompts.tick()
+    assert machine.files() == []
+
+
+def test_a_runtime_that_no_longer_answers_after_a_slow_save_is_stopped_and_may_be_warmed_again(machine, monkeypatch):
+    engine = machine.start()
+    held = save_too_slowly(machine, monkeypatch)
+    ask(engine, QUESTIONS[0])
+    machine.runtime.launcher.launched[-1].server.loading = True
+    engine.pool.prompts.tick()
+    assert engine.pool.loaded() == [] and not engine.pool.is_rested(MODEL) and machine.files() == []
+    assert ask(engine, "Is there a fresh one?")
+    held.go_on.set()
+
+
+def test_an_unload_is_not_remembered_as_a_failed_save(machine):
+    engine = machine.start()
+    held = Held(machine.runtime.read)
+    machine.runtime.overrides["read"] = held
+    ask(engine, QUESTIONS[0])
+    saving = in_background(engine.pool.prompts.tick)
+    assert held.reached.wait(10)
+    unloading = in_background(lambda: engine.pool.unload(MODEL))
+    while engine.pool.loaded():
+        time.sleep(0.01)
+    held.answer = lambda body: {"error": "stopping", "status": 503}
+    held.go_on.set()
+    saving.join(10)
+    unloading.join(10)
+    del machine.runtime.overrides["read"]
+    ask_and_tick(engine)
+    assert len(machine.files()) == 2
 
 
 def test_an_unload_in_the_middle_leaves_nothing(machine):
@@ -449,7 +521,8 @@ def test_an_unload_in_the_middle_leaves_nothing(machine):
     assert machine.files() == []
 
 
-def test_a_full_disk_leaves_nothing_and_is_not_tried_again_at_once(machine):
+def test_a_full_disk_leaves_nothing_and_is_not_tried_again(machine, monkeypatch):
+    monkeypatch.setattr(promptdisk, "RETRY_SECONDS", 0.0, raising=False)
     engine = machine.start()
     ask(engine, QUESTIONS[0])
 
@@ -458,7 +531,7 @@ def test_a_full_disk_leaves_nothing_and_is_not_tried_again_at_once(machine):
         return {"error": "no space left", "status": 500}
     machine.runtime.overrides["save"] = fill_up
     engine.pool.prompts.tick()
-    engine.pool.prompts.tick()
+    ask_and_tick(engine)
     assert machine.files() == [] and machine.runtime.calls.count("save") == 1
     assert ask(engine, "Does it still answer?")
 
