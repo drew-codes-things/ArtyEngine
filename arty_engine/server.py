@@ -108,6 +108,7 @@ class Engine:
         self.puller.after_install = self.name_pulled
         self.names = NameBook(Path(config.state_dir), config.alias_targets())
         self.pool.resolve_name = self.resolved_name
+        self.pool.prompts.sweep()
         self.pull_lock = threading.Lock()
         self.listing_lock = threading.Lock()
         self.leak_lock = threading.Lock()

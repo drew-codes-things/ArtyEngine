@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .aliases import alias_targets
-from .model_settings import RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings
+from .model_settings import RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
 from .remote import check_remote_models, is_remote_name
 from .rpc import RpcWorker, parse_workers
 from .store import parse_name
@@ -91,10 +91,12 @@ class Config:
     bench_report: str = ""
     restricted_words: list = field(default_factory=list)
     main_model: str = ""
+    prompt_disk_mb: int = 2048
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
         check_main_model(self.main_model)
+        whole(0)(self.prompt_disk_mb, "prompt_disk_mb")
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)

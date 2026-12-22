@@ -1,3 +1,4 @@
+import hashlib
 import http.client
 import json
 import logging
@@ -21,16 +22,17 @@ from . import gpu, loadmode, rpc
 from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
                       AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb,
                       kv_shape, largest_count)
-from .scrub import scrub, start_scrubbed_log
+from .scrub import LIBRARY_WORD, scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (FAIL, IDLE_SETTING, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
+from .model_settings import (FAIL, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
                              run_arguments, run_settings)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
-from .runtime import SERVER, binary_in, locate_binary
+from .promptdisk import PromptKeeper, PromptWork, SavedPrompt
+from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .translate import THINKING_SWITCH
 
@@ -58,6 +60,7 @@ WARM, TEST = "warm", "test"
 LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
+RUNTIME_VARIABLE_PREFIX = f"{LIBRARY_WORD.upper()}_ARG_"
 
 
 class LoadError(RuntimeError):
@@ -256,6 +259,9 @@ class Runner:
     cpu_library: str = ""
     abandoned: bool = False
     rests: bool = True
+    prompt_launch: str = ""
+    prompt_work: PromptWork | None = None
+    restored_prompt: SavedPrompt | None = None
 
     @property
     def name(self) -> str:
@@ -335,6 +341,19 @@ def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path 
     return arguments + [str(item) for item in plan.extra_args]
 
 
+def launch_fingerprint(config: Config, plan: LaunchPlan, backend_name: str) -> str:
+    without_timed_mode = replace(plan, load_choice=LoadChoice(plan.load_choice.why), slot_dir=None)
+    arguments = build_arguments(config, without_timed_mode, 0)
+    lora_files = [Path(adapter["path"]) for adapter in plan.run.get("lora", [])]
+    files = [(str(path), path.stat().st_size, path.stat().st_mtime_ns)
+             for path in [*plan.weight_files, *plan.model.adapter_paths, *lora_files]]
+    template = plan.template_file.read_text() if plan.template_file else plan.model.gguf.chat_template
+    variables = sorted(item for item in os.environ.items() if item[0].startswith(RUNTIME_VARIABLE_PREFIX))
+    runtime = loadmode.runtime_identity(plan.runtime_name, plan.runtime.runner_binary)
+    facts = [arguments[1:], plan.model.load_digest, files, template, variables, runtime, backend_name]
+    return hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+
+
 def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) -> list[str]:
     settings = plan.speculative
     arguments = []
@@ -388,12 +407,15 @@ class RunnerPool:
         self.drop_cache = drop_cache or (loadmode.drop_from_cache if hasattr(os, "posix_fadvise") else None)
         self.state_dir = Path(config.state_dir)
         self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
+        self.prompts = PromptKeeper(self, self.state_dir / SLOTS_FOLDER, safe_file_name)
         self._remove_stale_key_files()
         self._reaper = threading.Thread(target=self._reap_forever, name="keep-alive-reaper", daemon=True)
         self._watcher = threading.Thread(target=self._watch_workers_forever, name="rpc-worker-watch", daemon=True)
 
     def start_reaper(self) -> None:
         self._reaper.start()
+        if self.config.prompt_disk_mb:
+            self.prompts.start()
         if self.health.workers:
             self._watcher.start()
 
@@ -713,6 +735,50 @@ class RunnerPool:
             return configured
         return -1 if name == self.main_model() else None
 
+    def keeps_prompt(self, name: str) -> bool:
+        chosen = self.config.settings_for(name, self.resolve_name).get(PROMPT_ON_DISK)
+        return bool(self.config.prompt_disk_mb) and (name == self.main_model() if chosen is None else chosen)
+
+    def _prompt_launch(self, plan: LaunchPlan) -> str:
+        if plan.purpose == TEST or plan.workers or plan.model.is_embedding or not self.keeps_prompt(plan.model.name):
+            return ""
+        if not runs_a_pinned_release(plan.runtime.runner_binary):
+            return ""
+        try:
+            return launch_fingerprint(self.config, plan, self.backend.name)
+        except (OSError, ValueError) as error:
+            log.warning("the fixed prompt of %s is not kept on disk: %s", plan.model.name, error)
+            return ""
+
+    def begin_prompt_work(self, runner: Runner, work: PromptWork, quiet_seconds: float) -> bool:
+        with self.state:
+            quiet = time.monotonic() - runner.last_used >= quiet_seconds
+            if runner.in_flight or not runner.alive or runner.unload_requested or not quiet or self.closing:
+                return False
+            runner.prompt_work = work
+            return True
+
+    def begin_prompt_write(self, runner: Runner, work: PromptWork) -> bool:
+        with self.state:
+            if work.cancelled or runner.in_flight or not runner.alive:
+                return False
+            work.writing = True
+            return True
+
+    def end_prompt_work(self, runner: Runner, work: PromptWork) -> None:
+        with self.state:
+            work.writing = False
+            if runner.prompt_work is work:
+                runner.prompt_work = None
+            self.state.notify_all()
+
+    def _put_requests_before_prompt_work(self, name: str) -> None:
+        while (runner := self.runners.get(name)) and runner.alive and runner.prompt_work:
+            runner.prompt_work.cancel()
+            if not runner.prompt_work.writing:
+                return
+            self.state.wait(timeout=1)
+
     def is_rested(self, name: str) -> bool:
         with self.state:
             return name in self.rested
@@ -981,6 +1047,7 @@ class RunnerPool:
 
     def _reuse(self, plan: LaunchPlan) -> Runner | None:
         with self.state:
+            self._put_requests_before_prompt_work(plan.model.name)
             runner = self.runners.get(plan.model.name)
             if runner and runner.alive and runner.plan.key == plan.key:
                 runner.plan.model = plan.model
@@ -1022,6 +1089,7 @@ class RunnerPool:
 
     def borrow(self, name: str) -> Runner | None:
         with self.state:
+            self._put_requests_before_prompt_work(name)
             runner = self.runners.get(name)
             if not runner or not runner.alive or runner.unload_requested:
                 return None
@@ -1183,6 +1251,8 @@ class RunnerPool:
                 runner.log_thread = start_scrubbed_log(process, log_path)
                 self._wait_until_ready(runner, log_path)
                 self._finish_loading(runner, started, log_path, log_offset)
+                runner.prompt_launch = self._prompt_launch(plan)
+                self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError:
                 self._stop(runner)
                 raise

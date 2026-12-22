@@ -17,6 +17,7 @@ NUMA_MODES = ("distribute", "isolate", "numactl")
 WITH_WORKERS = "with_workers"
 RUNTIME_CHOICE = "runtime"
 IDLE_SETTING = "keep_alive"
+PROMPT_ON_DISK = "prompt_on_disk"
 LIST_SEPARATOR = ","
 
 
@@ -119,7 +120,7 @@ def idle_time(value, name: str):
     return value
 
 
-CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name, IDLE_SETTING: idle_time}
+CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name, IDLE_SETTING: idle_time, PROMPT_ON_DISK: switch}
 LARGEST_CONTEXT = 2 ** 31 - 1
 
 
