@@ -5,7 +5,7 @@
 | `GET /`, `HEAD /` | Answers that the engine is running |
 | `GET /api/version` | The engine's own version |
 | `GET /api/tags` | Every model in the store and in `model_roots`, minus `internal_models`, then the `remote/` models of `remote_models` |
-| `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` was chosen ([configuration.md](configuration.md#automatic-context-size)) |
+| `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` was chosen ([configuration.md](configuration.md#automatic-context-size)); `processor` holds the thread counts, the processor library and why ([configuration.md](configuration.md#models-on-the-processor)) |
 | `POST /api/show` | Details, parameters, template, capabilities, model info, and `runnable` |
 | `POST /api/chat` | Streamed or not; tools; `think` (true, false, unset, a level); `format` (`"json"`, a schema); images; `keep_alive`; sampling; `num_ctx`; `num_gpu`; `truncate` ([below](#chats-longer-than-the-context)); `_debug_render_only` |
 | `POST /api/generate` | Prompts, streamed and not; an empty prompt loads a model, and with `keep_alive: 0` unloads it; `raw` prompts, with a `format` too; `suffix` fills in the middle |
@@ -16,7 +16,7 @@
 | `POST /api/copy` | A second name for a model |
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
-| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)) |
+| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), and `processor` says what the engine read about the processor and the threads it picks |
 | `GET /v1/models`, `GET /v1/models/<name>` | The models, the OpenAI way |
 | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` | Passed to the model's runtime with the model's own parameters as defaults; streamed as server-sent events; remote models answer chats |
 | `POST /v1/rerank`, `POST /rerank` | Reranking with a reranking model (pooling type rank) |

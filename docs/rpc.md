@@ -82,7 +82,8 @@ the workers are used (`with_workers` takes the layout settings only).
 | `cpu_moe_layers` | Keeps the expert tensors of the first N layers on the CPU |
 | `fit` | `false` turns off the runtime's own fitting, needed when the layout is given by hand |
 
-Other per-model settings: `parallel`, `kv_cache_type`, `flash_attn`, `batch`, `ubatch`, `threads`, `cache_reuse`,
+Other per-model settings: `parallel`, `kv_cache_type`, `flash_attn`, `batch`, `ubatch`, `threads`,
+`prompt_threads` ([both chosen by the engine](configuration.md#models-on-the-processor) when left out), `cache_reuse`,
 `load_mode` (`auto`, `none`, `mmap`, `mlock`, `mmap+mlock`, `dio`), `kv_offload`, `numa`, `rope_scaling`,
 `rope_scale`, `rope_freq_base`, `rope_freq_scale`, `yarn_orig_ctx`, `lora` (a list of `{"path", "scale"}`), `ctx` and
 `max_ctx`. A model's context size is the request's `num_ctx`, else its `ctx`, else the `num_ctx` in the model's own

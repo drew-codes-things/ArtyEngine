@@ -16,14 +16,16 @@ from functools import partial
 from pathlib import Path
 
 from . import gpu, rpc
-from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, AutoContext, MemoryReading,
-                      SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb, kv_shape, largest_count)
+from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
+                      AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb,
+                      kv_shape, largest_count)
 from .scrub import scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
 from .gguf import GgufError, whole_number
 from .model_settings import (FAIL, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for, run_arguments,
                              run_settings)
+from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .runtime import SERVER, binary_in, locate_binary
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .translate import THINKING_SWITCH
@@ -127,6 +129,7 @@ SIZED_BY_THE_ENGINE = (ORIGIN_AUTO, ORIGIN_DEFAULT)
 UNQUANTIZED_CACHE_TYPES = ("f32", "f16", "bf16")
 CACHE_TYPE_FLAGS = {"-ctk": 0, "--cache-type-k": 0, "-ctv": 1, "--cache-type-v": 1}
 UNKNOWN_LIMIT_FOR_DEFAULT = 2 ** 31 - 1
+ON_THE_CPU = "=CPU"
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
 
 
@@ -182,6 +185,7 @@ class LaunchPlan:
     ctx_placement: str = ""
     ctx_note: str = ""
     ctx_held: bool = False
+    thread_choice: ThreadChoice = ThreadChoice(RUNTIME_DEFAULT)
 
     @property
     def key(self) -> tuple:
@@ -200,7 +204,7 @@ class LaunchPlan:
 
     @property
     def run(self) -> dict:
-        return {**run_settings(self.settings), **self.load_options}
+        return {**self.thread_choice.settings, **run_settings(self.settings), **self.load_options}
 
 
 def library_folders(plan: LaunchPlan) -> list[str]:
@@ -260,6 +264,7 @@ class Runner:
     api_key: str = ""
     log_thread: threading.Thread | None = None
     key_file: Path | None = None
+    cpu_library: str = ""
 
     @property
     def name(self) -> str:
@@ -288,18 +293,27 @@ def is_reranker(model: Model) -> bool:
     return model.is_embedding and whole_number(model.gguf.arch_value("pooling_type")) == RANK_POOLING
 
 
+def layout_of(plan: LaunchPlan) -> dict:
+    asked = {key: plan.load_options[key] for key in ("gpu_layers", "main_gpu") if key in plan.load_options}
+    return {**layout_for(plan.settings, with_workers=bool(plan.workers)), **asked}
+
+
+def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
+    layout = layout_of(plan)
+    layers, listed = layout.get("gpu_layers"), whole_number(plan.model.gguf.arch_value("block_count"))
+    keeps_layers = isinstance(layers, int) and (layers == 0 or layers < (listed or 0))
+    keeps_experts = bool(plan.model.gguf.expert_bytes) and bool(layout.get("cpu_moe") or layout.get("cpu_moe_layers"))
+    keeps_tensors = any(item.endswith(ON_THE_CPU) for item in layout.get("tensor_overrides", []))
+    return keeps_layers or keeps_experts or keeps_tensors or plan.run.get("kv_offload") is False
+
+
 def placement_arguments(plan: LaunchPlan) -> list[str]:
     if plan.cpu_only:
         return ["-ngl", "0", "--device", "none"]
     arguments = []
     if plan.workers:
         arguments += ["--rpc", ",".join(worker.address for worker in plan.workers)]
-    layout = layout_for(plan.settings, with_workers=bool(plan.workers))
-    if "gpu_layers" in plan.load_options:
-        layout["gpu_layers"] = plan.load_options["gpu_layers"]
-    if "main_gpu" in plan.load_options:
-        layout["main_gpu"] = plan.load_options["main_gpu"]
-    return arguments + layout_arguments(layout)
+    return arguments + layout_arguments(layout_of(plan))
 
 
 def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path | None = None) -> list[str]:
@@ -312,7 +326,7 @@ def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path 
         arguments += ["--api-key-file", str(key_file)]
     if plan.slot_dir:
         arguments += ["--slot-save-path", str(plan.slot_dir)]
-    arguments += placement_arguments(plan) + run_arguments(run)
+    arguments += placement_arguments(plan) + run_arguments(run) + plan.thread_choice.binding_arguments
     if model.is_embedding:
         mode = "--rerank" if is_reranker(model) else "--embedding"
         return arguments + [mode, "-b", str(plan.ctx), "-ub", str(plan.ctx)]
@@ -348,7 +362,7 @@ def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) 
 
 class RunnerPool:
     def __init__(self, config: Config, store: ModelStore, launcher=subprocess.Popen, memory=None, backend: Backend | None = None,
-                 prober=rpc.probe, memories=None, ram=None):
+                 prober=rpc.probe, memories=None, ram=None, processor: Processor | None = None):
         self.backend = backend or resolve_backend(config)
         self.runtime_folder = config.runtime_folder
         self.config = replace(config, runner_binary=locate_binary(self.backend.runner_binary, SERVER),
@@ -364,6 +378,7 @@ class RunnerPool:
         self.memory = memory or partial(gpu.card_memory, self.backend.name)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.name))
         self.ram = ram or gpu.host_memory_available_mb
+        self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
         self.runners: dict[str, Runner] = {}
         self.loading: dict[int, Runner] = {}
@@ -674,7 +689,23 @@ class RunnerPool:
     def _load_as_planned(self, plan: LaunchPlan) -> Runner:
         estimate = self.estimate_mb(plan)
         self._make_room(estimate, plan.model.name)
-        return self._launch(plan, estimate)
+        return self._launch(replace(plan, thread_choice=self._thread_choice(plan)), estimate)
+
+    def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
+        return threads_for_load(self.processor, plan.run, plan.extra_args, plan.runtime.runner_binary,
+                                lambda: self._runs_on_the_processor(plan))
+
+    def _runs_on_the_processor(self, plan: LaunchPlan) -> bool:
+        if plan.cpu_only or plan.ctx_placement == PLACEMENT_GPU_AND_RAM or is_laid_out_on_the_cpu(plan):
+            return True
+        return not plan.workers and self._cannot_fit_on_the_cards(plan)
+
+    def _cannot_fit_on_the_cards(self, plan: LaunchPlan) -> bool:
+        cards = self.memories()
+        if not cards:
+            return False
+        weights_and_cache_mb = self.full_estimate_mb(plan) - self.config.load_overhead_mb
+        return weights_and_cache_mb > sum(card.free_mb for card in cards)
 
     def _workers_for(self, plan: LaunchPlan) -> list[rpc.RpcWorker]:
         mode = plan.rpc_mode
@@ -932,6 +963,7 @@ class RunnerPool:
                     self.loading.pop(id(runner), None)
             key_file.unlink(missing_ok=True)
         runner.load_seconds = time.monotonic() - started
+        runner.cpu_library = loaded_cpu_library(process.pid)
         log.info("loaded %s in %.1fs on port %d", plan.model.name, runner.load_seconds, port)
         return runner
 
