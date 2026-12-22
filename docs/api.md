@@ -153,6 +153,8 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
   ROCm kernel and are not recommended for those cards.
 - On the card, the file with the best quality that fits wins, and a file within 0.01 perplexity of it that is smaller
   is preferred. If no file fits wholly, one that fits with part in processor memory is named, and says so.
+  The same happens when the best that fits wholly loses a large amount of quality and a better one fits partly; if every
+  better one that loads loses a large amount too, nothing is recommended.
 - On the processor, formats with a reordered or matrix kernel for its instructions (AVX2, AVX-512, AMX, ARM dot
   product) come first, unless their quality cost is large.
 - Quality costs are the figures the runtime's own quantisation tool lists, mostly for Llama-3-8B; formats it gives no

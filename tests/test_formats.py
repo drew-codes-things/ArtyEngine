@@ -95,6 +95,25 @@ def test_a_file_that_fits_only_partly_takes_the_smallest_with_a_small_loss():
     assert "part of it in processor memory" in why
 
 
+def test_a_large_loss_that_fits_wholly_gives_way_to_a_better_file_that_fits_partly():
+    found = offers("Q2_K", "Q4_K_M", "Q8_0")
+    hardware = card(usable=4000, spill=16000)
+    picked, why = recommend(found, hardware)
+    assert picked.name == "Q4_K_M" and fit(picked, hardware) == PARTLY
+    assert "large" in why and "part of it in processor memory" in why
+
+
+def test_no_file_suits_a_card_where_every_better_file_that_loads_still_loses_a_large_amount():
+    found = offers("Q2_K", "Q3_K_S", "Q8_0", Q3_K_S=4400)
+    picked, why = recommend(found, card(usable=4000, spill=1000))
+    assert picked is None and "no file of this model suits" in why
+
+
+def test_a_noticeable_loss_that_fits_wholly_still_beats_a_better_file_that_fits_partly():
+    found = offers("Q3_K_M", "Q8_0", Q3_K_M=3500)
+    assert chosen(found, card(usable=4000, spill=16000)) == "Q3_K_M"
+
+
 def test_nothing_that_fits_nowhere_is_recommended():
     hardware = card(usable=1000, spill=1000)
     picked, why = recommend(offers("Q4_K_M"), hardware)
