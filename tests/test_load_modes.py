@@ -20,6 +20,7 @@ from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
 from fake_runner import FakeLauncher
 from fake_store import build_store
+from test_rpc import Listener
 
 MODEL = "qwen3:14b"
 OTHER = "looker:9b"
@@ -27,6 +28,10 @@ PINNED = "runtime-b12110-linux-cuda-12.8-x64"
 ANSWER = {"/completion": {"json": {"content": "hi"}}}
 ROOMY_RAM_MB = 64000
 LOCAL_SSD = Disk(SSD, "ext4", "/dev/nvme0n1p2")
+TEST_LIMIT_SECONDS = 120
+LOAD_LIMIT_SECONDS = 30
+
+pytestmark = pytest.mark.time_limit(TEST_LIMIT_SECONDS)
 
 
 class Clock:
@@ -41,6 +46,7 @@ def make_pool(tmp_path, launcher=None, disk=LOCAL_SSD, ram_mb=ROOMY_RAM_MB, lock
               folder=PINNED, **settings):
     settings.setdefault("auto_ctx", False)
     settings.setdefault("vram_budget_mb", 100000)
+    settings.setdefault("load_timeout_seconds", LOAD_LIMIT_SECONDS)
     config = Config(store=str(tmp_path / "own"), model_roots=[str(tmp_path / "other")], state_dir=str(tmp_path / "state"),
                     runner_binary=str(tmp_path / folder / "arty-runtime-server"), load_overhead_mb=100, **settings)
     build_store(tmp_path / "other")
@@ -334,7 +340,7 @@ def test_a_bad_saved_entry_does_not_break_requests_or_the_status(tmp_path):
 
 
 def test_a_load_test_times_each_mode_and_the_next_load_uses_the_fastest(tmp_path):
-    pool, store, launcher = make_pool(tmp_path, launcher=SlowModes({MAPPED: 0.4, DIRECT: 0.05, LOCKED: 0.4}))
+    pool, store, launcher = make_pool(tmp_path, launcher=SlowModes({MAPPED: 2.0, DIRECT: 0.05, LOCKED: 2.0}))
     result = pool.time_load_modes(store.get(MODEL))
     assert sorted(result["seconds"]) == sorted([MAPPED, DIRECT, LOCKED])
     assert result["chosen"] == DIRECT and result["recorded"] and result["disk"] == {"kind": SSD, "filesystem": "ext4"}
@@ -392,7 +398,7 @@ def test_a_request_stops_a_load_test_and_nothing_is_remembered(tmp_path):
     hangs = FakeLauncher(ANSWER, loading_when=lambda arguments: arguments[arguments.index("-a") + 1] == MODEL)
     pool, store, launcher = make_pool(tmp_path, launcher=hangs, load_timeout_seconds=30)
     outcome = {}
-    tester = threading.Thread(target=lambda: outcome.update(pool.time_load_modes(store.get(MODEL))))
+    tester = threading.Thread(target=lambda: outcome.update(pool.time_load_modes(store.get(MODEL))), daemon=True)
     tester.start()
     wait_until(lambda: launcher.launched)
     other = load_once(pool, store, OTHER)
@@ -400,6 +406,61 @@ def test_a_request_stops_a_load_test_and_nothing_is_remembered(tmp_path):
     assert outcome["interrupted"] and not outcome["recorded"] and not pool.records.has_tests
     assert other.alive and launcher.launched[0].returncode == -15
     pool.shutdown()
+
+
+def test_a_load_test_stopped_after_its_first_mode_remembers_nothing(tmp_path):
+    hangs = FakeLauncher(ANSWER, loading_when=lambda arguments: DIRECT in arguments)
+    pool, store, launcher = make_pool(tmp_path, launcher=hangs)
+    outcome = {}
+    tester = threading.Thread(target=lambda: outcome.update(pool.time_load_modes(store.get(MODEL))), daemon=True)
+    tester.start()
+    wait_until(lambda: len(launcher.launched) == 2)
+    load_once(pool, store, OTHER)
+    tester.join(20)
+    assert list(outcome["seconds"]) == [MAPPED] and outcome["interrupted"]
+    assert not outcome["recorded"] and outcome["chosen"] == "" and not pool.records.has_tests
+    pool.shutdown()
+
+
+def test_a_second_load_test_at_the_same_time_is_refused_and_the_first_goes_on(tmp_path):
+    hangs = FakeLauncher(ANSWER, loading_when=lambda arguments: True)
+    pool, store, launcher = make_pool(tmp_path, launcher=hangs)
+    outcome = {}
+    tester = threading.Thread(target=lambda: outcome.update(pool.time_load_modes(store.get(MODEL))), daemon=True)
+    tester.start()
+    wait_until(lambda: launcher.launched)
+    with pytest.raises(LoadTestRefused, match="already running"):
+        pool.time_load_modes(store.get(OTHER))
+    hangs.loading_when = lambda arguments: False
+    launcher.launched[0].server.loading = False
+    tester.join(20)
+    assert outcome["recorded"] and len(launcher.launched) == 3
+    assert pool.time_load_modes(store.get(MODEL))["recorded"]
+    pool.shutdown()
+
+
+@pytest.fixture
+def worker():
+    listener = Listener()
+    yield listener.address
+    listener.close()
+
+
+def test_a_model_spread_over_workers_gets_no_remembered_mode(tmp_path, worker):
+    pool, store, launcher = make_pool(tmp_path, rpc_workers=[worker], model_settings={MODEL: {"rpc": "always"}})
+    remember(pool, store, {DIRECT: 4.0})
+    runner = load_once(pool, store)
+    assert "--rpc" in launcher.launched[0].arguments and load_mode_flag(launcher.launched[0]) is None
+    assert runner.plan.load_choice.why == loadmode.ON_WORKERS
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("settings", [{"model_settings": {MODEL: {"rpc": "always"}}}, {"vram_budget_mb": 150}])
+def test_a_model_that_would_be_spread_over_workers_is_not_timed(tmp_path, worker, settings):
+    pool, store, launcher = make_pool(tmp_path, rpc_workers=[worker], **settings)
+    with pytest.raises(LoadTestRefused, match="rpc workers"):
+        pool.time_load_modes(store.get(MODEL))
+    assert launcher.launched == []
 
 
 def test_a_mode_whose_load_hangs_is_left_out(tmp_path):

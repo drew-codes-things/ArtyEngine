@@ -1,4 +1,5 @@
 import sys
+import threading
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -7,6 +8,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pytest
 
 from arty_engine import backend, runner, server
+
+
+def pytest_configure(config):
+    config.addinivalue_line("markers", "time_limit(seconds): fail the test when it is still running after that long")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_pyfunc_call(pyfuncitem):
+    marker = pyfuncitem.get_closest_marker("time_limit")
+    if marker is None:
+        return None
+    values = {name: pyfuncitem.funcargs[name] for name in pyfuncitem._fixtureinfo.argnames}
+    raised = []
+
+    def run():
+        try:
+            pyfuncitem.obj(**values)
+        except BaseException as error:
+            raised.append(error)
+
+    running = threading.Thread(target=run, daemon=True)
+    running.start()
+    running.join(marker.args[0])
+    if running.is_alive():
+        pytest.fail(f"still running after {marker.args[0]} s")
+    if raised:
+        raise raised[0]
+    return True
 
 
 @pytest.fixture(autouse=True)

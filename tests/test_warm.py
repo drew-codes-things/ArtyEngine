@@ -8,9 +8,11 @@ from arty_engine.runner import BUSY, FOREVER, LOADED, NO_ROOM, LoadError
 from arty_engine.warm import FIRST_WAIT_SECONDS, LONGEST_WAIT_SECONDS, STABLE_SECONDS, WarmKeeper, wait_after
 from engine_harness import RunningEngine, http_json
 from fake_runner import FakeLauncher
-from test_load_modes import MODEL, OTHER, Clock, load_once, make_pool, wait_until
+from test_load_modes import MODEL, OTHER, TEST_LIMIT_SECONDS, Clock, load_once, make_pool, wait_until
 
 ROOM_FOR_ONE_MB = 1150
+
+pytestmark = pytest.mark.time_limit(TEST_LIMIT_SECONDS)
 
 
 def make_keeper(tmp_path, **settings):
@@ -220,7 +222,7 @@ def slow_main_model():
 
 
 def warm_in_the_background(keeper, launcher):
-    warming = threading.Thread(target=keeper.tick)
+    warming = threading.Thread(target=keeper.tick, daemon=True)
     warming.start()
     wait_until(lambda: launcher.launched)
     return warming
@@ -242,7 +244,7 @@ def test_a_request_for_the_model_being_warmed_waits_for_it(tmp_path):
     launcher.loading_when = lambda arguments: True
     warming = warm_in_the_background(keeper, launcher)
     answers = []
-    asking = threading.Thread(target=lambda: answers.append(load_once(pool, store)))
+    asking = threading.Thread(target=lambda: answers.append(load_once(pool, store)), daemon=True)
     asking.start()
     wait_until(lambda: pool.waiting[MODEL])
     launcher.launched[0].server.loading = False
@@ -263,10 +265,55 @@ def test_a_stop_in_the_middle_of_a_warm_load_leaves_no_runner(tmp_path, stop):
     pool.shutdown()
 
 
+@pytest.mark.parametrize("stop", [lambda pool: pool.unload(MODEL), lambda pool: pool.shutdown()])
+def test_a_warm_load_that_ends_after_a_stop_leaves_no_runner(tmp_path, stop):
+    _, pool, store, launcher, _ = make_keeper(tmp_path)
+    pool.records.note_load = lambda *noted: stop(pool)
+    pool.warm_load(store.get(MODEL))
+    assert pool.runners == {} and pool.loading == {} and [process.returncode for process in launcher.launched] == [-15]
+    pool.shutdown()
+
+
+def test_a_model_does_not_go_to_sleep_while_another_one_loads(tmp_path):
+    _, pool, store, launcher, _ = make_keeper(tmp_path, main_model="", launcher=slow_main_model())
+    idle, _ = pool.acquire(store.get(OTHER), None)
+    pool.release(idle, 0.01)
+    loading = threading.Thread(target=lambda: load_once(pool, store), daemon=True)
+    loading.start()
+    wait_until(lambda: len(launcher.launched) == 2)
+    assert idle.expires_at < time.monotonic()
+    pool.reap_once()
+    assert idle.alive and OTHER in names(pool)
+    launcher.launched[1].server.loading = False
+    loading.join(20)
+    pool.reap_once()
+    assert not idle.alive and names(pool) == [MODEL]
+    pool.shutdown()
+
+
+def test_a_main_model_that_went_to_sleep_is_not_warmed_again(tmp_path):
+    keeper, pool, _, launcher, clock = make_keeper(tmp_path, model_settings={MODEL: {"keep_alive": "10ms"}})
+    keeper.tick()
+    wait_until(lambda: pool.loaded()[0].expires_at < time.monotonic())
+    pool.reap_once()
+    for _ in range(3):
+        clock.now += 1000
+        keeper.tick()
+    assert pool.is_rested(MODEL) and keeper.status()["state"] == "asleep" and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_main_model_set_to_always_use_workers_is_not_warmed(tmp_path):
+    keeper, pool, _, launcher, _ = make_keeper(tmp_path, rpc_workers=["127.0.0.1:1"], model_settings={MODEL: {"rpc": "always"}})
+    keeper.tick()
+    assert launcher.launched == [] and keeper.status()["state"] == "waiting"
+    pool.shutdown()
+
+
 def test_an_unload_in_the_middle_of_a_request_s_load_takes_effect_after_the_request(tmp_path):
     keeper, pool, store, launcher, _ = make_keeper(tmp_path, launcher=slow_main_model(), load_timeout_seconds=30)
     answers = []
-    asking = threading.Thread(target=lambda: answers.append(pool.acquire(store.get(MODEL), None)[0]))
+    asking = threading.Thread(target=lambda: answers.append(pool.acquire(store.get(MODEL), None)[0]), daemon=True)
     asking.start()
     wait_until(lambda: pool.loading)
     pool.unload(MODEL)
@@ -282,7 +329,7 @@ def test_an_unload_in_the_middle_of_a_request_s_load_takes_effect_after_the_requ
 def test_an_unload_in_the_middle_of_a_request_s_load_leaves_a_model_that_is_not_the_main_one(tmp_path, main_model):
     _, pool, store, launcher, _ = make_keeper(tmp_path, main_model=main_model, launcher=slow_main_model(), load_timeout_seconds=30)
     answers = []
-    asking = threading.Thread(target=lambda: answers.append(load_once(pool, store)))
+    asking = threading.Thread(target=lambda: answers.append(load_once(pool, store)), daemon=True)
     asking.start()
     wait_until(lambda: pool.loading)
     assert not pool.unload(MODEL)
@@ -304,7 +351,7 @@ def test_nothing_loads_after_the_engine_began_to_stop(tmp_path):
 def test_two_requests_for_two_models_at_once_load_one_after_the_other(tmp_path):
     pool, store, launcher = make_pool(tmp_path)
     runners = []
-    threads = [threading.Thread(target=lambda name=name: runners.append(load_once(pool, store, name))) for name in (MODEL, OTHER)]
+    threads = [threading.Thread(target=lambda name=name: runners.append(load_once(pool, store, name)), daemon=True) for name in (MODEL, OTHER)]
     for thread in threads:
         thread.start()
     for thread in threads:
