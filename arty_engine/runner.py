@@ -1017,10 +1017,18 @@ class RunnerPool:
         log.info("unloaded %s", runner.name)
 
     def reap_once(self) -> None:
+        no_load_is_running = self.load_lock.acquire(blocking=False)
+        try:
+            self._reap(expire=no_load_is_running)
+        finally:
+            if no_load_is_running:
+                self.load_lock.release()
+
+    def _reap(self, expire: bool) -> None:
         now = time.monotonic()
         with self.state:
             expired = [runner for runner in self.runners.values()
-                       if runner.in_flight == 0 and runner.expires_at is not None and runner.expires_at <= now]
+                       if expire and runner.in_flight == 0 and runner.expires_at is not None and runner.expires_at <= now]
             dead = [runner for runner in self.runners.values() if runner.process.poll() is not None]
             for runner in expired + dead:
                 runner.stopping = True

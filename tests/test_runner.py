@@ -136,6 +136,40 @@ def test_the_pool_holds_a_model_only_while_its_runner_is_running(tmp_path):
     pool.shutdown()
 
 
+class SlowToStop(FakeLauncher):
+    def __init__(self):
+        super().__init__()
+        self.alive_at_launch = []
+        self.stopping = threading.Event()
+
+    def __call__(self, arguments, **kwargs):
+        self.alive_at_launch.append([process.returncode is None for process in self.launched])
+        process = super().__call__(arguments, **kwargs)
+        stop = process.terminate
+
+        def slow_stop():
+            self.stopping.set()
+            time.sleep(0.5)
+            stop()
+
+        process.terminate = slow_stop
+        return process
+
+
+def test_a_request_arriving_while_a_model_goes_to_sleep_waits_for_it_to_be_gone(tmp_path):
+    pool, store, launcher = make_pool(tmp_path, launcher=SlowToStop(), budget=100000)
+    runner, _ = pool.acquire(store.get("qwen3:14b"), None)
+    pool.release(runner, 0.01)
+    time.sleep(0.05)
+    reaping = threading.Thread(target=pool.reap_once)
+    reaping.start()
+    assert launcher.stopping.wait(5)
+    woken, _ = pool.acquire(store.get("qwen3:14b"), None)
+    reaping.join(10)
+    assert woken is not runner and woken.alive and launcher.alive_at_launch == [[], [False]]
+    pool.shutdown()
+
+
 def test_a_crashing_runner_reports_its_log(tmp_path):
     pool, store, _ = make_pool(tmp_path, launcher=FakeLauncher(fail=True))
     with pytest.raises(LoadError, match="exited with 1"):
