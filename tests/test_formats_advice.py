@@ -306,6 +306,19 @@ def test_a_full_precision_word_is_not_part_of_the_models_name(engine_for, word):
     assert answer["recommended"]["file"] == "model-Q8_0.gguf"
 
 
+def test_a_shorter_helper_name_does_not_take_the_place_of_the_model_in_a_pull(engine_for):
+    answer = advice(engine_for([sibling("model-Q8_0.gguf", 8100), sibling("mtp-Q8_0.gguf", 900)]))
+    assert answer["recommended"]["pull"] == f"hf.co/{REPO}:Q8_0"
+    assert answer["recommended"]["file"] == "model-Q8_0.gguf"
+
+
+@pytest.mark.parametrize("names, taken", [
+    (["mtp-Q8_0.gguf", "model-Q8_0.gguf"], "model-Q8_0.gguf"), (["mtp-Q8_0.gguf"], "mtp-Q8_0.gguf"),
+])
+def test_a_pull_takes_a_helper_file_only_when_no_other_file_matches(names, taken):
+    assert pull.choose_hf_files([{"rfilename": name} for name in names], "Q8_0")[0]["rfilename"] == taken
+
+
 @pytest.fixture
 def card_room(monkeypatch):
     monkeypatch.setattr(advisor, "gpu_usable_mb", lambda reading, main: 10000)

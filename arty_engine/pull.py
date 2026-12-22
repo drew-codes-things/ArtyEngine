@@ -35,6 +35,7 @@ SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 CHUNK_BYTES = 256 * 1024
 REQUEST_TIMEOUT_SECONDS = 60
 SPLIT_FILE = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
+HELPER_NAME = re.compile(r"(?<![a-z])(draft|mtp|dflash|eagle3|projector|vocoder|vae|imatrix|lora|adapter)(?![a-z])", re.I)
 USER_AGENT = "arty-engine/0.1"
 MAX_LISTING_BYTES = 16 * 1024 * 1024
 PROJECTOR_PREFERENCE = ("f16", "bf16", "q8_0", "")
@@ -157,6 +158,7 @@ def choose_hf_files(siblings: list[dict], quant: str) -> tuple[dict, dict | None
     if not matches:
         names = ", ".join(Path(entry["rfilename"]).name for entry in models) or "none"
         raise PullError(f"no GGUF for {quant or 'Q4_K_M'} in that repo (it has: {names})", HTTPStatus.NOT_FOUND)
+    matches = [entry for entry in matches if not HELPER_NAME.search(entry["rfilename"])] or matches
     single = [entry for entry in matches if not SPLIT_FILE.search(entry["rfilename"])]
     if not single:
         raise PullError("that quant is split into several files, which the engine can't pull yet", HTTPStatus.NOT_IMPLEMENTED)

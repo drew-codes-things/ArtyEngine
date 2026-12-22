@@ -18,7 +18,6 @@ from .store import MODEL_LAYER, ModelNotFound, parse_name
 log = logging.getLogger("arty-engine.advisor")
 
 SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.I)
-HELPER_NAME = re.compile(r"(?<![a-z])(draft|mtp|dflash|eagle3|projector|vocoder|vae|imatrix|lora|adapter)(?![a-z])", re.I)
 HELPER_SHARE_OF_WEIGHTS = 0.5
 MOST_BITS_PER_WEIGHT = 32.0
 REFERENCE_FEWEST_BITS = 4.0
@@ -158,7 +157,7 @@ def unjudged_main(offers: list, split_mb: dict, some_names_are_plain: bool) -> O
 
     largest_judged = max((offer.size_mb for offer in offers if offer.known and offer.size_mb is not None), default=0)
     unjudged = [offer for offer in offers if (offer.known is None or offer.size_mb is None) and seeming_mb(offer) > largest_judged
-                and not (some_names_are_plain and HELPER_NAME.search(offer.file))]
+                and not (some_names_are_plain and pull.HELPER_NAME.search(offer.file))]
     return max(unjudged, key=seeming_mb, default=None)
 
 
@@ -174,14 +173,14 @@ def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool)
     if offer.known and offer.size_mb is not None and weights_of(offer) < HELPER_SHARE_OF_WEIGHTS * most_weights:
         return (f"it holds about {weights_of(offer) / most_weights:.0%} as many weights as the largest model file listed, so it "
                 "looks like a helper file (such as a draft model) or another model")
-    if some_names_are_plain and HELPER_NAME.search(offer.file):
+    if some_names_are_plain and pull.HELPER_NAME.search(offer.file):
         return "its name marks it as a helper file (such as a draft model), so the engine can't be sure it is the model"
     return ""
 
 
 def marked_helpers(offers: list, split_mb: dict) -> list:
     most_weights = max((weights_of(offer, REFERENCE_FEWEST_BITS) for offer in offers if offer.size_mb is not None), default=0)
-    some_names_are_plain = any(not HELPER_NAME.search(offer.file) for offer in offers)
+    some_names_are_plain = any(not pull.HELPER_NAME.search(offer.file) for offer in offers)
     main = unjudged_main(offers, split_mb, some_names_are_plain)
     marked = []
     for offer in offers:
