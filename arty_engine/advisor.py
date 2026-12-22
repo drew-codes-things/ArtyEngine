@@ -167,7 +167,8 @@ def unjudged_main(offers: list, split_mb: dict, some_names_are_plain: bool) -> O
     judged = [offer for offer in plain if offer.known and offer.size_mb is not None]
     most_judged = max(map(weights, judged), default=0)
     unjudged = [offer for offer in plain if offer not in judged and most_judged < HELPER_SHARE_OF_WEIGHTS * weights(offer)]
-    return max(unjudged, key=weights, default=None)
+    without_size = [offer for offer in plain if offer.known and offer not in judged and not weights(offer)]
+    return max(unjudged, key=weights, default=next(iter(without_size), None))
 
 
 def is_named_like_the_model(offer: Offer, main: Offer, repo_name: str) -> bool:

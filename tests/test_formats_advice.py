@@ -344,6 +344,31 @@ def test_the_heaviest_file_that_can_not_be_judged_is_taken_for_the_model(engine_
     assert reason.startswith("big.gguf looks like the model")
 
 
+UNSIZED = [None, 0, 10 ** 18]
+
+
+@pytest.mark.parametrize("size", UNSIZED)
+def test_no_helper_stands_in_for_a_main_file_without_a_believable_size(engine_for, size):
+    answer = advice(engine_for([{"rfilename": "model-Q8_0.gguf", "size": size}, sibling("tiny-F16.gguf", 900)]))
+    assert answer["recommended"] is None and "each one says why" in answer["why"]
+    reason = by_file(answer)["tiny-F16.gguf"]["not_recommended_because"]
+    assert "model-Q8_0.gguf looks like the model" in reason and "misses a part or a size" in reason
+
+
+@pytest.mark.parametrize("size", UNSIZED)
+@pytest.mark.parametrize("listed, unsized, repo", [
+    ("model-Q8_0.gguf", "tiny-F16.gguf", REPO), ("X-Q8_0.gguf", "X-F16.gguf", "acme/collection"),
+    ("X-Q8_0.gguf", "junk.gguf", "acme/collection"), ("X-Q8_0.gguf", "other-draft-F16.gguf", "acme/collection"),
+])
+def test_a_file_without_a_believable_size_does_not_block_the_model(listed, unsized, repo, size):
+    assert usable_in([sibling(listed, 8100), {"rfilename": unsized, "size": size}], repo) == [listed]
+
+
+def test_a_listed_size_under_one_mebibyte_is_still_a_size():
+    listing = [sibling("X-Q8_0.gguf", 8100), {"rfilename": "other-Q8_0.gguf", "size": 1000}]
+    assert usable_in(listing, "acme/collection") == ["X-Q8_0.gguf"]
+
+
 def test_a_helper_file_of_unknown_format_is_not_taken_for_the_model():
     assert usable_in([sibling("X-Q8_0.gguf", 8100), sibling("other-draft.gguf", 40000)]) == ["X-Q8_0.gguf"]
 
