@@ -1,3 +1,7 @@
+import json
+import math
+from dataclasses import replace
+
 import pytest
 
 from arty_engine import processor, server
@@ -276,3 +280,63 @@ def test_an_embedding_model_reports_the_threads_it_really_gets(tmp_path, extra_a
     assert thread_arguments(arguments) == CHOSEN
     assert (choice.threads, choice.prompt_threads, choice.why) == (5, 14, choose_threads(hybrid()).why)
     assert not set(extra_args) & set(arguments)
+
+
+def estimate_with_cache(pool, plan, cache_type):
+    typed = replace(plan, load_options={"kv_cache_type": cache_type})
+    return pool.full_estimate_mb(typed) - pool.config.load_overhead_mb
+
+
+def runs_on_the_processor_with_room(pool, plan, free_mb):
+    pool.memories = lambda: [GpuMemory(total_mb=free_mb, used_mb=0)]
+    return pool._runs_on_the_processor(plan)
+
+
+@pytest.mark.parametrize("key_type, value_type", [("f32", "q4_0"), ("q4_0", "f32")])
+def test_the_fit_counts_both_the_key_and_the_value_cache_type(tmp_path, key_type, value_type):
+    pool, _ = make_pool(tmp_path, extra_args={MODEL: ["-ctk", key_type, "-ctv", value_type]})
+    plan = pool.plan(pool.store.get(MODEL), 1024)
+    needed = math.ceil((estimate_with_cache(pool, plan, key_type) + estimate_with_cache(pool, plan, value_type)) / 2)
+    assert not runs_on_the_processor_with_room(pool, plan, needed)
+    assert runs_on_the_processor_with_room(pool, plan, needed - 1)
+
+
+@pytest.mark.parametrize("settings", [{"kv_cache_type": "f32"}, {"model_settings": {MODEL: {"kv_cache_type": "f32"}}}],
+                         ids=["engine-wide", "for-the-model"])
+def test_the_fit_uses_the_configured_cache_type(tmp_path, settings):
+    pool, _ = make_pool(tmp_path, **settings)
+    plan = pool.plan(pool.store.get(MODEL), 1024)
+    needed = estimate_with_cache(pool, plan, "f32")
+    assert not runs_on_the_processor_with_room(pool, plan, needed)
+    assert runs_on_the_processor_with_room(pool, plan, needed - 1)
+
+
+def test_the_fit_keeps_the_load_options_of_the_request(tmp_path):
+    pool, _ = make_pool(tmp_path)
+    plan = pool.plan(pool.store.get(MODEL), 1024, load_options={"parallel": 7})
+    estimate, estimated = pool.full_estimate_mb, []
+
+    def recorded(seen):
+        estimated.append(seen.run.get("parallel"))
+        return estimate(seen)
+
+    pool.full_estimate_mb = recorded
+    pool._runs_on_the_processor(plan)
+    assert estimated and set(estimated) == {7}
+
+
+@pytest.mark.parametrize("folder, expected", [
+    (RELEASE_FOLDER, "models on the processor generate with 5 threads and read prompts with 14 ("),
+    ("build", f"models on the processor: {OTHER_RUNTIME}"),
+])
+def test_check_config_says_what_models_on_the_processor_get(tmp_path, monkeypatch, capsys, folder, expected):
+    runtime = tmp_path / folder
+    runtime.mkdir()
+    (runtime / "arty-runtime-server").write_text("")
+    path = tmp_path / "engine.json"
+    path.write_text(json.dumps({"runner_binary": str(runtime), "gpu_backend": "cpu", "store": str(tmp_path / "own"),
+                                "state_dir": str(tmp_path / "state")}))
+    monkeypatch.delenv(processor.THREADS_VARIABLE, raising=False)
+    monkeypatch.setattr(server, "read_processor", hybrid)
+    assert server.check_config(str(path)) == 0
+    assert expected in capsys.readouterr().out

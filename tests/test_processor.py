@@ -331,3 +331,9 @@ def test_a_missing_performance_list_is_unknown_and_changes_no_thread_count(tmp_p
     assert "which are performance cores is unknown" in processor.summary(found)
     assert "0 performance" not in processor.summary(found)
     assert processor.without_cpu_numbers(found).describe()["performance_cores"] is None
+
+
+def test_empty_files_for_every_processor_kind_say_nothing_about_the_cores(tmp_path):
+    root = kinds_of_cores(linux_machine(tmp_path, paired(4)), cpu_core="", cpu_atom="")
+    found = read_linux(root, range(8))
+    assert counted(found) == (4, 0, 8, 1) and found.describe()["performance_cores"] == 4
