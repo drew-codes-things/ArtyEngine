@@ -118,8 +118,8 @@ processor once at start: the cores it may use, which of them are performance and
 and whether AVX2, AVX-512 and AMX are there. A container or service held to some cores or to a CPU quota counts only
 those. On Linux it reads `/proc/cpuinfo`, `/sys/devices/system/cpu`, the process affinity and the cgroup quota
 (versions 1 and 2); on Windows and macOS it asks the system. Where Linux names kinds of cores, only the cores it lists as
-performance cores count as such. A processor that cannot be read is `null` in the state,
-and the runtime's own defaults stay.
+performance cores count as such. A processor that cannot be read is `null` in the state, and the runtime's own
+defaults stay.
 
 | Setting in `model_settings` | Without it | Runtime argument |
 |---|---|---|
@@ -143,8 +143,9 @@ The engine leaves the runtime's defaults alone when:
 
 The runtime package holds one processor library per instruction set level and picks the best one the processor can run
 when it starts, so the engine does not choose one. `cpu_library` in `/api/ps` names the one that was loaded (`null` where it
-cannot be read, such as macOS). `/api/status` shows the processor under `processor`, with what a CPU-only load on the default runtime gets (no thread
-counts, and why, when it gets none); `/api/ps` shows `threads`, `prompt_threads`, `bound_to_performance_cores` and `why` for each loaded model.
+cannot be read, such as macOS). `/api/status` shows the processor under
+`processor`, with what a CPU-only load on the default runtime gets (no thread counts, and why, when it gets none);
+`/api/ps` shows `threads`, `prompt_threads`, `bound_to_performance_cores` and `why` for each loaded model.
 The same is logged once at start and printed by `--check-config`. `bench/bench.py --parts cpu` compares thread counts
 ([bench.md](bench.md)).
 
