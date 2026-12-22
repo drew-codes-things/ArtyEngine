@@ -24,6 +24,7 @@
 | `default_keep_alive` | `5m` | How long a model stays loaded after a request that names no `keep_alive`; `-1` keeps it loaded |
 | `load_timeout_seconds` | `600` | How long a model may take to load |
 | `main_model` | empty | A model the engine keeps loaded ([below](#the-main-model-and-idle-models)); empty for none |
+| `prompt_disk_mb` | `2048` | The most disk all saved fixed prompts together may take ([below](#the-fixed-prompt-on-disk)); `0` turns saving off for every model |
 | `trainer_url` | empty | A controller that gets `/busy` and `/done` around GPU requests; empty for none |
 | `pull_rate_bytes` | `4000000` | Download cap for pulls in bytes per second; `0` for no cap |
 | `pull_keep_free_mb` | `2048` | A pull is refused (507) before it downloads anything when it would leave less than this free on the store's disk |
@@ -174,6 +175,52 @@ With `main_model` set, that model is kept warm:
 The trainer controller (`trainer_url`) is not told about a warm load, so it never interrupts training; the load only
 happens when the card has the memory free. A model set to `rpc: always` is not kept warm. `/api/status` shows the state
 under `main_model` (`loaded`, `waiting` with the reason, or `asleep`).
+
+## The fixed prompt on disk
+
+Programs often send the same long setup (system prompt and tools) at the start of every chat, and the runtime reads it
+again after every restart, load or swap. For the main model the engine keeps the processed setup on disk and puts it back
+right after a load, before the first request is answered. `prompt_on_disk` in `model_settings` (`true` or `false`) turns
+this on for another model or off for the main one.
+
+What is fixed is found by comparing chats to `/api/chat`, `/api/generate` (not raw) and `/v1/chat/completions`:
+
+- only the setup before a chat's first other message counts: `system` and `developer` messages, the tools, and what the chat
+  template puts around them. The template is filled in with a random text in place of the user's message, so nothing the
+  user wrote is in the text that is compared;
+- the fixed part is the longest start that is the same, byte for byte, in the newest chat and at least two other chats.
+  Requests that share a message of 8 characters or more are one chat, so the turns of one chat never count as several.
+  When the setups differ, the part ends at the last line break before the difference;
+- nothing is saved when that part is under 2,000 characters or 1,024 tokens, or when it holds a piece of 16 characters
+  or more of a message from one of the last 16 chats.
+
+Saving waits until the model has been idle for 60 s. The engine then has the runtime read the fixed part alone into slot
+0 and save that slot. This takes the slot from the last chat, so that chat's next turn may be read again once. A request
+that comes during the reading ends it, and the engine tries again later. Only while the runtime writes the file does a
+request for that model wait, because the runtime does nothing else in that time; a write that takes over 30 s is ended by
+stopping the runtime. Checking and storing the file afterwards holds nobody up.
+
+A saved state belongs to one launch: the model's digest and files (size and time of change), the runtime release, the GPU
+backend, the chat template, and every argument the runtime was started with, such as context size, cache type, threads,
+layers and `extra_args`. After any change it is ignored and a new one is written. With an automatic context size the
+context can differ from load to load, so set `ctx` for the model. The runtime itself compares the restored tokens with
+each request and reuses only the start that is the same.
+
+A file is checked against its sha256 before each restore. A damaged, unfinished or unknown one is removed and never
+given to the runtime. A restore that fails, or takes longer than reading took (at least 2 s, at most 10 s), is given up,
+its file is removed, and the prompt is read as usual.
+
+At most 4 states are kept, within `prompt_disk_mb`; the one unused for longest goes first. Nothing is written when it
+would leave less than `pull_keep_free_mb` free. A model's files are removed when it is deleted, renamed or replaced, and at
+the next start when its setting is off. Not saved: embedding models, models spread over RPC workers, a runtime that is not
+a release this engine pins, and a runner whose adapters were changed through `/lora-adapters`.
+
+`/api/status` shows this under `saved_prompts`: `limit_mb`, `most_files`, `size_bytes`, `on_for` (loaded models it is on
+for), `problems` (the last reason nothing was saved or restored, per model) and `saved`, with for each state `model`,
+`tokens`, `size_bytes`, `saved_at`, `read_seconds` (how long reading the fixed part took when it was saved),
+`save_seconds`, `restored_at`, `restore_seconds` (the last restore, with its check), `reused_tokens` (what the runtime
+said it reused for the first chat after it) and `gained_seconds`. The gain is `read_seconds` less `restore_seconds`,
+measured on this machine, and stays `null` until a chat after a restore has reused at least 90% of the tokens.
 
 ## Load modes and load times
 

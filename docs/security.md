@@ -13,6 +13,21 @@ from a file only it and the runner can read (removed once the runner is up) and 
 programs on the machine can not use a runner directly. The runners' logs in `state_dir/logs` are written through a
 filter that takes out links and the runtime library's names.
 
+## The fixed prompt on disk
+
+For the main model, and models with `prompt_on_disk`, the engine keeps the processed form of the setup that several chats
+share in `state_dir/slots/<model>`, in files starting with `_fixed-` ([how](configuration.md#the-fixed-prompt-on-disk)).
+Such a file holds the setup's tokens, so treat it like the setup text itself. The folder is open to the engine's account
+only (0700), and so are the files (0600).
+
+Chats are not written: the runtime reads the fixed part alone before the slot is saved, no request reaches the slot until
+the file is written, and a file whose token count is not that of the fixed part is deleted. The engine cannot recognise
+chat text that a program puts into the system prompt itself, unless it repeats a message from one of the last 16 chats.
+If three chats carry the same private text in their system prompt, it counts as setup. Set `prompt_on_disk`
+to `false` for a model used that way.
+
+Slot files saved through `/slots` are separate: they hold whole chats, and only the program that asks for them decides that.
+
 ## The load test
 
 `POST /api/load-test` unloads idle models and loads one several times. It is open without a key to every request that
