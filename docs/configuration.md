@@ -37,7 +37,7 @@
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
-| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
+| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, `guess_ahead` ([guessing ahead](#guessing-ahead)), rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
 | `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
@@ -220,6 +220,56 @@ a runtime that is not a release this engine pins, and a runner whose adapters we
 for), `problems` (the last reason nothing was saved or restored, per model) and `saved`, with for each state `model`,
 `tokens`, `size_bytes`, `saved_at`, `read_seconds` (how long reading the marked text took when it was saved),
 `save_seconds`, `restored_at` and `restore_seconds` (the last restore, with its check).
+
+## Guessing ahead
+
+The runtime can guess the next words by looking them up in the chat itself, which can help when an answer repeats text
+it was given, as a code edit or a rewrite does. No second model is involved. `guess_ahead` in `model_settings` says
+whether a model uses it:
+
+- `auto` (the default): off until the model has been measured on this machine, then on only when the measurement says so;
+- `on`: on, whatever a measurement says;
+- `off`: off.
+
+The engine does not assume what the runtime calls this. It reads the runtime's `--help` and takes the option whose list
+of values holds `ngram-` types, choosing `ngram-mod` when it is listed. With a runtime that lists none, nothing is added
+to its command line and the status says so.
+
+### Measuring
+
+Nothing is measured until the owner asks:
+
+```bash
+python -m arty_engine guess-test <model>
+curl -s localhost:11438/api/guess-test -d '{"model": "<model>"}'
+```
+
+The test unloads every idle model, then loads this one twice, without and with guessing, and asks both the same things
+at temperature 0 with the same seed: a code edit, a rewrite and a free question, three times each, in short answers. It
+saves for each kind the tokens per second both ways and the share of guesses the runtime accepted, the extra card memory
+and the extra memory of the runtime process (read on Linux only; `null` where it cannot be read). Like the load test,
+it takes requests only from the engine's own machine, is refused while a model is answering or loading, and stops at once,
+recording nothing, when a request needs the engine.
+
+`auto` switches guessing on only when one kind gains at least 10% and none loses more than 3%, and the answers were the
+same text with and without it. The same comparison is made for a structured answer, a grammar, and, where the model has
+them, a tool call and a thinking answer, and with `parallel` above 1 for requests running together. A difference or a
+failure in any of these keeps `auto` off for the model, with the reason in the status. `on` is the owner's own choice
+and stays on; the status then says that the answers differed.
+
+A result belongs to the model file, the card and the runtime version it was measured with. When one of them changes it
+is void, guessing is off again and the status says which changed. Results are kept in `state_dir/guess_ahead.json`.
+
+### What wins, and where it is off
+
+- A model with an entry in `speculative`, a speculation argument in `extra_args`, or the runtime's own environment
+  variable for it, keeps exactly that; `guess_ahead` adds nothing.
+- Embedding models never guess.
+- A result measured with the card is not used by `auto` for a request that runs on the processor (`num_gpu: 0`).
+- A model that is spread over RPC workers cannot be measured.
+
+`/api/ps` and `/api/status` show `guess_ahead` for each loaded model: `setting`, `on` and `why` in words. `/api/status`
+also lists under `guess_ahead` every measured or recently requested model with its `measurement`.
 
 ## Load modes and load times
 

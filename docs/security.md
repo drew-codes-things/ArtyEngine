@@ -38,4 +38,5 @@ Slot files saved through `/slots` are separate: they hold whole chats, and only 
 comes from a loopback address. A reverse proxy or tunnel on the same machine connects from loopback as well, so the
 engine cannot tell whom it speaks for by the address. Requests with a header that proxies add (`Forwarded`, any
 `X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of these still passes: block
-`/api/load-test` in the proxy, or have it require a login.
+`/api/load-test` in the proxy, or have it require a login. `POST /api/guess-test`, which unloads idle models to measure
+[guessing ahead](configuration.md#guessing-ahead), is open in the same way and needs the same care.

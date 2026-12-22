@@ -57,6 +57,7 @@ why. [api.md](api.md) has the details of each route.
 |---|---|
 | Parallel slots, KV cache type, flash attention, batch sizes | `parallel`, `kv_cache_type`, `flash_attn`, `batch`, `ubatch`, for all models and per model in `model_settings` |
 | Speculative decoding (draft model or n-gram) | `speculative` |
+| Guessing ahead from the chat itself, switched on where a measurement shows a gain | `guess_ahead` in `model_settings`, `POST /api/guess-test` ([how](configuration.md#guessing-ahead)) |
 | Vision projector files | Pulled with the model and passed at load |
 | LoRA adapters | `lora` in `model_settings`, or `ADAPTER` in a recipe |
 | Rope and YaRN scaling | `rope_scaling`, `rope_scale`, `rope_freq_base`, `rope_freq_scale`, `yarn_orig_ctx` in `model_settings` |
