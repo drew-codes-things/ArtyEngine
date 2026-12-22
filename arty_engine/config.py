@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .aliases import alias_targets
-from .model_settings import RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings
+from .model_settings import AUTO_PARALLEL, RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings
 from .remote import check_remote_models, is_remote_name
 from .rpc import RpcWorker, parse_workers
 from .store import parse_name
@@ -64,7 +64,7 @@ class Config:
     flash_attn: str = "auto"
     batch: int = 1024
     ubatch: int = 512
-    parallel: int = 1
+    parallel: int | str = 1
     cache_ram_mb: int = 1024
     fit_target_mb: int = 256
     compact_tool_json: bool = True
@@ -95,6 +95,7 @@ class Config:
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
         check_main_model(self.main_model)
+        check_slot_count(self.parallel)
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)
@@ -193,6 +194,11 @@ SINGLE_WORD = re.compile(r"[a-z0-9][a-z0-9-]*", re.I)
 
 def is_single_word(word) -> bool:
     return isinstance(word, str) and bool(SINGLE_WORD.fullmatch(word))
+
+
+def check_slot_count(value) -> None:
+    if value != AUTO_PARALLEL and (not isinstance(value, int) or isinstance(value, bool)):
+        raise ValueError(f"parallel must be a whole number or {AUTO_PARALLEL}")
 
 
 def check_main_model(name) -> None:

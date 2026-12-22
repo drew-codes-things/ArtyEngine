@@ -11,7 +11,7 @@ from .backend import CPU, CUDA, Machine
 from .formats import (CARD, FITS, FORMAT_TOKEN, PROCESSOR, Hardware, Offer, alternatives, described, format_token,
                       recommend)
 from .gguf import GgufError
-from .model_settings import context_size, run_settings
+from .model_settings import context_size, run_settings, sizing_slots
 from .runtime import runs_a_pinned_release
 from .store import MODEL_LAYER, ModelNotFound, parse_name
 
@@ -292,7 +292,7 @@ def context_cost(engine, models: list, settings: dict, asked: int | None) -> tup
     if model.context_length:
         ctx = min(ctx, model.context_length)
     run = run_settings(settings)
-    shape = kv_shape(model.gguf, run.get("parallel", engine.config.parallel), run.get("ubatch", engine.config.ubatch))
+    shape = kv_shape(model.gguf, sizing_slots(run.get("parallel", engine.config.parallel)), run.get("ubatch", engine.config.ubatch))
     return ctx, shape.megabytes(ctx, run.get("kv_cache_type", engine.config.kv_cache_type)), ""
 
 

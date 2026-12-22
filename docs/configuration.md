@@ -17,7 +17,7 @@
 | `kv_cache_type` | `q8_0` | KV cache type |
 | `flash_attn` | `auto` | Flash attention |
 | `batch`, `ubatch` | `1024`, `512` | Batch sizes |
-| `parallel` | `1` | Slots per model |
+| `parallel` | `1` | Slots per model, or `"auto"` ([below](#slots)) |
 | `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
 | `fit_target_mb` | `256` | Headroom the runtime leaves when it fits layers on the card |
 | `compact_tool_json` | `true` | Writes tool definitions into the prompt without spaces (fewer prompt tokens) |
@@ -323,6 +323,16 @@ container) that way.
 `draft_ctx` is accepted in `speculative` but not passed to the runtime yet. Pulls from Hugging Face send `HF_TOKEN`
 from the environment when it is set, for gated repositories. Without it, Hugging Face answers 401 for a repository
 that is missing, private or gated, and the engine passes that on as 404; a refused token is a 502.
+
+## Slots
+
+`"parallel": "auto"` picks the slots when a model loads: as many as fit in the free memory with the engine's own
+memory estimate, at most 4, each with the context one slot would have had (the runtime is given that context times
+the slots). Loaded models are not unloaded to make room for extra slots. It takes one slot when free memory can't be
+read, for embedding models, with `speculative` set (guessing ahead), when the model is spread over `rpc_workers`,
+when the file doesn't give the attention shape, and when `extra_args` set the slots, the context or the guessing by
+hand. `/api/ps` and `/api/status` show `slots` and, for `auto`, `slots_note` with the reason. The automatic context
+size is worked out for one slot first, so with no context set it usually leaves room for only one.
 
 ## Automatic context size
 

@@ -1,0 +1,88 @@
+import socket
+
+import pytest
+
+from arty_engine.config import Config
+from arty_engine.gpu import GpuMemory
+from arty_engine.runner import RunnerPool
+from arty_engine.store import ModelStore
+from engine_harness import RunningEngine, http_json
+from fake_runner import FakeLauncher
+from fake_store import QWEN3, add_model, build_store
+
+
+def auto_engine(tmp_path, free_mb, **settings):
+    build_store(tmp_path / "other")
+    add_model(tmp_path / "other", "auto", "latest", QWEN3, {"blk.0.w": (10, 10)})
+    config = Config(store=str(tmp_path / "own"), model_roots=[str(tmp_path / "other")], state_dir=str(tmp_path / "state"),
+                    runner_binary="/opt/runtime/server", load_overhead_mb=100, vram_budget_mb=100000, parallel="auto",
+                    auto_ctx=False, default_ctx=8192, **settings)
+    launcher = FakeLauncher()
+    cards = [] if free_mb is None else [GpuMemory(total_mb=free_mb, used_mb=0)]
+    pool = RunnerPool(config, ModelStore(config.roots), launcher=launcher, memories=lambda: list(cards), ram=lambda: 64000)
+    return pool, launcher
+
+
+def loaded_with(pool, launcher, name="auto:latest", ctx=None):
+    runner, _ = pool.acquire(pool.store.get(name), ctx)
+    arguments = launcher.launched[-1].arguments
+    found = (runner.slots, int(arguments[arguments.index("-np") + 1]), int(arguments[arguments.index("-c") + 1]), runner.plan.ctx,
+             runner.plan.slots_note)
+    pool.shutdown()
+    return found
+
+
+@pytest.mark.parametrize("free_mb, slots", [(24000, 4), (2400, 2), (1500, 1)])
+def test_auto_takes_as_many_slots_as_fit_and_keeps_the_context_of_each(tmp_path, free_mb, slots):
+    pool, launcher = auto_engine(tmp_path, free_mb)
+    runner_slots, argument_slots, total_ctx, ctx, note = loaded_with(pool, launcher)
+    assert (runner_slots, argument_slots, total_ctx, ctx) == (slots, slots, 8192 * slots, 8192)
+    assert f"{slots} slots of 8192 tokens fit" in note
+
+
+@pytest.mark.parametrize("free_mb, settings, why", [
+    (None, {}, "could not be read"),
+    (24000, {"speculative": {"auto:latest": {"spec_type": "ngram-mod"}}}, "guesses ahead"),
+    (24000, {"extra_args": {"auto:latest": ["--ctx-size", "4096"]}}, "by hand"),
+], ids=["unreadable", "guessing", "by_hand"])
+def test_auto_takes_one_slot_and_says_why(tmp_path, free_mb, settings, why):
+    pool, launcher = auto_engine(tmp_path, free_mb, **settings)
+    runner_slots, argument_slots, total_ctx, ctx, note = loaded_with(pool, launcher)
+    assert (runner_slots, argument_slots, total_ctx, ctx) == (1, 1, 8192, 8192)
+    assert why in note
+
+
+def test_auto_takes_one_slot_on_workers_of_other_machines(tmp_path):
+    listener = socket.create_server(("127.0.0.1", 0))
+    pool, launcher = auto_engine(tmp_path, 24000, rpc_workers=[f"127.0.0.1:{listener.getsockname()[1]}"],
+                                 model_settings={"auto:latest": {"rpc": "always"}})
+    pool.health.check = lambda workers, **kwargs: list(workers)
+    runner_slots, _, total_ctx, _, note = loaded_with(pool, launcher)
+    listener.close()
+    assert (runner_slots, total_ctx) == (1, 8192) and "other machines" in note
+
+
+def test_the_status_says_how_many_slots_and_why(tmp_path):
+    engine = RunningEngine(tmp_path, {"/v1/chat/completions": {"json": {"choices": [{"message": {"content": "hi"}}]}}},
+                           parallel="auto", vram_budget_mb=100000)
+    try:
+        http_json(f"{engine.url}/api/chat", {"model": "qwen3:14b", "stream": False, "messages": [{"role": "user", "content": "hi"}]})
+        entry = http_json(f"{engine.url}/api/ps")["models"][0]
+    finally:
+        engine.close()
+    assert entry["slots"] >= 1 and entry["slots_note"]
+
+
+@pytest.mark.parametrize("settings", [{"parallel": "many"}, {"model_settings": {"m": {"parallel": 0}}}])
+def test_a_wrong_slot_count_is_refused(settings):
+    with pytest.raises(ValueError):
+        Config(**settings)
+
+
+def test_slots_set_by_hand_in_extra_args_are_the_slots_the_engine_hands_out(tmp_path):
+    pool, launcher = auto_engine(tmp_path, 24000, extra_args={"auto:latest": ["--parallel", "3"]})
+    runner, _ = pool.acquire(pool.store.get("auto:latest"), None)
+    arguments = launcher.launched[0].arguments
+    assert runner.slots == 3 and arguments[arguments.index("-np") + 1] == "1"
+    assert arguments[-2:] == ["--parallel", "3"] and "by hand" in runner.plan.slots_note
+    pool.shutdown()

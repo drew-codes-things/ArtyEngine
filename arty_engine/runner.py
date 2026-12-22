@@ -19,16 +19,16 @@ from pathlib import Path
 
 from . import gpu, loadmode, rpc
 from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
-                      AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb,
-                      kv_shape, largest_count)
+                      AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, gpu_usable_mb,
+                      kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
 from .scrub import scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (FAIL, IDLE_SETTING, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
-                             run_arguments, run_settings)
+from .model_settings import (AUTO_PARALLEL, FAIL, IDLE_SETTING, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments,
+                             layout_for, run_arguments, run_settings, sizing_slots)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .runtime import SERVER, binary_in, locate_binary
 from .store import Model, ModelNotFound, ModelStore, parse_name
@@ -113,6 +113,15 @@ CACHE_TYPE_FLAGS = {"-ctk": 0, "--cache-type-k": 0, "-ctv": 1, "--cache-type-v":
 UNKNOWN_LIMIT_FOR_DEFAULT = 2 ** 31 - 1
 ON_THE_CPU = "=CPU"
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
+MOST_AUTO_SLOTS = 4
+SLOT_FLAGS = ("-np", "--parallel")
+OWN_CONTEXT_OR_GUESSING_FLAGS = ("-c", "--ctx-size", "--spec-type", "-md", "--model-draft", "--rpc")
+UNREADABLE_SLOTS = "one slot: free memory could not be read"
+UNKNOWN_SHAPE_SLOTS = "one slot: the model's attention shape is not in its file"
+EMBEDDING_SLOTS = "one slot: the memory an embedding model takes per slot is not estimated"
+GUESSING_SLOTS = "one slot: the model guesses ahead (speculative)"
+WORKER_SLOTS = "one slot: the model is spread over workers on other machines"
+BY_HAND_SLOTS = "one slot asked of the engine: extra_args set the slots, context or guessing by hand"
 
 
 def cache_types_in(extra_args: list, default: str) -> list[str]:
@@ -126,6 +135,41 @@ def cache_types_in(extra_args: list, default: str) -> list[str]:
             value = arguments[position + 1] if position + 1 < len(arguments) else default
         types[CACHE_TYPE_FLAGS[flag]] = value
     return types
+
+
+def flag_value(extra_args: list, flags: tuple) -> str | None:
+    arguments = [str(item) for item in extra_args]
+    found = None
+    for position, argument in enumerate(arguments):
+        flag, joined, value = argument.partition("=")
+        if flag in flags:
+            found = value if joined else (arguments[position + 1] if position + 1 < len(arguments) else "")
+    return found
+
+
+def asks_for_auto_slots(config: Config, plan) -> bool:
+    return plan.run.get("parallel", config.parallel) == AUTO_PARALLEL
+
+
+def slots_of(config: Config, plan) -> int:
+    return plan.fitted_slots if asks_for_auto_slots(config, plan) else plan.run.get("parallel", config.parallel)
+
+
+def total_context(config: Config, plan) -> int:
+    return plan.ctx * plan.fitted_slots if asks_for_auto_slots(config, plan) else plan.ctx
+
+
+def slots_the_runtime_gets(config: Config, plan) -> int:
+    by_hand = flag_value(plan.extra_args, SLOT_FLAGS)
+    return gate_slots(slots_of(config, plan) if by_hand is None else by_hand)
+
+
+def gate_slots(asked) -> int:
+    try:
+        count = int(asked)
+    except ValueError:
+        return 1
+    return count if count > 0 else MOST_AUTO_SLOTS
 
 
 def lays_out_by_hand(settings: dict, load_options: dict) -> bool:
@@ -170,6 +214,8 @@ class LaunchPlan:
     thread_choice: ThreadChoice = ThreadChoice(RUNTIME_DEFAULT)
     load_choice: LoadChoice = LoadChoice(loadmode.RUNTIME_DEFAULT)
     purpose: str = ""
+    fitted_slots: int = 1
+    slots_note: str = ""
 
     @property
     def key(self) -> tuple:
@@ -256,6 +302,7 @@ class Runner:
     cpu_library: str = ""
     abandoned: bool = False
     rests: bool = True
+    slots: int = 1
 
     @property
     def name(self) -> str:
@@ -311,7 +358,7 @@ def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path 
     model = plan.model
     run = plan.run
     arguments = [plan.runtime.runner_binary, "--model", str(model.model_path), "--host", "127.0.0.1", "--port", str(port),
-                 "--no-webui", "--offline", "-c", str(plan.ctx), "-np", str(run.get("parallel", config.parallel)), "-a", model.name,
+                 "--no-webui", "--offline", "-c", str(total_context(config, plan)), "-np", str(slots_of(config, plan)), "-a", model.name,
                  "--fit-target", str(config.fit_target_mb), "--no-warmup", "--metrics"]
     if key_file:
         arguments += ["--api-key-file", str(key_file)]
@@ -496,7 +543,7 @@ class RunnerPool:
                           cpu_only: bool) -> tuple[AutoContext | None, str]:
         run = run_settings(settings)
         cache_type = run.get("kv_cache_type", self.config.kv_cache_type)
-        parallel, ubatch = run.get("parallel", self.config.parallel), run.get("ubatch", self.config.ubatch)
+        parallel, ubatch = sizing_slots(run.get("parallel", self.config.parallel)), run.get("ubatch", self.config.ubatch)
         models = [model] + ([self.store.get(self.resolve_name(speculative.draft))] if speculative.draft else [])
         shapes = tuple(kv_shape(found.gguf, parallel, ubatch) for found in models)
         if any(shape.is_unknown for shape in shapes):
@@ -649,12 +696,12 @@ class RunnerPool:
         if plan.draft_path:
             files += plan.draft_path.stat().st_size
         cache_type = plan.run.get("kv_cache_type", self.config.kv_cache_type)
-        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
+        ctx, slots = total_context(self.config, plan), slots_of(self.config, plan)
+        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, ctx, cache_type, slots,
                                                            plan.run.get("ubatch", self.config.ubatch))
         if plan.draft_path and not plan.model.is_embedding:
             draft = self.store.get(self.resolve_name(plan.speculative.draft))
-            kv += kv_cache_mb(draft, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
-                              plan.run.get("ubatch", self.config.ubatch))
+            kv += kv_cache_mb(draft, ctx, cache_type, slots, plan.run.get("ubatch", self.config.ubatch))
         return int(files / gpu.MIB) + kv + self.config.load_overhead_mb
 
     def estimate_mb(self, plan: LaunchPlan) -> int:
@@ -884,8 +931,48 @@ class RunnerPool:
         estimate = self.estimate_mb(plan)
         if not purpose:
             self._make_room(estimate, plan.model.name)
+        if asks_for_auto_slots(self.config, plan):
+            plan = self._with_fitted_slots(plan)
+            estimate = self.estimate_mb(plan)
         plan = replace(plan, thread_choice=self._thread_choice(plan))
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
+
+    def _with_fitted_slots(self, plan: LaunchPlan) -> LaunchPlan:
+        obstacle = self._single_slot_reason(plan)
+        if obstacle:
+            return replace(plan, fitted_slots=1, slots_note=obstacle)
+        try:
+            usable = self._usable_for_slots(plan)
+            if usable is None:
+                return replace(plan, fitted_slots=1, slots_note=UNREADABLE_SLOTS)
+            fitting = [count for count in range(2, MOST_AUTO_SLOTS + 1)
+                       if self.full_estimate_mb(replace(plan, fitted_slots=count)) <= usable]
+        except (OSError, ValueError, ModelNotFound) as error:
+            log.warning("could not read memory to choose the slots of %s (%s); using one", plan.model.name, error)
+            return replace(plan, fitted_slots=1, slots_note=UNREADABLE_SLOTS)
+        count = max(fitting, default=1)
+        note = (f"{count} slots of {plan.ctx} tokens fit in the {usable} MiB usable"
+                f"{f' (at most {MOST_AUTO_SLOTS})' if count == MOST_AUTO_SLOTS else ''}")
+        return replace(plan, fitted_slots=count, slots_note=note)
+
+    def _single_slot_reason(self, plan: LaunchPlan) -> str:
+        if plan.model.is_embedding:
+            return EMBEDDING_SLOTS
+        if plan.speculative.enabled:
+            return GUESSING_SLOTS
+        if plan.workers:
+            return WORKER_SLOTS
+        if flag_value(plan.extra_args, SLOT_FLAGS + OWN_CONTEXT_OR_GUESSING_FLAGS) is not None:
+            return BY_HAND_SLOTS
+        return UNKNOWN_SHAPE_SLOTS if kv_shape(plan.model.gguf).is_unknown else ""
+
+    def _usable_for_slots(self, plan: LaunchPlan) -> int | None:
+        reading = self._memory_reading(plan.model.name, plan.settings, plan.cpu_only)
+        if reading is None:
+            return None
+        if plan.cpu_only:
+            return None if reading.ram_free_mb is None else usable_ram_mb(reading.ram_free_mb)
+        return gpu_usable_mb(reading, 0) if reading.gpu_free_mb else None
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
         passed_on = [] if plan.model.is_embedding else plan.extra_args
@@ -1176,7 +1263,7 @@ class RunnerPool:
             process = self.launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
                                     start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
-                            api_key=api_key, key_file=key_file)
+                            api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan))
             with self.state:
                 self.loading[id(runner)] = runner
             try:

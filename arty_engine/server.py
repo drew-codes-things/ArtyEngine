@@ -430,6 +430,7 @@ def ps_entry(runner: Runner) -> dict:
             "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary),
             "processor": processor_entry(runner),
             "load_mode": {"mode": runner.plan.run.get("load_mode"), "why": runner.plan.load_choice.why},
+            "slots": runner.slots, "slots_note": runner.plan.slots_note,
             "load_seconds": round(runner.load_seconds, 3)}
 
 
