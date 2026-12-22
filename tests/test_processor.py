@@ -315,3 +315,19 @@ def test_a_release_is_recognised_by_where_the_binary_really_is(tmp_path, monkeyp
 
 def test_a_release_whose_number_only_starts_like_a_pinned_one_is_not_pinned():
     assert not runs_a_pinned_release("/srv/runtime-b121100-linux-x64/arty-runtime-server")
+
+
+@pytest.mark.parametrize("performance_list", [None, ""], ids=["unreadable", "empty"])
+def test_a_missing_performance_list_is_unknown_and_changes_no_thread_count(tmp_path, performance_list):
+    root = linux_machine(tmp_path, paired(6) + single(8, start=12), slow="12-19")
+    listed = root / "sys/devices/cpu_core/cpus"
+    listed.unlink()
+    if performance_list is not None:
+        write(listed, performance_list)
+    found = read_linux(root, range(20))
+    shown = found.describe()
+    assert (shown["cores"], shown["performance_cores"], shown["efficiency_cores"]) == (14, None, None)
+    assert chosen(found) == (13, 14) and not choose_threads(found).binds
+    assert "which are performance cores is unknown" in processor.summary(found)
+    assert "0 performance" not in processor.summary(found)
+    assert processor.without_cpu_numbers(found).describe()["performance_cores"] is None

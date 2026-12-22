@@ -66,6 +66,7 @@ class Processor:
     sockets: int = 0
     cpu_limit: int | None = None
     instruction_sets: tuple = ()
+    kinds_known: bool = True
 
     @property
     def performance_cores(self) -> int:
@@ -87,9 +88,10 @@ class Processor:
 
     def describe(self) -> dict:
         found = dict(self.instruction_sets)
+        counts_known = bool(self.cores) and self.kinds_known
         return {"cores": len(self.cores) or None, "logical_cpus": self.logical or None,
-                "performance_cores": self.performance_cores if self.cores else None,
-                "efficiency_cores": self.efficiency_cores if self.cores else None, "sockets": self.sockets or None,
+                "performance_cores": self.performance_cores if counts_known else None,
+                "efficiency_cores": self.efficiency_cores if counts_known else None, "sockets": self.sockets or None,
                 "cpu_limit": self.cpu_limit, "instruction_sets": {name: found.get(name) for name in INSTRUCTION_SETS}}
 
 
@@ -163,10 +165,11 @@ def grouped_cores(places: dict, slow: frozenset) -> tuple:
     return tuple(Core(tuple(sorted(cpus)), socket, fast=cpus[0] not in slow) for (_, socket), cpus in members.items())
 
 
-def slow_cpus(root: Path, cpus) -> frozenset:
+def slow_cpus(root: Path, cpus) -> frozenset | None:
     if not any(text_of(path) for path in root.glob(KINDS_OF_CORES)):
         return frozenset()
-    return frozenset(cpus) - cpu_numbers(text_of(root / PERFORMANCE_CPUS))
+    performance = text_of(root / PERFORMANCE_CPUS)
+    return frozenset(cpus) - cpu_numbers(performance) if performance else None
 
 
 def sysfs_places(root: Path, allowed: list) -> dict:
@@ -191,9 +194,10 @@ def linux_processor(root: Path = Path("/"), allowed=None, cgroup: Path = CGROUP_
     allowed = sorted(os.sched_getaffinity(0) if allowed is None else allowed)
     blocks = cpuinfo_blocks(text_of(root / CPUINFO))
     places = sysfs_places(root, allowed) or cpuinfo_places(blocks, allowed)
-    cores = grouped_cores(places, slow_cpus(root, places))
+    slow = slow_cpus(root, places)
+    cores = grouped_cores(places, slow or frozenset())
     return Processor(LINUX, cores, len(places), len({core.socket for core in cores}), cgroup_cpu_limit(cgroup, listing),
-                     cpuinfo_instruction_sets(blocks))
+                     cpuinfo_instruction_sets(blocks), kinds_known=slow is not None)
 
 
 def cpus_in_groups(record: bytes, count: int) -> tuple:
@@ -330,7 +334,7 @@ def threads_for_load(processor: Processor, run: dict, extra_args: list, runner_b
 
 def without_cpu_numbers(processor: Processor) -> Processor:
     return Processor(processor.system, tuple(Core((), core.socket, core.fast) for core in processor.cores), processor.logical,
-                     processor.sockets, processor.cpu_limit, processor.instruction_sets)
+                     processor.sockets, processor.cpu_limit, processor.instruction_sets, processor.kinds_known)
 
 
 def library_in(text: str) -> str:
@@ -386,7 +390,8 @@ def summary(processor: Processor, choice: ThreadChoice | None = None) -> str:
     choice = choice or choose_threads(processor)
     given = (f"generate with {choice.threads} threads and read prompts with {choice.prompt_threads} ({choice.why})"
              if choice.threads else f": {choice.why}")
-    return (f"{len(processor.cores)} usable cores ({processor.performance_cores} performance, {processor.efficiency_cores} "
-            f"efficiency), {processor.logical} logical CPUs, sockets: {processor.sockets}, instruction sets: "
-            f"{', '.join(sets) or 'none of ' + ', '.join(INSTRUCTION_SETS)}; models on the processor"
+    kinds = (f"{processor.performance_cores} performance, {processor.efficiency_cores} efficiency" if processor.kinds_known
+             else "which are performance cores is unknown")
+    return (f"{len(processor.cores)} usable cores ({kinds}), {processor.logical} logical CPUs, sockets: {processor.sockets}, "
+            f"instruction sets: {', '.join(sets) or 'none of ' + ', '.join(INSTRUCTION_SETS)}; models on the processor"
             f"{' ' if choice.threads else ''}{given}")
