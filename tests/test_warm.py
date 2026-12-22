@@ -278,6 +278,20 @@ def test_an_unload_in_the_middle_of_a_request_s_load_takes_effect_after_the_requ
     pool.shutdown()
 
 
+@pytest.mark.parametrize("main_model", ["", OTHER])
+def test_an_unload_in_the_middle_of_a_request_s_load_leaves_a_model_that_is_not_the_main_one(tmp_path, main_model):
+    _, pool, store, launcher, _ = make_keeper(tmp_path, main_model=main_model, launcher=slow_main_model(), load_timeout_seconds=30)
+    answers = []
+    asking = threading.Thread(target=lambda: answers.append(load_once(pool, store)))
+    asking.start()
+    wait_until(lambda: pool.loading)
+    assert not pool.unload(MODEL)
+    launcher.launched[0].server.loading = False
+    asking.join(20)
+    assert answers[0].alive and names(pool) == [MODEL]
+    pool.shutdown()
+
+
 def test_nothing_loads_after_the_engine_began_to_stop(tmp_path):
     keeper, pool, store, launcher, _ = make_keeper(tmp_path)
     pool.shutdown()

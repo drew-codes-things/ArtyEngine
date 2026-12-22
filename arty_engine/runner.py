@@ -1056,6 +1056,7 @@ class RunnerPool:
                 runner.plan.model = model
 
     def unload(self, name: str, rest: bool = True) -> bool:
+        is_main_model = name == self.main_model()
         with self.state:
             if rest:
                 self.rested.add(name)
@@ -1065,7 +1066,7 @@ class RunnerPool:
                     continue
                 if loading.plan.purpose:
                     loading.abandoned = True
-                else:
+                elif is_main_model:
                     loading.unload_requested = True
                     loading.rests = rest
         if not runner:
