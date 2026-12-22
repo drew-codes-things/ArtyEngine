@@ -36,6 +36,7 @@ CHUNK_BYTES = 256 * 1024
 REQUEST_TIMEOUT_SECONDS = 60
 SPLIT_FILE = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
 USER_AGENT = "arty-engine/0.1"
+MAX_LISTING_BYTES = 16 * 1024 * 1024
 PROJECTOR_PREFERENCE = ("f16", "bf16", "q8_0", "")
 HF_SOURCE = "Hugging Face"
 HF_NAME_FORM = "hf.co/<owner>/<repo>:<quant>"
@@ -110,7 +111,10 @@ def _refusal_of(error: urllib.error.HTTPError, url: str, source: str) -> PullErr
 def get_json(url: str, source: str):
     try:
         with _open(url) as response:
-            return json.loads(response.read())
+            body = response.read(MAX_LISTING_BYTES + 1)
+        if len(body) > MAX_LISTING_BYTES:
+            raise PullError(f"{source} sent {url} as more than {MAX_LISTING_BYTES} bytes, which the engine won't read")
+        return json.loads(body)
     except urllib.error.HTTPError as error:
         raise _refusal_of(error, url, source) from error
     except (urllib.error.URLError, OSError, http.client.HTTPException) as error:

@@ -285,6 +285,17 @@ def asked_context(value) -> int | None:
         raise AdviceError(str(error)) from error
 
 
+def listed_files(engine, repo) -> list:
+    if not engine.listing_lock.acquire(blocking=False):
+        raise AdviceError("another file list is being read; ask again when it is done", HTTPStatus.CONFLICT)
+    try:
+        return pull.hf_siblings(pull.get_json(pull.HF_API.format(repo=f"{repo.namespace}/{repo.model}"), pull.HF_SOURCE))
+    except pull.PullError as error:
+        raise AdviceError(str(error), error.status) from error
+    finally:
+        engine.listing_lock.release()
+
+
 def advise(engine, request: dict) -> dict:
     name = request.get("model") or request.get("name")
     if not isinstance(name, str) or not name:
@@ -295,12 +306,7 @@ def advise(engine, request: dict) -> dict:
     cpu_only = request.get("num_gpu") == 0
     repo = repo_of(engine, name)
     repo_name = f"hf.co/{repo.namespace}/{repo.model}"
-    try:
-        listing = pull.get_json(pull.HF_API.format(repo=f"{repo.namespace}/{repo.model}"), pull.HF_SOURCE)
-        siblings = pull.hf_siblings(listing)
-    except pull.PullError as error:
-        raise AdviceError(str(error), error.status) from error
-    offers, projector = offers_in(siblings, repo_name)
+    offers, projector = offers_in(listed_files(engine, repo), repo_name)
     if not offers:
         raise AdviceError(f"{repo_name} lists no GGUF model file", HTTPStatus.NOT_FOUND)
     installed = installed_from(engine, repo)

@@ -1,4 +1,6 @@
+import io
 import json
+import threading
 
 import pytest
 
@@ -170,6 +172,50 @@ def test_an_installed_helper_does_not_give_the_context_cost(engine_for, tmp_path
     install(tmp_path, "tiny", "tiny-F16.gguf")
     answer = advice(engine)
     assert answer["context_memory_mb"] is None and "is not counted" in answer["notes"][0]
+
+
+def test_only_one_file_list_is_read_at_a_time(engine_for, monkeypatch):
+    engine = engine_for()
+    reading, finish = threading.Event(), threading.Event()
+
+    def slow_listing(url, source):
+        reading.set()
+        finish.wait(10)
+        return {"siblings": list(LISTING)}
+    monkeypatch.setattr(pull, "get_json", slow_listing)
+    first = []
+    thread = threading.Thread(target=lambda: first.append(advice(engine)))
+    thread.start()
+    assert reading.wait(10)
+    threading.Timer(3, finish.set).start()
+    code, answer = error_of(lambda: advice(engine))
+    finish.set()
+    thread.join(10)
+    assert code == 409 and "being read" in answer["error"] and first[0]["recommended"]
+    assert advice(engine)["recommended"]
+
+
+def test_a_file_list_that_can_not_be_read_leaves_the_next_one_free(engine_for, monkeypatch):
+    engine = engine_for()
+
+    def broken(url, source):
+        raise pull.PullError("no list")
+    with monkeypatch.context() as patched:
+        patched.setattr(pull, "get_json", broken)
+        assert error_of(lambda: advice(engine))[0] == 502
+    assert advice(engine)["recommended"]
+
+
+@pytest.mark.parametrize("extra, refused", [(0, False), (1, True)])
+def test_a_file_list_past_the_size_limit_is_not_read(monkeypatch, extra, refused):
+    listing = b'{"siblings": []}'
+    body = listing + b" " * (16 * 1024 * 1024 - len(listing) + extra)
+    monkeypatch.setattr(pull, "_open", lambda url: io.BytesIO(body))
+    if refused:
+        with pytest.raises(pull.PullError, match="more than"):
+            pull.get_json("https://example.invalid/list", "somewhere")
+    else:
+        assert pull.get_json("https://example.invalid/list", "somewhere") == {"siblings": []}
 
 
 def test_asking_downloads_and_changes_nothing(engine_for, tmp_path):

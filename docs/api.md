@@ -139,7 +139,8 @@ name can take it (400), and an internal model's name answers 409.
 `POST /api/formats` with `{"model": "hf.co/<owner>/<repo>", "num_ctx": 8192}`, or `python3 -m arty_engine formats
 <model> [--ctx N] [--cpu] [--json]`, reads the repository's file list from Hugging Face and says which GGUF suits this
 machine. `model` may also be a short name or an installed model. `num_gpu: 0` (`--cpu`) answers for the processor, as
-does a machine without a card. Nothing is downloaded, loaded or changed.
+does a machine without a card. Nothing is downloaded, loaded or changed. One file list is read at a time (409 for another meanwhile), and one over
+16 MiB is refused, here and for a pull.
 
 The answer holds `recommended`, `why`, `smaller`, `better`, every model file in `files` (with `recommendable` and
 `not_recommended_because`), `machine`, `device`, `context_length` and `notes`. `pull` is the name to hand to
