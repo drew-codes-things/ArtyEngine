@@ -152,6 +152,7 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
   half as many weights as the largest one, going by its size and format, or else one whose name marks it as a helper
   while other files' names do not. A format of fewer than 4 bits per weight counts as 4 when it sets what the largest
   one holds, because small models keep much of a low-bit file at higher precision. Projectors (`mmproj`) are not listed; their memory is counted.
+- A file the list gives no size for, or a size that is not between 1 byte and 1 TiB, is never recommended.
 - `MXFP4` and `NVFP4` work on every card. They get the FP4 speed-up only when every NVIDIA card in the machine has
   compute capability 12.x and the runtime is a pinned build for CUDA 12.8 or newer; elsewhere they run without it, the
   `speed` words say so, and they are chosen by quality and size like any other format. The ternary formats `TQ1_0` and `TQ2_0` have no CUDA or

@@ -272,6 +272,15 @@ def test_a_small_model_is_advised_to_take_its_best_file(engine_for, monkeypatch)
     assert advice(engine_for(spread_listing("0.5B")))["recommended"]["format"] == "Q8_0"
 
 
+@pytest.mark.parametrize("size", [0, -5, 10 ** 18, 10 ** 400, float("nan"), float("inf"), "big", True])
+@pytest.mark.parametrize("bad", ["model-F16.gguf", "junk.gguf", "mmproj-F16.gguf"])
+def test_a_bad_size_drops_that_entry_only(engine_for, size, bad):
+    answer = advice(engine_for([*MAIN_FILES, {"rfilename": bad, "size": size}]))
+    assert answer["recommended"]["file"] == "model-Q8_0.gguf"
+    if bad in by_file(answer):
+        assert by_file(answer)[bad]["size_mb"] is None and not by_file(answer)[bad]["recommendable"]
+
+
 @pytest.fixture
 def card_room(monkeypatch):
     monkeypatch.setattr(advisor, "gpu_usable_mb", lambda reading, main: 10000)

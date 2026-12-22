@@ -21,6 +21,7 @@ HELPER_NAME = re.compile(r"(?<![a-z])(draft|mtp|dflash|eagle3|projector|vocoder|
 HELPER_SHARE_OF_WEIGHTS = 0.5
 MOST_BITS_PER_WEIGHT = 32.0
 REFERENCE_FEWEST_BITS = 4.0
+MOST_FILE_BYTES = 1024 ** 4
 CUDA_BUILD = re.compile(r"cuda-(\d+)\.(\d+)")
 FIRST_CUDA_WITH_FP4 = (12, 8)
 NATIVE_FP4_COMPUTE_MAJOR = 12
@@ -79,7 +80,7 @@ def installed_from(engine, repo) -> dict:
 
 def listed_size(entry: dict) -> int | None:
     size = (entry.get("lfs") or {}).get("size") or entry.get("size")
-    if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
+    if isinstance(size, bool) or not isinstance(size, int) or not 0 < size <= MOST_FILE_BYTES:
         return None
     return size
 
@@ -98,7 +99,7 @@ def single_offer(siblings: list, entry: dict, repo_name: str) -> Offer:
     size = listed_size(entry)
     offer = Offer(file, None if size is None else size // MIB, token)
     if size is None:
-        return replace(offer, problem="the file list gives no size for it")
+        return replace(offer, problem="the file list gives no size for it, or one that can't be right")
     if not token:
         return offer
     if pulled_by(siblings, token) != file:
