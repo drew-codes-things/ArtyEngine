@@ -403,6 +403,11 @@ def test_a_shorter_helper_name_does_not_take_the_place_of_the_model_in_a_pull(en
 
 @pytest.mark.parametrize("names, taken", [
     (["mtp-Q8_0.gguf", "model-Q8_0.gguf"], "model-Q8_0.gguf"), (["mtp-Q8_0.gguf"], "mtp-Q8_0.gguf"),
+    (["embd-Q8_0.gguf", "Model-8B-Q8_0.gguf"], "Model-8B-Q8_0.gguf"), (["embd-Q8_0.gguf"], "embd-Q8_0.gguf"),
+    (["embedding-Q8_0.gguf", "Model-8B-Instruct-Q8_0.gguf"], "Model-8B-Instruct-Q8_0.gguf"),
+    (["embeddings-Q8_0.gguf", "Model-8B-Instruct-Q8_0.gguf"], "Model-8B-Instruct-Q8_0.gguf"),
+    (["Qwen3-Embedding-0.6B-Q8_0.gguf", "Qwen3-Embedding-0.6B-f16.gguf"], "Qwen3-Embedding-0.6B-Q8_0.gguf"),
+    (["Q8_0/model-Q4_K_M.gguf", "all/the/model-of-acme-Q8_0.gguf"], "all/the/model-of-acme-Q8_0.gguf"),
 ])
 def test_a_pull_takes_a_helper_file_only_when_no_other_file_matches(names, taken):
     assert pull.choose_hf_files([{"rfilename": name} for name in names], "Q8_0")[0]["rfilename"] == taken
@@ -420,7 +425,7 @@ def test_the_size_of_a_file_is_told_before_its_name(engine_for):
 
 
 @pytest.mark.parametrize("word", ["draft", "mtp", "dflash", "eagle3", "projector", "vocoder", "vae", "imatrix", "lora",
-                                  "adapter"])
+                                  "adapter", "embd", "embedding", "embeddings"])
 def test_every_helper_word_marks_a_file(engine_for, word):
     helper = f"model-{word}-F16.gguf"
     entry = by_file(advice(engine_for([*MAIN_FILES, sibling(helper, 15000)])))[helper]
