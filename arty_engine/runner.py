@@ -31,7 +31,7 @@ from .loadmode import LoadChoice, LoadRecords
 from .model_settings import (FAIL, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
                              run_arguments, run_settings)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
-from .promptdisk import PromptKeeper, PromptWork, SavedPrompt
+from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .translate import THINKING_SWITCH
@@ -261,7 +261,6 @@ class Runner:
     rests: bool = True
     prompt_launch: str = ""
     prompt_work: PromptWork | None = None
-    restored_prompt: SavedPrompt | None = None
 
     @property
     def name(self) -> str:
@@ -736,8 +735,11 @@ class RunnerPool:
         return -1 if name == self.main_model() else None
 
     def keeps_prompt(self, name: str) -> bool:
-        chosen = self.config.settings_for(name, self.resolve_name).get(PROMPT_ON_DISK)
-        return bool(self.config.prompt_disk_mb) and (name == self.main_model() if chosen is None else chosen)
+        settings = self.config.settings_for(name, self.resolve_name)
+        return bool(self.config.prompt_disk_mb) and settings.get(PROMPT_ON_DISK, False)
+
+    def wants_prompt(self, runner: Runner) -> bool:
+        return bool(runner.prompt_launch) and runner.alive and not runner.unload_requested and self.keeps_prompt(runner.name)
 
     def _prompt_launch(self, plan: LaunchPlan) -> str:
         if plan.purpose == TEST or plan.workers or plan.model.is_embedding or not self.keeps_prompt(plan.model.name):
@@ -753,14 +755,14 @@ class RunnerPool:
     def begin_prompt_work(self, runner: Runner, work: PromptWork, quiet_seconds: float) -> bool:
         with self.state:
             quiet = time.monotonic() - runner.last_used >= quiet_seconds
-            if runner.in_flight or not runner.alive or runner.unload_requested or not quiet or self.closing:
+            if runner.in_flight or not self.wants_prompt(runner) or not quiet or self.closing:
                 return False
             runner.prompt_work = work
             return True
 
     def begin_prompt_write(self, runner: Runner, work: PromptWork) -> bool:
         with self.state:
-            if work.cancelled or runner.in_flight or not runner.alive:
+            if work.cancelled or runner.in_flight or not self.wants_prompt(runner):
                 return False
             work.writing = True
             return True

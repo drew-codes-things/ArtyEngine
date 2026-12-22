@@ -15,7 +15,7 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -28,7 +28,7 @@ from .gguf import GgufError
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
 from .processor import cpu_load_choice, read_processor, summary
-from .promptdisk import note_timings
+from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
@@ -396,21 +396,16 @@ def stream_cut(events: remote.EventStream, detail: str) -> ApiError:
 class RunnerChat:
     base_url: str
     headers: dict | None = None
-    timings: dict = field(default_factory=dict)
 
     @property
     def url(self) -> str:
         return f"{self.base_url}/v1/chat/completions"
 
     def post(self, body: dict) -> dict:
-        reply = post_json(self.url, body, headers=self.headers)
-        note_timings(reply, self.timings)
-        return reply
+        return post_json(self.url, body, headers=self.headers)
 
     def stream(self, body: dict):
-        for event in stream_events(self.url, body, self.headers):
-            note_timings(event, self.timings)
-            yield event
+        return stream_events(self.url, body, self.headers)
 
 
 def runtime_release_name(binary: str) -> str:
@@ -851,6 +846,7 @@ def make_handler(engine: Engine):
 
         def chat(self):
             request = self._body()
+            marked = marked_messages(request)
             model = engine.model(request.get("model"))
             keep_alive = engine.keep_alive(request, model)
             if request.get("_debug_render_only"):
@@ -858,7 +854,7 @@ def make_handler(engine: Engine):
                 return
             if not request.get("messages") and self._load_or_unload_checked(request, model, keep_alive, generate=False):
                 return
-            self._run_chat(request, model, keep_alive, generate=False)
+            self._run_chat(request, model, keep_alive, generate=False, marked=marked)
 
         def _render_only(self, request: dict, model, keep_alive):
             self._check_chat_model(model)
@@ -932,7 +928,7 @@ def make_handler(engine: Engine):
 
             engine.with_runner(model, options, keep_alive, run)
 
-        def _run_chat(self, request: dict, model, keep_alive, generate: bool):
+        def _run_chat(self, request: dict, model, keep_alive, generate: bool, marked: list | None = None):
             self._check_chat_model(model)
             stream = request.get("stream", True) is not False
             body = translate.chat_body(request, model, stream)
@@ -983,9 +979,8 @@ def make_handler(engine: Engine):
             def run(runner: Runner, load_seconds: float):
                 splitter = (translate.LeakSplitter(named_leaker=runner.plan.named_thinking_leaker)
                             if runner.plan.may_leak_thinking else None)
-                upstream = RunnerChat(runner.base_url, runner.headers)
-                answer_within_context(upstream, load_seconds, splitter)
-                engine.pool.prompts.note_chat(runner, body, upstream.timings)
+                answer_within_context(RunnerChat(runner.base_url, runner.headers), load_seconds, splitter)
+                engine.pool.prompts.note_setup(runner, marked, body)
 
             engine.with_runner(model, options, keep_alive, run)
 

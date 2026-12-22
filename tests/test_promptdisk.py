@@ -10,10 +10,11 @@ import pytest
 from arty_engine import promptdisk
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
-from arty_engine.promptdisk import CHATS_NEEDED, FILE_PREFIX, MOST_FILES, Chat, chat_in, fixed_text
+from arty_engine.promptdisk import FILE_PREFIX, MOST_FILES
 from arty_engine.runner import FOREVER, RunnerPool, launch_fingerprint
 from arty_engine.server import Engine
 from arty_engine.store import ModelStore
+from arty_engine.translate import RequestError
 from fake_slots import Held, SlotRuntime
 from fake_store import build_store
 
@@ -22,7 +23,9 @@ OTHER = "untemplated:latest"
 RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
 SETUP = "".join(f"Rule {number}: always answer in the house style.\n" for number in range(60))
 QUESTIONS = ["Where did my grandmother hide the letters?", "How long do eggs boil at altitude?", "Name three rivers in Portugal please"]
-FIXED = f"<system>\n{SETUP}\n<user>\n"
+FIXED = f"<system>\n{SETUP}"
+FIRST_MESSAGE = {"messages": 1}
+ON = {"prompt_on_disk": True}
 DiskUsage = namedtuple("DiskUsage", "total used free")
 
 pytestmark = pytest.mark.time_limit(60)
@@ -43,7 +46,7 @@ class Machine:
     def start(self, release=RELEASE, **settings) -> Engine:
         for engine in self.started:
             engine.pool.shutdown()
-        settings = {"main_model": MODEL, "auto_ctx": False, "vram_budget_mb": 100000, "pull_keep_free_mb": 0, **settings}
+        settings = {"main_model": MODEL, "model_settings": {MODEL: ON}, "auto_ctx": False, "vram_budget_mb": 100000, "pull_keep_free_mb": 0, **settings}
         config = Config(store=str(self.tmp_path / "own"), model_roots=[str(self.tmp_path / "other")],
                         state_dir=str(self.tmp_path / "state"), runner_binary=str(self.tmp_path / release / "arty-runtime-server"),
                         **settings)
@@ -76,69 +79,124 @@ def chat_body(question: str, setup: str = SETUP, earlier=()) -> dict:
     return {"messages": [{"role": "system", "content": setup}, *earlier, {"role": "user", "content": question}]}
 
 
-def ask(engine: Engine, question: str, setup: str = SETUP, name: str = MODEL, ctx=None) -> dict:
-    runner, _ = engine.pool.acquire(engine.store.get(name), ctx)
+def ask(engine: Engine, question: str, setup: str = SETUP, name: str = MODEL, mark=FIRST_MESSAGE, **more) -> dict:
+    runner, _ = engine.pool.acquire(engine.store.get(name), None)
     try:
-        body = chat_body(question, setup)
+        body = {**chat_body(question, setup), **more}
         reply = promptdisk.PromptWork(runner).post("/v1/chat/completions", body)
-        engine.pool.prompts.note_chat(runner, body, reply["timings"])
+        engine.pool.prompts.note_setup(runner, promptdisk.marked_messages({**body, "fixed_prompt": mark}), body)
         return reply["timings"]
     finally:
         engine.pool.release(runner, FOREVER)
 
 
-def ask_all(engine: Engine, **options) -> None:
-    for question in QUESTIONS:
-        ask(engine, question, **options)
-
-
 def saved_by(machine: Machine, **settings) -> Engine:
     engine = machine.start(**settings)
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     engine.pool.prompts.tick()
     assert len(machine.files()) == 2, engine.pool.prompts.describe()
     return engine
 
 
-def looked_at(*bodies: dict) -> list[Chat]:
-    chats = [chat_in(body) for body in bodies]
-    for chat in chats:
-        chat.head = SlotRuntime.rendered({**chat.setup, "messages": [*chat.setup["messages"]]})
-    return chats
+def kept_text(machine: Machine) -> str:
+    return "".join(map(chr, json.loads(machine.state_file().read_bytes())))
 
 
-def test_two_chats_are_too_few_and_three_give_the_shared_setup():
-    chats = looked_at(*(chat_body(question) for question in QUESTIONS))
-    assert CHATS_NEEDED == 3 and fixed_text(chats[:2]) == ""
-    assert SETUP in fixed_text(chats) and not any(question in fixed_text(chats) for question in QUESTIONS)
+def everything_sent(machine: Machine) -> str:
+    return json.dumps([request["body"] for process in machine.runtime.launcher.launched for request in process.server.requests
+                       if request["path"] != "/v1/chat/completions"])
 
 
-def test_what_differs_between_chats_is_cut_at_the_line_before_it():
-    names = ("Alice", "Alan", "Albert")
-    text = fixed_text(looked_at(*(chat_body(question, f"{SETUP}The user is called {name}\n")
-                                  for name, question in zip(names, QUESTIONS))))
-    assert text == f"<system>\n{SETUP}"
+PRIVATE = "Alice lives in the blue house"
 
 
-def test_a_setup_that_quotes_a_chat_gives_nothing():
-    setup = f"{SETUP}Earlier: {QUESTIONS[0]}\n"
-    assert fixed_text(looked_at(*(chat_body(question, setup) for question in QUESTIONS))) == ""
+@pytest.mark.parametrize("setup, mark, more", [
+    (f"{SETUP}{PRIVATE}", {"characters": len(SETUP)}, {}),
+    (SETUP, {"characters": len(SETUP)}, {}),
+    (SETUP, FIRST_MESSAGE, {"messages": [{"role": "system", "content": SETUP}, {"role": "system", "content": PRIVATE},
+                                         {"role": "user", "content": QUESTIONS[0]}]})])
+def test_only_the_marked_text_is_read_and_saved(machine, setup, mark, more):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], setup=setup, mark=mark, **more)
+    engine.pool.prompts.tick()
+    assert kept_text(machine) == FIXED
+    assert PRIVATE not in everything_sent(machine) and QUESTIONS[0] not in everything_sent(machine)
 
 
-def test_a_short_shared_setup_gives_nothing():
-    assert fixed_text(looked_at(*(chat_body(question, "Be brief.") for question in QUESTIONS))) == ""
+def test_several_marked_messages_are_saved_together(machine):
+    engine = machine.start()
+    messages = [{"role": "system", "content": SETUP}, {"role": "developer", "content": "Be brief."}, {"role": "user", "content": "hi"}]
+    ask(engine, "", mark={"messages": 2}, messages=messages)
+    engine.pool.prompts.tick()
+    assert kept_text(machine) == f"{FIXED}\n<developer>\nBe brief."
 
 
-@pytest.mark.parametrize("body", [{"messages": [{"role": "user", "content": SETUP}]}, {"messages": []}, {},
-                                  {"messages": [{"role": "system", "content": SETUP}, {"role": "user", "content": "hi"}]}])
-def test_a_chat_that_cannot_be_told_apart_or_has_no_setup_is_not_compared(body):
-    assert chat_in(body) is None
+def test_tools_are_never_saved(machine):
+    tools = [{"type": "function", "function": {"name": "find", "description": PRIVATE}}]
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], tools=tools)
+    engine.pool.prompts.tick()
+    assert machine.files() == [] and "marked text" in engine.pool.prompts.describe()["problems"][MODEL]
+
+    def with_the_tools_last(body):
+        first, *others = body["messages"]
+        with_tools = {**first, "content": first["content"] + json.dumps(body.get("tools", ""))}
+        return {"json": {"prompt": SlotRuntime.rendered({"messages": [with_tools, *others]})}}
+    machine.runtime.overrides["render"] = with_the_tools_last
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], tools=tools)
+    engine.pool.prompts.tick()
+    assert kept_text(machine) == FIXED
+
+
+def test_the_cut_is_where_the_tokens_are_the_same_whatever_follows(machine):
+    def in_pairs(body):
+        text = body["content"]
+        return {"json": {"tokens": [sum(ord(letter) << 8 * place for place, letter in enumerate(text[start:start + 2]))
+                                    for start in range(0, len(text), 2)]}}
+    machine.runtime.overrides["tokenize"] = in_pairs
+    engine = machine.start()
+    odd = SETUP if len(FIXED) % 2 else f"{SETUP}."
+    ask(engine, QUESTIONS[0], setup=odd)
+    engine.pool.prompts.tick()
+    assert len(json.loads(machine.state_file().read_bytes())) == len(f"<system>\n{odd}") // 2
+
+
+def test_a_marked_text_that_is_too_short_is_not_saved_and_the_status_says_so(machine):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], setup="Be brief.")
+    engine.pool.prompts.tick()
+    assert machine.files() == [] and "read" not in machine.runtime.calls
+    assert "18 tokens" in engine.pool.prompts.describe()["problems"][MODEL]
+
+
+@pytest.mark.parametrize("mark, words", [
+    ({"messages": 2}, "role 'user'"), ({"messages": 3}, "role 'user'"), ({"messages": 9}, "the request has 4"),
+    ({"characters": 9}, "has 8"), ({}, "must be"), ({"messages": 1, "characters": 1}, "must be"), ({"messages": 0}, "at least 1"),
+    ({"messages": -1}, "at least 1"), ({"messages": True}, "at least 1"), ({"characters": "8"}, "at least 1"), ({"text": 1}, "must be"),
+    (1, "must be"), (True, "must be"), ([1], "must be"), ("", "must be")])
+def test_a_wrong_mark_is_refused(mark, words):
+    messages = [{"role": "system", "content": "Be kind."}, *({"role": role, "content": "x"} for role in ("user", "assistant", "tool"))]
+    with pytest.raises(RequestError, match=words):
+        promptdisk.marked_messages({"messages": messages, "fixed_prompt": mark})
+
+
+@pytest.mark.parametrize("role", ["user", "assistant", "tool", "someone", None])
+@pytest.mark.parametrize("mark", [{"messages": 1}, {"characters": 1}])
+def test_a_mark_on_a_message_of_a_person_is_refused(role, mark):
+    with pytest.raises(RequestError, match="covers message 0 with the role"):
+        promptdisk.marked_messages({"messages": [{"role": role, "content": "a secret"}], "fixed_prompt": mark})
+
+
+@pytest.mark.parametrize("messages", [["text"], [{"role": "system", "content": [{"type": "text", "text": "x"}]}], "text", None])
+def test_a_mark_on_something_other_than_text_is_refused(messages):
+    with pytest.raises(RequestError):
+        promptdisk.marked_messages({"messages": messages, "fixed_prompt": FIRST_MESSAGE})
 
 
 def test_the_fixed_part_is_saved_once_and_nothing_of_a_chat_reaches_the_disk(machine):
     engine = saved_by(machine)
-    kept = "".join(map(chr, json.loads(machine.state_file().read_bytes())))
-    assert kept == FIXED
+    assert kept_text(machine) == FIXED
     everything = b"".join(path.read_bytes() for path in (machine.tmp_path / "state").rglob("*") if path.is_file())
     assert not any(question.encode() in everything for question in QUESTIONS)
     ask(engine, "One more question about the weather")
@@ -159,17 +217,6 @@ def test_only_the_engine_s_account_can_read_the_files(machine):
     assert {path.stat().st_mode & 0o777 for path in machine.folder().iterdir()} == {0o600}
 
 
-def test_turns_of_one_chat_never_count_as_several_chats(machine):
-    engine = machine.start()
-    runner, _ = engine.pool.acquire(engine.store.get(MODEL), None)
-    turns = [{"role": "user", "content": f"Question number {number} of this chat"} for number in range(8)]
-    for first, last in ((0, 2), (2, 4), (4, 6), (0, 1), (2, 3), (5, 7)):
-        engine.pool.prompts.note_chat(runner, {"messages": [{"role": "system", "content": SETUP}, *turns[first:last + 1]]}, {})
-    engine.pool.release(runner, FOREVER)
-    engine.pool.prompts.tick()
-    assert machine.files() == [] and "read" not in machine.runtime.calls
-
-
 def test_it_is_restored_after_a_restart_before_the_first_request(machine):
     saved_by(machine)
     machine.runtime.calls.clear()
@@ -177,8 +224,7 @@ def test_it_is_restored_after_a_restart_before_the_first_request(machine):
     timings = ask(engine, "A new question after the restart")
     assert machine.runtime.calls == ["launch", "restore", "chat"] and timings["cache_n"] >= len(SETUP)
     entry = engine.pool.prompts.describe()["saved"][0]
-    assert entry["reused_tokens"] == timings["cache_n"] and entry["restored_at"]
-    assert entry["gained_seconds"] == round(entry["read_seconds"] - entry["restore_seconds"], 3)
+    assert entry["restored_at"] and entry["restore_seconds"] is not None
 
 
 def test_the_warm_load_of_the_main_model_restores_it_too(machine):
@@ -188,23 +234,15 @@ def test_the_warm_load_of_the_main_model_restores_it_too(machine):
     assert machine.runtime.calls == ["launch", "restore"]
 
 
-def test_no_gain_is_shown_when_the_first_chat_did_not_use_it(machine):
-    saved_by(machine)
-    engine = machine.start()
-    ask(engine, "A question with another setup", setup="Something else entirely")
-    entry = engine.pool.prompts.describe()["saved"][0]
-    assert entry["restore_seconds"] is not None and entry["gained_seconds"] is None
-
-
 @pytest.mark.parametrize("changed", [
     {"default_ctx": 8192}, {"kv_cache_type": "f16"}, {"flash_attn": "off"}, {"ubatch": 256},
-    {"release": "runtime-b12232-ptq-linux-cuda-12.8-x64"}, {"model_settings": {MODEL: {"threads": 3}}},
-    {"model_settings": {MODEL: {"gpu_layers": 7}}}, {"compact_tool_json": False}, {"extra_args": {MODEL: ["--swa-full"]}}])
+    {"release": "runtime-b12232-ptq-linux-cuda-12.8-x64"}, {"model_settings": {MODEL: {**ON, "threads": 3}}},
+    {"model_settings": {MODEL: {**ON, "gpu_layers": 7}}}, {"compact_tool_json": False}, {"extra_args": {MODEL: ["--swa-full"]}}])
 def test_a_state_of_another_launch_is_ignored_and_a_new_one_written(machine, changed):
     saved_by(machine)
     machine.runtime.calls.clear()
     engine = machine.start(**changed)
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     engine.pool.prompts.tick()
     assert "restore" not in machine.runtime.calls and machine.runtime.calls.count("save") == 1
 
@@ -223,8 +261,7 @@ def test_the_fingerprint_follows_the_model_file_the_template_and_the_backend(mac
 def test_changed_setup_text_is_written_new_and_then_restored(machine):
     engine = saved_by(machine)
     changed = SETUP.replace("house", "new")
-    for number in range(3):
-        ask(engine, f"Question {number} under the new setup", setup=changed)
+    ask(engine, "A question under the new setup", setup=changed)
     engine.pool.prompts.tick()
     engine = machine.start()
     assert ask(engine, "And after a restart?", setup=changed)["cache_n"] >= len(changed)
@@ -329,7 +366,7 @@ def in_background(work) -> threading.Thread:
 
 def test_a_request_does_not_wait_for_the_reading_before_a_save(machine):
     engine = machine.start()
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     held = Held(machine.runtime.read)
     machine.runtime.overrides["read"] = held
     saving = in_background(engine.pool.prompts.tick)
@@ -345,7 +382,7 @@ def test_a_request_does_not_wait_for_the_reading_before_a_save(machine):
 
 def test_a_chat_cannot_reach_the_slot_while_it_is_written(machine):
     engine = machine.start()
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     machine.runtime.calls.clear()
     held = Held(machine.runtime.save)
     machine.runtime.overrides["save"] = held
@@ -357,13 +394,12 @@ def test_a_chat_cannot_reach_the_slot_while_it_is_written(machine):
     held.go_on.set()
     asking.join(10)
     saving.join(10)
-    kept = "".join(map(chr, json.loads(machine.state_file().read_bytes())))
-    assert kept == FIXED and "chat" in machine.runtime.calls
+    assert kept_text(machine) == FIXED and "chat" in machine.runtime.calls
 
 
 def test_a_request_does_not_wait_for_the_check_of_the_written_file(machine, monkeypatch):
     engine = machine.start()
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     held = Held(promptdisk.contents_sha256)
     monkeypatch.setattr(promptdisk, "contents_sha256", held)
     saving = in_background(engine.pool.prompts.tick)
@@ -376,7 +412,7 @@ def test_a_request_does_not_wait_for_the_check_of_the_written_file(machine, monk
 
 def test_a_state_with_more_than_the_fixed_part_is_thrown_away(machine):
     engine = machine.start()
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
 
     def save_a_whole_chat(body):
         machine.runtime.slot = [*machine.runtime.slot, 1, 2, 3]
@@ -389,7 +425,7 @@ def test_a_state_with_more_than_the_fixed_part_is_thrown_away(machine):
 def test_a_runtime_that_hangs_while_writing_is_stopped(machine, monkeypatch):
     monkeypatch.setattr(promptdisk, "SAVE_TIMEOUT_SECONDS", 0.3)
     engine = machine.start()
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     held = Held(machine.runtime.save)
     machine.runtime.overrides["save"] = held
     engine.pool.prompts.tick()
@@ -400,7 +436,7 @@ def test_a_runtime_that_hangs_while_writing_is_stopped(machine, monkeypatch):
 
 def test_an_unload_in_the_middle_leaves_nothing(machine):
     engine = machine.start()
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
 
     def write_and_unload(body):
         answer = machine.runtime.save(body)
@@ -415,7 +451,7 @@ def test_an_unload_in_the_middle_leaves_nothing(machine):
 
 def test_a_full_disk_leaves_nothing_and_is_not_tried_again_at_once(machine):
     engine = machine.start()
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
 
     def fill_up(body):
         (machine.folder() / body["filename"]).write_bytes(b"part")
@@ -430,14 +466,14 @@ def test_a_full_disk_leaves_nothing_and_is_not_tried_again_at_once(machine):
 def test_nothing_is_read_or_written_when_too_little_disk_is_free(machine, monkeypatch):
     monkeypatch.setattr(promptdisk.shutil, "disk_usage", lambda path: DiskUsage(0, 0, 100 * promptdisk.MIB))
     engine = machine.start(pull_keep_free_mb=2048)
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     engine.pool.prompts.tick()
     assert "read" not in machine.runtime.calls and "too full" in engine.pool.prompts.describe()["problems"][MODEL]
 
 
 def test_a_state_over_the_size_limit_is_not_kept(machine):
     engine = machine.start(prompt_disk_mb=1)
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     engine.pool.prompts.tick()
     assert machine.files() == [] and "prompt_disk_mb" in engine.pool.prompts.describe()["problems"][MODEL]
 
@@ -468,26 +504,27 @@ def test_the_oldest_goes_when_they_are_too_large(machine):
     assert {record.key for record in engine.pool.prompts.files.records()} == {record.key for record in made[1:]}
 
 
-def test_only_the_main_model_is_kept_unless_the_setting_says_otherwise(machine):
-    engine = machine.start(model_settings={OTHER: {"prompt_on_disk": True}})
-    assert engine.pool.keeps_prompt(MODEL) and engine.pool.keeps_prompt(OTHER) and not engine.pool.keeps_prompt("looker:9b")
-    engine = machine.start(model_settings={MODEL: {"prompt_on_disk": False}})
-    assert not engine.pool.keeps_prompt(MODEL) and not engine.pool.keeps_prompt(OTHER)
+def test_it_is_off_until_the_setting_of_the_model_turns_it_on(machine):
+    engine = machine.start(model_settings={OTHER: ON})
+    assert engine.pool.keeps_prompt(OTHER) and not engine.pool.keeps_prompt(MODEL)
+    ask(engine, QUESTIONS[0])
+    engine.pool.prompts.tick()
+    assert machine.files() == [] and "render" not in machine.runtime.calls and engine.pool.prompts.describe()["on_for"] == []
 
 
-@pytest.mark.parametrize("off", [{"model_settings": {MODEL: {"prompt_on_disk": False}}}, {"prompt_disk_mb": 0}, {"main_model": ""}])
+@pytest.mark.parametrize("off", [{"model_settings": {MODEL: {"prompt_on_disk": False}}}, {"prompt_disk_mb": 0}, {"model_settings": {}}])
 def test_turning_it_off_removes_the_files_and_saves_no_more(machine, off):
     saved_by(machine)
     engine = machine.start(**off)
     assert machine.files() == []
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     engine.pool.prompts.tick()
     assert machine.files() == [] and "restore" not in machine.runtime.calls
 
 
 def test_a_runtime_that_is_not_a_pinned_release_saves_nothing(machine):
     engine = machine.start(release="some-build")
-    ask_all(engine)
+    ask(engine, QUESTIONS[0])
     engine.pool.prompts.tick()
     assert machine.files() == [] and engine.pool.prompts.describe()["on_for"] == []
 
