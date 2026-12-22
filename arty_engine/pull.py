@@ -107,7 +107,7 @@ def _refusal_of(error: urllib.error.HTTPError, url: str, source: str) -> PullErr
     return PullError(f"{source} answered {error.code} for {url}")
 
 
-def _get_json(url: str, source: str):
+def get_json(url: str, source: str):
     try:
         with _open(url) as response:
             return json.loads(response.read())
@@ -300,7 +300,7 @@ class Puller:
         repo = f"{parsed.namespace}/{parsed.model}"
         quant = "" if parsed.tag == "latest" else parsed.tag
         progress({"status": "pulling manifest"})
-        info = _get_json(HF_API.format(repo=repo), HF_SOURCE)
+        info = get_json(HF_API.format(repo=repo), HF_SOURCE)
         chosen, projector = choose_hf_files(hf_siblings(info), quant)
         if pins and pins.model_sha256 and not pins.projector_sha256:
             projector = None

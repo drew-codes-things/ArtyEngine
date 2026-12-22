@@ -11,6 +11,7 @@
 | `POST /api/generate` | Prompts, streamed and not; an empty prompt loads a model, and with `keep_alive: 0` unloads it; `raw` prompts, with a `format` too; `suffix` fills in the middle |
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
 | `POST /api/pull` | Hugging Face names (`hf.co/<owner>/<repo>:<quant>`), served under a short name read from the file, and the short names in the config's `short_names_file`, or a short name with its own `source`, with progress; one pull at a time (more below) |
+| `POST /api/formats` | Which quantisation of a model suits this machine; downloads and changes nothing ([below](#which-file-to-pull)) |
 | `POST /api/rename` | A new name or label for a model in the engine's own store; the old name keeps answering ([below](#model-names)) |
 | `POST /api/create` | A model made from an installed model, a sent blob or sent files, with a recipe ([below](#making-models)) |
 | `POST /api/copy` | A second name for a model |
@@ -132,6 +133,33 @@ model's recorded source (`name` and `revision`) when it has one. Projector rules
 apply as for any pull, and a source that matches a short name's catalogue entry, in any of the spellings above, keeps
 its sha256 pins. `source` must be a Hugging Face name (400 otherwise), only a short name or that same Hugging Face
 name can take it (400), and an internal model's name answers 409.
+
+## Which file to pull
+
+`POST /api/formats` with `{"model": "hf.co/<owner>/<repo>", "num_ctx": 8192}`, or `python3 -m arty_engine formats
+<model> [--ctx N] [--cpu] [--json]`, reads the repository's file list from Hugging Face and says which GGUF suits this
+machine. `model` may also be a short name or an installed model. `num_gpu: 0` (`--cpu`) answers for the processor, as
+does a machine without a card. Nothing is downloaded, loaded or changed.
+
+The answer holds `recommended`, `why`, `smaller`, `better`, every model file in `files` (with `recommendable` and
+`not_recommended_because`), `machine`, `device`, `context_length` and `notes`. `pull` is the name to hand to
+`/api/pull`; `recommended` is `null` when nothing suits.
+
+- A format the engine does not know, a split file (the engine cannot pull those yet) and a file another file's pull
+  name would hide are listed but never recommended.
+- `MXFP4` and `NVFP4` are recommended for a card only when every NVIDIA card in the machine has compute capability 12.x
+  and the runtime is a pinned build for CUDA 12.8 or newer. The ternary formats `TQ1_0` and `TQ2_0` have no CUDA or
+  ROCm kernel and are not recommended for those cards.
+- On the card, the file with the best quality that fits wins, and a file within 0.01 perplexity of it that is smaller
+  is preferred. If no file fits wholly, one that fits with part in processor memory is named, and says so.
+- On the processor, formats with a reordered or matrix kernel for its instructions (AVX2, AVX-512, AMX, ARM dot
+  product) come first, unless their quality cost is large.
+- Quality costs are the figures the runtime's own quantisation tool lists, mostly for Llama-3-8B; formats it gives no
+  figure for say "not measured". They are not measurements of this model.
+- Speeds read "expected" unless `bench_report` names a result of `bench/bench.py` run on this machine that holds an
+  installed file of this model ([configuration.md](configuration.md)).
+- Free memory is what is free now, counting idle loaded models as free. The memory the context takes is counted only
+  when some file of the model is installed, because it depends on the model's shape; otherwise `notes` says it is not.
 
 ## Model names
 

@@ -64,6 +64,16 @@ def nvidia_names() -> list[str]:
     return [row[0] for row in _query(["--query-gpu=name"]) if row]
 
 
+def nvidia_compute_capabilities() -> list[tuple[int, int]]:
+    capabilities = []
+    for row in _query(["--query-gpu=compute_cap"]):
+        major, _, minor = row[0].partition(".")
+        if not major.isdigit() or not minor.isdigit():
+            return []
+        capabilities.append((int(major), int(minor)))
+    return capabilities
+
+
 def nvidia_card_memory() -> GpuMemory | None:
     cards = nvidia_cards()
     return cards[0] if cards else None

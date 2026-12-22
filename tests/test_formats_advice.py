@@ -1,0 +1,179 @@
+import json
+
+import pytest
+
+from arty_engine import gpu, picker, pull
+from arty_engine.processor import Processor
+from arty_engine.server import runtime_release_name
+from arty_engine.store import engine_manifest, parse_name, write_manifest
+from engine_harness import RunningEngine, error_of, http_json
+from fake_store import QWEN3, add_model
+
+
+RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
+REPO = "acme/model-GGUF"
+
+
+def sibling(name, mebibytes):
+    return {"rfilename": name, "size": mebibytes * 1024 * 1024}
+
+
+LISTING = [sibling("model-Q4_K_M.gguf", 4700), sibling("model-mxfp4.gguf", 4400), sibling("model-Q8_0.gguf", 8100),
+           sibling("model-F16-00001-of-00002.gguf", 8000), sibling("model-F16-00002-of-00002.gguf", 7000),
+           sibling("model-special.gguf", 100), {"rfilename": "README.md"}]
+
+
+@pytest.fixture
+def engine_for(tmp_path, monkeypatch):
+    running = []
+    listing = {"siblings": list(LISTING)}
+    monkeypatch.setattr(pull, "get_json", lambda url, source: listing)
+    monkeypatch.setattr(gpu, "nvidia_compute_capabilities", lambda: [(8, 6)])
+    monkeypatch.setattr(gpu, "nvidia_names", lambda: ["Test Card"])
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setattr(gpu, "host_memory_available_mb", lambda: 64000)
+
+    def start(siblings=None, **settings):
+        if siblings is not None:
+            listing["siblings"] = siblings
+        folder = tmp_path / RELEASE
+        folder.mkdir(exist_ok=True)
+        engine = RunningEngine(tmp_path / f"engine{len(running)}", {}, runner_binary=str(folder / "arty-runtime-server"), **settings)
+        engine.engine.pool.processor = Processor("linux", instruction_sets=(("avx2", True),))
+        running.append(engine)
+        return engine
+
+    yield start
+    for engine in running:
+        engine.close()
+
+
+def advice(engine, **body):
+    return http_json(f"{engine.url}/api/formats", {"model": f"hf.co/{REPO}", **body})
+
+
+def by_file(answer):
+    return {entry["file"]: entry for entry in answer["files"]}
+
+
+def test_the_engine_advises_a_file_for_this_card_and_lists_every_file(engine_for):
+    answer = advice(engine_for())
+    assert answer["device"] == "card" and "Test Card (compute capability 8.6)" in answer["machine"]
+    assert answer["recommended"]["pull"] == f"hf.co/{REPO}:Q8_0"
+    assert answer["smaller"]["format"] == "Q4_K_M" and answer["better"] is None
+    files = by_file(answer)
+    assert len(files) == 5
+    assert "compute capability 8.6" in files["model-mxfp4.gguf"]["not_recommended_because"]
+    assert files["model-F16.gguf"]["parts"] == 2 and files["model-F16.gguf"]["size_mb"] == 15000
+    assert "split into 2 files" in files["model-F16.gguf"]["not_recommended_because"]
+    assert files["model-special.gguf"]["format"] is None and not files["model-special.gguf"]["recommendable"]
+    assert "is not counted" in answer["notes"][0] and answer["context_memory_mb"] is None
+
+
+@pytest.mark.parametrize("capabilities, release, native", [
+    ([(12, 0)], RELEASE, True), ([(12, 0), (8, 6)], RELEASE, False), ([], RELEASE, False), ([(10, 0)], RELEASE, False),
+    ([(12, 0)], "runtime-b12110-windows-cuda-12.4-x64", False), ([(12, 0)], "own-build", False),
+])
+def test_fp4_needs_the_cards_and_the_runtime_build(engine_for, monkeypatch, tmp_path, capabilities, release, native):
+    engine = engine_for([sibling("model-mxfp4.gguf", 4400)])
+    monkeypatch.setattr(gpu, "nvidia_compute_capabilities", lambda: capabilities)
+    backend = engine.engine.pool.backend
+    binary = str(tmp_path / release / "arty-runtime-server")
+    engine.engine.pool.backend = type(backend)(backend.name, backend.reason, binary, backend.library_path)
+    assert runtime_release_name(binary) == (release if release != "own-build" else "external")
+    answer = advice(engine)
+    assert (answer["recommended"] is not None) is native
+
+
+def test_an_installed_file_of_the_model_gives_the_context_cost_and_the_measured_speed(engine_for, tmp_path):
+    report = tmp_path / "bench.json"
+    report.write_text(json.dumps({"num_ctx": 24576, "speed:model-q8:latest": {"generate_tokens_per_second": 41.5},
+                                  "cpu:model-q8:latest": {"results": [{"asked_threads": "engine's choice",
+                                                                        "generate_tokens_per_second": 3.5}]}}))
+    engine = engine_for(bench_report=str(report))
+    root = tmp_path / "engine0" / "own"
+    add_model(root, "model-q8", "latest", QWEN3, {"blk.0.w": (10, 10)})
+    path = parse_name("model-q8").manifest_path(root)
+    manifest = json.loads(path.read_text())
+    manifest["layers"][0]["from"] = "model-Q8_0.gguf"
+    write_manifest(root, parse_name("model-q8"), {**engine_manifest(manifest["layers"], manifest["config"]),
+                                                  "source": {"name": f"hf.co/{REPO}:Q8_0"}})
+    answer = advice(engine, num_ctx=8192)
+    assert answer["context_memory_mb"] > 0 and answer["notes"] == []
+    assert answer["recommended"]["speed"] == ("measured by the engine's bench: 41.5 tokens per second generating at context 24576")
+    assert answer["smaller"]["speed"].startswith("expected")
+    on_processor = advice(engine, num_gpu=0)
+    assert "3.5 tokens per second" in by_file(on_processor)["model-Q8_0.gguf"]["speed"]
+
+
+def test_a_short_name_and_the_processor_are_understood(engine_for, tmp_path):
+    names = tmp_path / "names.json"
+    names.write_text(json.dumps({"tiny": {"source": f"hf.co/{REPO}:Q8_0", "model_sha256": "a" * 64}}))
+    engine = engine_for(short_names_file=str(names))
+    answer = http_json(f"{engine.url}/api/formats", {"model": "tiny", "num_gpu": 0})
+    assert answer["model"] == f"hf.co/{REPO}" and answer["device"] == "processor"
+    assert answer["recommended"]["format"] == "Q4_K_M" and "AVX2" not in answer["why"]
+    assert "avx2" in answer["recommended"]["speed"]
+
+
+@pytest.mark.parametrize("body, status", [
+    ({}, 400), ({"model": "nothing-here"}, 404), ({"model": f"hf.co/{REPO}", "num_ctx": 0}, 400),
+    ({"model": f"hf.co/{REPO}", "num_ctx": "big"}, 400),
+    ({"model": f"hf.co/{REPO}", "num_ctx": 10 ** 400}, 400), ({"model": "remote/x/y"}, 400),
+])
+def test_a_request_that_can_not_be_answered_says_why(engine_for, body, status):
+    engine = engine_for()
+    code, answer = error_of(lambda: http_json(f"{engine.url}/api/formats", body))
+    assert code == status and answer["error"]
+
+
+def test_a_repo_without_model_files_is_not_found(engine_for):
+    engine = engine_for([{"rfilename": "README.md"}])
+    assert error_of(lambda: advice(engine))[0] == 404
+
+
+def test_asking_downloads_and_changes_nothing(engine_for, tmp_path):
+    engine = engine_for()
+    before = sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*"))
+    advice(engine)
+    assert sorted(path.relative_to(tmp_path) for path in tmp_path.rglob("*")) == before
+    assert engine.launcher.launched == []
+
+
+def test_the_command_line_prints_the_advice(engine_for, capsys):
+    engine = engine_for()
+    assert picker.main([f"hf.co/{REPO}", "--engine", engine.url]) == 0
+    printed = capsys.readouterr().out
+    assert "recommended: Q8_0" in printed and f"pull: hf.co/{REPO}:Q8_0" in printed and "model-special.gguf" in printed
+    assert picker.main(["nothing-here", "--engine", engine.url]) == 1
+    assert "no advice" in capsys.readouterr().err
+
+
+def test_the_compute_capability_of_each_card_is_read(monkeypatch):
+    monkeypatch.setattr(gpu, "_query", lambda arguments: [["8.6"], ["12.0"]])
+    assert gpu.nvidia_compute_capabilities() == [(8, 6), (12, 0)]
+    monkeypatch.setattr(gpu, "_query", lambda arguments: [["[N/A]"]])
+    assert gpu.nvidia_compute_capabilities() == []
+
+
+def test_cards_of_different_sizes_are_pooled_with_a_load_overhead_each(engine_for, monkeypatch):
+    engine = engine_for([sibling("model-Q4_K_M.gguf", 9000)])
+    pool = engine.engine.pool
+    pool.memories = lambda: [gpu.GpuMemory(total_mb=8192, used_mb=0), gpu.GpuMemory(total_mb=6144, used_mb=0)]
+    monkeypatch.setattr(gpu, "nvidia_compute_capabilities", lambda: [(12, 0), (8, 6)])
+    monkeypatch.setattr(gpu, "nvidia_names", lambda: ["Big Card", "Old Card"])
+    pool.config.vram_budget_mb = 20000
+    answer = advice(engine)
+    assert "Big Card (compute capability 12.0), Old Card (compute capability 8.6)" in answer["machine"]
+    assert answer["recommended"]["fits"] == "fits"
+
+
+def test_no_card_means_the_processor_and_a_card_whose_memory_is_unreadable_says_so(engine_for):
+    engine = engine_for()
+    pool = engine.engine.pool
+    backend = pool.backend
+    pool.memories = lambda: []
+    unreadable = advice(engine)
+    assert unreadable["device"] == "card" and unreadable["recommended"]["fits"] == "unknown"
+    pool.backend = type(backend)("cpu", "test", backend.runner_binary, ())
+    assert advice(engine)["device"] == "processor"

@@ -30,6 +30,7 @@
 | `internal_models` | `[]` | Models kept out of `/api/tags` (such as a draft model); they still answer by name |
 | `model_aliases` | `{}` | Old names that keep answering as another installed model: `{"<old name>": "<model>"}`; hidden from lists, never chained ([names](#model-names)) |
 | `restricted_words` | `[]` | Words that mark a model as restricted (single words, most specific first): found in a pulled model's names or download name, they come first in its short name, and a model whose name or label holds one is listed with `restricted: true` ([names](#model-names)) |
+| `bench_report` | empty | The result file of a `bench/bench.py` run on this machine ([bench.md](bench.md)); `/api/formats` shows its speeds for installed models as measured ([which file to pull](api.md#which-file-to-pull)) |
 | `short_names_file` | empty | A JSON file of short names and the Hugging Face files they download from ([names](#model-names)); empty for none, and a file that is not there counts as none (one warning at start) |
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
@@ -115,7 +116,7 @@ variables empty.
 
 When a model, or some of its layers, runs on the processor, the engine picks the thread counts itself. It reads the
 processor once at start: the cores it may use, which of them are performance and which efficiency cores, the sockets,
-and whether AVX2, AVX-512 and AMX are there. A container or service held to some cores or to a CPU quota counts only
+and whether AVX2, AVX-512, AMX and, on ARM, the dot product instructions are there. A container or service held to some cores or to a CPU quota counts only
 those. On Linux it reads `/proc/cpuinfo`, `/sys/devices/system/cpu`, the process affinity and the cgroup quota
 (versions 1 and 2); on Windows and macOS it asks the system. A processor that cannot be read is `null` in the state,
 and the runtime's own defaults stay.
