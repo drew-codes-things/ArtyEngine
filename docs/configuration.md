@@ -185,14 +185,16 @@ The test unloads every idle model, then loads this one once per mode, dropping i
 times each from the start of the load to the first one-token answer. It is refused while a model is answering or
 loading, and stops, recording nothing, as soon as a request needs the engine (a request waits at most for one first
 answer). The result is kept in `state_dir/load_times.json` for that file (path, size and time of change) on that disk
-(file system, device and kind), so a replaced file or a moved one is unknown again.
+(file system, device and kind) with that runtime (its name and release), so a replaced file, a moved one or a changed
+runtime is unknown again. Times saved before the runtime was part of this are not used; run the test again. A saved entry
+that is not valid is dropped with a line in the log.
 
 Later loads pass the fastest timed mode (`-lm`); a mode replaces memory mapping only when it was at least 5% faster.
 Nothing is added to the command line when:
 
 - `load_mode` is set in `model_settings`, a request's `use_mmap` or `use_mlock`, a load mode argument in `extra_args`,
   or the runtime's own environment variable for the load mode: what is set by hand always wins;
-- the file has no timed load on this disk;
+- the file has no timed load on this disk with this runtime;
 - the disk cannot be told. Only Linux is read (`/proc/self/mountinfo` and `/sys`), and only ext2, ext3, ext4, XFS,
   Btrfs and F2FS on a device that says whether it rotates. ZFS, network and overlay file systems, Windows and macOS are
   unknown;

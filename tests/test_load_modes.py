@@ -1,6 +1,8 @@
 import json
+import os
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -113,6 +115,44 @@ def test_a_replaced_model_file_is_unknown_again(tmp_path):
     path.write_bytes(path.read_bytes() + b"replaced")
     load_once(pool, store)
     assert load_mode_flag(launcher.launched[0]) is None
+    pool.shutdown()
+
+
+def test_a_file_with_another_time_of_change_is_unknown(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {DIRECT: 4.0})
+    path = store.get(MODEL).model_path
+    os.utime(path, ns=(path.stat().st_atime_ns, path.stat().st_mtime_ns + 10 ** 9))
+    load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("folder", ["runtime-b12110-linux-vulkan-x64", "runtime-b12232-ptq-linux-cuda-12.8-x64"])
+def test_a_time_measured_with_another_build_of_the_runtime_is_unknown(tmp_path, folder):
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {DIRECT: 4.0})
+    pool.config = replace(pool.config, runner_binary=str(tmp_path / folder / "arty-runtime-server"))
+    runner = load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None and runner.plan.load_choice.why == loadmode.NOT_TIMED
+    pool.shutdown()
+
+
+def test_the_name_of_the_runtime_is_part_of_what_a_time_is_kept_under(tmp_path):
+    pool, store, _ = make_pool(tmp_path)
+    plan = pool.plan(store.get(MODEL), None)
+    assert pool._load_facts(plan).key != pool._load_facts(replace(plan, runtime_name="second")).key
+
+
+def test_a_time_saved_without_the_runtime_is_measured_again(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    path = store.get(MODEL).model_path
+    without_runtime = f"{path}|{path.stat().st_size}|{path.stat().st_mtime_ns}|{LOCAL_SSD.identity}"
+    pool.records.note_test(without_runtime, {DIRECT: 4.0})
+    runner = load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None and runner.plan.load_choice.why == loadmode.NOT_TIMED
+    assert pool.time_load_modes(store.get(MODEL))["recorded"]
+    assert load_once(pool, store).plan.load_choice.why == loadmode.REMEMBERED
     pool.shutdown()
 
 
@@ -232,7 +272,7 @@ def test_a_device_without_a_rotation_flag_and_a_machine_without_a_mount_table_ar
 
 
 def test_a_missing_file_has_no_facts(tmp_path):
-    assert read_facts([tmp_path / "gone"], lambda path: LOCAL_SSD, 100, None) is None
+    assert read_facts([tmp_path / "gone"], lambda path: LOCAL_SSD, 100, None, "runtime") is None
 
 
 @pytest.mark.parametrize("content", ["not json", "[]", '{"tests": [], "models": 1}', '{"tests": {"k": {"mmap": "x"}}, "models": {}}'])

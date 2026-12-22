@@ -841,7 +841,8 @@ class RunnerPool:
         return round(seconds, 3)
 
     def _load_facts(self, plan: LaunchPlan) -> loadmode.Facts | None:
-        return loadmode.read_facts(plan.weight_files, self.disks, self.ram(), self.lock_limit())
+        return loadmode.read_facts(plan.weight_files, self.disks, self.ram(), self.lock_limit(),
+                                   loadmode.runtime_identity(plan.runtime_name, plan.runtime.runner_binary))
 
     def _load_choice(self, plan: LaunchPlan) -> LoadChoice:
         try:

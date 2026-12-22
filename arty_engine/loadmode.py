@@ -39,7 +39,7 @@ RUNTIME_DEFAULT = "the runtime's own default stays"
 SET_BY_HAND = "the load mode is set by hand"
 OTHER_RUNTIME = f"the runtime is not a release this engine pins, so {RUNTIME_DEFAULT}"
 ON_WORKERS = f"the model is spread over rpc workers, so {RUNTIME_DEFAULT}"
-NOT_TIMED = f"no timed load is recorded for this file on this disk, so {RUNTIME_DEFAULT}"
+NOT_TIMED = f"no timed load is recorded for this file on this disk with this runtime, so {RUNTIME_DEFAULT}"
 UNKNOWN_DISK = f"the disk the model is on could not be told, so {RUNTIME_DEFAULT}"
 CHOICE_FAILED = f"choosing a load mode failed, so {RUNTIME_DEFAULT}; the engine log has the details"
 LOCK_REFUSED = "the runtime could not lock it in memory, so it is only memory mapped"
@@ -154,7 +154,8 @@ def drop_from_cache(path: Path) -> None:
         os.close(descriptor)
 
 
-def read_facts(files: list[Path], disk_reader, ram_free_mb: int | None, lock_limit: int | None) -> Facts | None:
+def read_facts(files: list[Path], disk_reader, ram_free_mb: int | None, lock_limit: int | None,
+               runtime: str) -> Facts | None:
     try:
         stats = [path.stat() for path in files]
     except OSError:
@@ -164,7 +165,11 @@ def read_facts(files: list[Path], disk_reader, ram_free_mb: int | None, lock_lim
         return None
     names = "|".join(f"{path}|{found.st_size}|{found.st_mtime_ns}" for path, found in zip(files, stats))
     size_mb = -(-sum(found.st_size for found in stats) // MIB)
-    return Facts(f"{names}|{disk.identity}", disk, size_mb, ram_free_mb, lock_limit)
+    return Facts(f"{names}|{disk.identity}|{runtime}", disk, size_mb, ram_free_mb, lock_limit)
+
+
+def runtime_identity(name: str, runner_binary: str) -> str:
+    return f"runtime {name}:{Path(runner_binary).resolve().parent.name}"
 
 
 def allowed_modes(facts: Facts) -> list[str]:
