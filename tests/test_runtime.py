@@ -465,6 +465,7 @@ def test_a_windows_build_that_ships_openmp_needs_its_licence(tmp_path):
     assert finished.returncode == 1 and "OpenMP" in finished.stderr
 
 
+@needs_pe_tool
 def test_the_packager_refuses_a_windows_build_that_is_not_pe(tmp_path):
     archive = upstream_archive(tmp_path, "zip", extra={"tool-server.exe": "win server", EARLIER_WORKER + ".exe": "win worker"})
     finished = package(tmp_path, archive, "windows-x64", "", "--server-binary", "tool-server.exe", "--worker-binary",
