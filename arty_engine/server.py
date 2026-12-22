@@ -48,6 +48,7 @@ ATTEMPTS_WHEN_A_RUNNER_DIES = 2
 ENGINE_RELEASE_FOLDER = re.compile(r"runtime-[A-Za-z0-9.]+(?:-[A-Za-z0-9.]+)*?-(?:linux|windows)-[A-Za-z0-9.-]+")
 EXTERNAL_RUNTIME = "external"
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
+SUCCESS = {"status": "success"}
 
 
 class ApiError(Exception):
@@ -715,20 +716,19 @@ def make_handler(engine: Engine):
             stream = request.get("stream", True) is not False
             if not engine.pull_lock.acquire(blocking=False):
                 raise ApiError(409, "a pull is running; create when it is done")
+            lines = []
             try:
-                if stream:
-                    lines = []
-                    made = recipes.create(engine.store, request, lines.append, engine.keep_free_bytes)
-                    self._start_stream()
-                    for line in lines:
-                        self._stream_line(line)
-                    self._stream_line({"status": "success"})
-                    self._end_stream()
-                else:
-                    made = recipes.create(engine.store, request, lambda update: None, engine.keep_free_bytes)
-                    self._send_json(200, {"status": "success"})
+                made = recipes.create(engine.store, request, lines.append, engine.keep_free_bytes)
             finally:
                 engine.pull_lock.release()
+            if stream:
+                self._start_stream()
+                for line in lines:
+                    self._stream_line(line)
+                self._stream_line(SUCCESS)
+                self._end_stream()
+            else:
+                self._send_json(200, SUCCESS)
             engine.pool.unload(made)
             log.info("made %s from %s", made, request.get("from") or "a recipe")
 
@@ -1014,17 +1014,23 @@ def make_handler(engine: Engine):
                     log.warning("%s asked to pull %s from %s", self.client_address[0], name, source)
                 if stream:
                     self._start_stream()
-                    self._follow_pull(name, engine.puller.pull(name, self._stream_line, source))
-                    self._end_stream()
-                else:
-                    self._follow_pull(name, engine.puller.pull(name, lambda update: None, source))
-                    self._send_json(200, {"status": "success"})
+                progress = self._stream_before_success if stream else lambda update: None
+                self._follow_pull(name, engine.puller.pull(name, progress, source))
             except PullError as error:
                 raise ApiError(error.status, str(error)) from error
             except ModelNotFound as error:
                 raise ApiError(400, str(error)) from error
             finally:
                 engine.pull_lock.release()
+            if stream:
+                self._stream_line(SUCCESS)
+                self._end_stream()
+            else:
+                self._send_json(200, SUCCESS)
+
+        def _stream_before_success(self, update: dict) -> None:
+            if update != SUCCESS:
+                self._stream_line(update)
 
         def _answer_installed(self, asked: str, served: str, stream: bool) -> None:
             self._follow_pull(served, False)
