@@ -1191,7 +1191,8 @@ class RunnerPool:
 
     def _finish_loading(self, runner: Runner, started: float, log_path: Path, log_offset: int) -> None:
         plan = runner.plan
-        runner.load_seconds = time.monotonic() - started
+        runner.last_used = time.monotonic()
+        runner.load_seconds = runner.last_used - started
         runner.cpu_library = loaded_cpu_library(runner.process.pid)
         log.info("loaded %s in %.1fs on port %d", plan.model.name, runner.load_seconds, runner.port)
         if plan.purpose != TEST and plan.load_choice.mode == loadmode.LOCKED and loadmode.LOCK_FAILED in text_from(log_path, log_offset):

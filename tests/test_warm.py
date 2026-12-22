@@ -144,6 +144,23 @@ def test_an_idle_time_set_for_a_model_puts_it_to_sleep_and_a_request_wakes_it(tm
     pool.shutdown()
 
 
+def test_the_idle_time_counts_from_the_end_of_the_load_and_then_from_the_last_answer(tmp_path):
+    keeper, pool, store, launcher, _ = make_keeper(tmp_path, model_settings={MODEL: {"keep_alive": "1s"}})
+    launcher.loading_when = lambda arguments: True
+    warming = warm_in_the_background(keeper, launcher)
+    time.sleep(0.3)
+    still_loading = time.monotonic()
+    launcher.launched[0].server.loading = False
+    warming.join(20)
+    assert pool.loaded()[0].expires_at >= still_loading + 1
+    runner, _ = pool.acquire(store.get(MODEL), None)
+    time.sleep(0.1)
+    still_answering = time.monotonic()
+    pool.release(runner, 1.0)
+    assert runner.expires_at >= still_answering + 1
+    pool.shutdown()
+
+
 @pytest.mark.parametrize("value", ["soon", "", True, []])
 def test_a_bad_idle_time_is_refused_at_start(value):
     with pytest.raises(ValueError, match="keep_alive"):
