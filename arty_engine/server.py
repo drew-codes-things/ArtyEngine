@@ -741,10 +741,14 @@ def make_handler(engine: Engine):
             self._refuse_old_name(destination)
             if remote.is_remote_name(request.get("source")):
                 raise ApiError(400, "a remote model can't be copied")
+            if not engine.pull_lock.acquire(blocking=False):
+                raise ApiError(409, "another model is being written; copy when it is done")
             try:
                 made = recipes.copy(engine.store, engine.resolved_name(request.get("source")), destination, engine.keep_free_bytes)
             except ModelNotFound as error:
                 raise ApiError(404, f"model '{request.get('source')}' not found") from error
+            finally:
+                engine.pull_lock.release()
             engine.pool.unload(made)
             self._send_json(200, {"status": "success"})
 
