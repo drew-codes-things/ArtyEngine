@@ -65,6 +65,9 @@ class Config:
     batch: int = 1024
     ubatch: int = 512
     parallel: int | str = 1
+    queue_limit: int = 256
+    background_wait_seconds: int = 600
+    stop_background_for_urgent: bool = False
     cache_ram_mb: int = 1024
     fit_target_mb: int = 256
     compact_tool_json: bool = True
@@ -95,7 +98,7 @@ class Config:
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
         check_main_model(self.main_model)
-        check_slot_count(self.parallel)
+        check_queue_settings(self)
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)
@@ -196,9 +199,19 @@ def is_single_word(word) -> bool:
     return isinstance(word, str) and bool(SINGLE_WORD.fullmatch(word))
 
 
-def check_slot_count(value) -> None:
-    if value != AUTO_PARALLEL and (not isinstance(value, int) or isinstance(value, bool)):
+def is_whole_number(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def check_queue_settings(config) -> None:
+    if config.parallel != AUTO_PARALLEL and not is_whole_number(config.parallel):
         raise ValueError(f"parallel must be a whole number or {AUTO_PARALLEL}")
+    if not is_whole_number(config.queue_limit) or config.queue_limit < 0:
+        raise ValueError("queue_limit must be a whole number of at least 0")
+    if not is_whole_number(config.background_wait_seconds) or config.background_wait_seconds < 1:
+        raise ValueError("background_wait_seconds must be a whole number of at least 1")
+    if not isinstance(config.stop_background_for_urgent, bool):
+        raise ValueError("stop_background_for_urgent must be true or false")
 
 
 def check_main_model(name) -> None:

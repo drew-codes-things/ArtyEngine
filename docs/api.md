@@ -52,6 +52,28 @@ followed by anything else, such as a keepalive, or that arrives without its newl
 
 Every answer carries `Server: arty-engine/<version>`.
 
+## Priority and waiting
+
+Chat, generate, completion, infill, embedding, rerank, `/v1/responses` and `/v1/messages` requests may carry
+`"priority": "voice"`, `"chat"` or `"background"`; without it a request is `chat`. Any other value answers 400. The
+engine takes the field out before the runtime sees the request. A request waits in the engine while the model's slots
+are busy ([order and limits](configuration.md#slots-the-queue-and-priority)); it answers 429 when too many are
+waiting and 503 when the engine stops while it waits. A client that closes its connection leaves the queue at once.
+Requests that take no slot (loading a model, `/tokenize`, `/detokenize`, `/apply-template`,
+`/v1/messages/count_tokens`, `/props`, `/slots`) don't wait here, and neither do chats to remote models.
+
+With `stop_background_for_urgent`, a stopped background answer says so, and the caller can ask again:
+
+- A streamed `/api/chat` or `/api/generate` answer ends with `"done": true` and `"done_reason": "preempted"`.
+- A streamed `/v1/chat/completions` or `/v1/completions` answer ends with `"finish_reason": "preempted"`, then
+  `[DONE]`. A streamed `/infill` ends with `"stop": true` and `"stop_type": "preempted"`.
+- A streamed `/completion`, `/v1/responses` or `/v1/messages` answer ends with an `event: error` whose message starts
+  with `preempted`.
+- An answer that is not streamed is a 503 whose error message starts with `preempted`; no part of it is delivered.
+
+`/api/status` has `queue`: `running` and `waiting` counted by kind, `longest_wait_seconds` and `queue_limit`, with
+nothing from the requests themselves.
+
 ## Models the engine cannot read
 
 A model the engine can't read or describe is left out of `/api/tags`, and a loaded one it can't describe out of

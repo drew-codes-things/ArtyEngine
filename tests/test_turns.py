@@ -1,0 +1,449 @@
+import itertools
+import json
+import os
+import socket
+import threading
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit
+
+import pytest
+
+from arty_engine.config import Config
+from arty_engine.turns import STARTS_AHEAD_OF_A_SWAP, Turn, TurnQueue
+from engine_harness import RunningEngine, error_of, http_json
+
+MAIN = "qwen3:14b"
+OTHER = "untemplated:latest"
+WAIT_SECONDS = 20
+MIB = 1024 * 1024
+HELD = "held"
+
+
+class Runtime:
+    def __init__(self):
+        self.order = []
+        self.gates = {}
+        self.ending = threading.Event()
+
+    def gate(self, text: str) -> threading.Event:
+        return self.gates.setdefault(text, threading.Event())
+
+    def chat(self, body: dict) -> dict:
+        text = body["messages"][-1]["content"]
+        self.order.append(text)
+        if body.get("stream"):
+            return {"live_sse": self.events(text)}
+        if text.startswith(HELD):
+            self.gate(text).wait(WAIT_SECONDS)
+        return {"json": {"choices": [{"message": {"role": "assistant", "content": f"echo {text}"}, "finish_reason": "stop"}]}}
+
+    def events(self, text: str):
+        yield data_line({"choices": [{"delta": {"content": f"echo {text}"}}]})
+        if text.startswith(HELD):
+            for _ in range(WAIT_SECONDS * 100):
+                if self.gate(text).wait(0.01) or self.ending.is_set():
+                    break
+                yield data_line({"choices": [{"delta": {"content": "."}}]})
+        yield data_line({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        yield "data: [DONE]"
+
+    def completion(self, body: dict) -> dict:
+        self.order.append(body["prompt"])
+        if body.get("stream"):
+            return {"live_sse": self.completion_events(body["prompt"])}
+        self.gate(body["prompt"]).wait(WAIT_SECONDS)
+        return {"json": {"content": "done", "stop": True}}
+
+    def completion_events(self, text: str):
+        for _ in range(WAIT_SECONDS * 100):
+            if self.gate(text).wait(0.01) or self.ending.is_set():
+                break
+            yield data_line({"content": "."})
+        yield data_line({"content": "", "stop": True})
+
+    def release_all(self) -> None:
+        self.ending.set()
+        for gate in list(self.gates.values()):
+            gate.set()
+
+    @property
+    def replies(self) -> dict:
+        return {"/v1/chat/completions": self.chat, "/completion": self.completion}
+
+
+def data_line(event: dict) -> str:
+    return f"data: {json.dumps(event)}"
+
+
+@pytest.fixture
+def start(tmp_path):
+    running = []
+
+    def make(**settings):
+        runtime = Runtime()
+        settings = {"default_keep_alive": "-1", "vram_budget_mb": 100000, **settings}
+        engine = RunningEngine(tmp_path / f"engine{len(running)}", runtime.replies, **settings)
+        running.append((engine, runtime))
+        return engine, runtime
+    yield make
+    for engine, runtime in running:
+        runtime.release_all()
+        engine.close()
+
+
+class Call:
+    def __init__(self, engine, text: str, priority=None, model: str = MAIN, path: str = "/api/chat", **body):
+        self.text = text
+        self.result = None
+        self.error = None
+        body = {"model": model, "stream": False, "messages": [{"role": "user", "content": text}], **body}
+        if priority:
+            body["priority"] = priority
+        self.thread = threading.Thread(target=self._run, args=(f"{engine.url}{path}", body), daemon=True)
+        self.thread.start()
+
+    def _run(self, url: str, body: dict) -> None:
+        request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
+        try:
+            with urllib.request.urlopen(request, timeout=WAIT_SECONDS * 2) as response:
+                self.result = response.read().decode()
+        except urllib.error.HTTPError as error:
+            self.error = (error.code, json.loads(error.read()))
+        except OSError as error:
+            self.error = (0, str(error))
+
+    def done(self) -> "Call":
+        self.thread.join(WAIT_SECONDS * 2)
+        assert not self.thread.is_alive(), f"{self.text} never got an answer"
+        return self
+
+    @property
+    def answer(self) -> dict:
+        assert self.done().error is None, self.error
+        return json.loads(self.result)
+
+    @property
+    def lines(self) -> list[dict]:
+        assert self.done().error is None, self.error
+        return [json.loads(line.removeprefix("data: ")) for line in self.result.splitlines()
+                if line.startswith(("{", "data: {"))]
+
+
+def until(condition, what: str) -> None:
+    deadline = time.monotonic() + WAIT_SECONDS
+    while not condition():
+        assert time.monotonic() < deadline, what
+        time.sleep(0.005)
+
+
+def waiting(engine) -> int:
+    return sum(engine.engine.turns.status()["waiting"].values())
+
+
+def queue_up(engine, text: str, priority=None, **body) -> Call:
+    before = waiting(engine)
+    call = Call(engine, text, priority, **body)
+    until(lambda: waiting(engine) > before, f"{text} never queued")
+    return call
+
+
+def hold(engine, runtime, text: str = "held first", priority=None, **body) -> Call:
+    call = Call(engine, text, priority, **body)
+    until(lambda: text in runtime.order, f"{text} never reached the runtime")
+    return call
+
+
+def assert_nothing_is_left(engine) -> None:
+    turns, pool = engine.engine.turns, engine.engine.pool
+    until(lambda: not turns.running and not turns.waiting, "a turn was left behind")
+    until(lambda: all(runner.in_flight == 0 for runner in pool.loaded()), "a runner was never released")
+    assert not any(pool.awaited.values())
+    for lock in (turns.lock, pool.load_lock, pool.state):
+        taken = []
+        checker = threading.Thread(target=lambda: taken.append(lock.acquire(timeout=5)) or lock.release())
+        checker.start()
+        checker.join(WAIT_SECONDS)
+        assert taken == [True]
+
+
+def test_waiting_requests_start_voice_then_chat_then_background_and_by_arrival(start):
+    engine, runtime = start()
+    calls = [hold(engine, runtime)]
+    for text, priority in [("background 1", "background"), ("chat 1", None), ("voice 1", "voice"), ("background 2", "background"),
+                           ("chat 2", "chat"), ("voice 2", "voice")]:
+        calls.append(queue_up(engine, text, priority))
+    runtime.gate("held first").set()
+    for call in calls:
+        assert call.answer["message"]["content"] == f"echo {call.text}"
+    assert runtime.order == ["held first", "voice 1", "voice 2", "chat 1", "chat 2", "background 1", "background 2"]
+    assert_nothing_is_left(engine)
+
+
+def test_the_compatible_api_takes_the_priority_and_the_runtime_never_sees_it(start):
+    engine, runtime = start()
+    first = hold(engine, runtime)
+    later = queue_up(engine, "chat", path="/v1/chat/completions")
+    urgent = queue_up(engine, "voice", "voice", path="/v1/chat/completions")
+    runtime.gate("held first").set()
+    assert urgent.answer["choices"][0]["message"]["content"] == "echo voice"
+    first.done(), later.done()
+    assert runtime.order == ["held first", "voice", "chat"]
+    assert all("priority" not in request["body"] for request in engine.upstream_requests())
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/api/generate", "/v1/chat/completions", "/completion"])
+def test_an_unknown_priority_is_refused(start, path):
+    engine, _ = start()
+    body = {"model": MAIN, "priority": "urgent", "prompt": "hi", "messages": [{"role": "user", "content": "hi"}]}
+    status, answer = error_of(lambda: http_json(f"{engine.url}{path}", body))
+    assert status == 400 and "voice, chat, background" in json.dumps(answer)
+    assert engine.upstream_requests() == []
+
+
+def test_beyond_the_limit_a_request_is_told_at_once(start):
+    engine, runtime = start(queue_limit=2)
+    calls = [hold(engine, runtime), queue_up(engine, "one"), queue_up(engine, "two")]
+    status, body = Call(engine, "three").done().error
+    assert status == 429 and "2 requests are already waiting" in body["error"]
+    status, body = Call(engine, "four", "voice", path="/v1/chat/completions").done().error
+    assert status == 429 and body["error"]["type"] == "rate_limit_error"
+    runtime.gate("held first").set()
+    assert [call.done().error for call in calls] == [None] * 3
+    assert_nothing_is_left(engine)
+
+
+def test_a_client_that_goes_away_leaves_the_queue_at_once(start):
+    engine, runtime = start()
+    first = hold(engine, runtime)
+    address = urlsplit(engine.url)
+    body = json.dumps({"model": MAIN, "messages": [{"role": "user", "content": "leaver"}]}).encode()
+    connection = socket.create_connection((address.hostname, address.port))
+    connection.sendall(b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    until(lambda: waiting(engine) == 1, "the request never queued")
+    closed = time.monotonic()
+    connection.close()
+    until(lambda: waiting(engine) == 0, "the request stayed in the queue")
+    assert time.monotonic() - closed < 2
+    runtime.gate("held first").set()
+    first.done()
+    assert_nothing_is_left(engine)
+    assert runtime.order == ["held first"]
+
+
+def test_the_status_counts_each_kind_and_the_longest_wait_without_request_text(start):
+    engine, runtime = start()
+    calls = [hold(engine, runtime, "held secret words", "background"), queue_up(engine, "more secret words", "voice"),
+             queue_up(engine, "other secret words")]
+    time.sleep(0.2)
+    queue = http_json(f"{engine.url}/api/status")["queue"]
+    assert queue["running"] == {"voice": 0, "chat": 0, "background": 1}
+    assert queue["waiting"] == {"voice": 1, "chat": 1, "background": 0}
+    assert queue["longest_wait_seconds"] >= 0.2 and queue["queue_limit"] == 256
+    assert "secret" not in json.dumps(http_json(f"{engine.url}/api/status"))
+    runtime.gate("held secret words").set()
+    for call in calls:
+        call.done()
+
+
+def test_a_keep_alive_of_zero_does_not_unload_between_queued_requests(start):
+    engine, runtime = start()
+    first = hold(engine, runtime, keep_alive=0)
+    second = queue_up(engine, "second", keep_alive=0)
+    runtime.gate("held first").set()
+    first.done(), second.done()
+    assert len(engine.launcher.launched) == 1
+    until(lambda: not engine.engine.pool.loaded(), "the model stayed loaded")
+
+
+class OneModelAtATime:
+    def __init__(self, engine):
+        weights = engine.engine.store.get(MAIN).model_path
+        os.truncate(weights, 1000 * MIB)
+        other = engine.engine.store.get(OTHER).model_path
+        os.truncate(other, 1000 * MIB)
+
+
+def test_waiting_requests_go_before_a_swap_only_up_to_the_limit(start):
+    engine, runtime = start(vram_budget_mb=1600)
+    OneModelAtATime(engine)
+    calls = [hold(engine, runtime)]
+    calls += [queue_up(engine, f"same {number}") for number in range(10)]
+    swap = Call(engine, "other model", model=OTHER)
+    until(lambda: engine.engine.pool.is_awaited(MAIN), "the swap never waited")
+    runtime.gate("held first").set()
+    for call in [*calls, swap]:
+        assert call.answer["message"]["content"] == f"echo {call.text}"
+    assert runtime.order.index("other model") == 1 + STARTS_AHEAD_OF_A_SWAP
+    assert len(runtime.order) == 12
+    assert_nothing_is_left(engine)
+
+
+def test_background_does_not_start_while_a_chat_waits_for_a_swap(start):
+    engine, runtime = start(vram_budget_mb=1600, parallel=2)
+    OneModelAtATime(engine)
+    first = hold(engine, runtime)
+    swap = Call(engine, "other model", model=OTHER)
+    until(lambda: engine.engine.pool.is_awaited(MAIN), "the swap never waited")
+    background = queue_up(engine, "background", "background")
+    time.sleep(0.3)
+    assert runtime.order == ["held first"]
+    runtime.gate("held first").set()
+    first.done(), swap.done(), background.done()
+    assert runtime.order == ["held first", "other model", "background"]
+    assert_nothing_is_left(engine)
+
+
+def test_a_stop_during_a_swap_answers_everyone_and_leaves_no_lock(start):
+    engine, runtime = start(vram_budget_mb=1600)
+    OneModelAtATime(engine)
+    first = hold(engine, runtime)
+    swap = Call(engine, "other model", model=OTHER)
+    until(lambda: engine.engine.pool.is_awaited(MAIN), "the swap never waited")
+    queued = [queue_up(engine, f"same {number}") for number in range(3)]
+    engine.engine.pool.shutdown()
+    runtime.release_all()
+    for call in [first, swap, *queued]:
+        call.done()
+    assert [call.error[0] for call in queued] == [503] * 3
+    assert swap.error[0] == 500 and "stopping" in swap.error[1]["error"]
+    assert_nothing_is_left(engine)
+
+
+@pytest.mark.time_limit(120)
+def test_two_hundred_requests_at_once_get_one_answer_each(tmp_path):
+    runtime = Runtime()
+    engine = RunningEngine(tmp_path, runtime.replies, default_keep_alive="-1", vram_budget_mb=100000, parallel=4)
+    kinds = itertools.cycle(["voice", "chat", "background", None])
+    try:
+        calls = [Call(engine, f"request {number}", next(kinds)) for number in range(200)]
+        for call in calls:
+            assert call.answer["message"]["content"] == f"echo {call.text}"
+        assert sorted(runtime.order) == sorted(call.text for call in calls)
+        assert_nothing_is_left(engine)
+    finally:
+        engine.close()
+
+
+def test_background_answers_are_left_alone_unless_the_setting_is_on(start):
+    engine, runtime = start()
+    background = hold(engine, runtime, priority="background", stream=True)
+    voice = queue_up(engine, "voice", "voice")
+    time.sleep(0.3)
+    assert waiting(engine) == 1
+    runtime.gate("held first").set()
+    assert background.lines[-1]["done_reason"] == "stop"
+    voice.done()
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/api/generate"])
+def test_a_streamed_background_answer_is_stopped_with_a_reason(start, path):
+    engine, runtime = start(stop_background_for_urgent=True)
+    body = {"prompt": "held first"} if path == "/api/generate" else {}
+    background = hold(engine, runtime, priority="background", path=path, stream=True, **body)
+    voice = Call(engine, "voice", "voice")
+    assert background.lines[-1]["done_reason"] == "preempted" and background.lines[-1]["done"] is True
+    assert voice.answer["message"]["content"] == "echo voice"
+    assert_nothing_is_left(engine)
+
+
+def test_a_streamed_compatible_background_answer_is_stopped_with_a_reason(start):
+    engine, runtime = start(stop_background_for_urgent=True)
+    background = hold(engine, runtime, priority="background", path="/v1/chat/completions", stream=True)
+    Call(engine, "voice", "voice").done()
+    assert background.lines[-1]["choices"][0]["finish_reason"] == "preempted"
+    assert background.result.rstrip().endswith("data: [DONE]")
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_a_passed_through_background_answer_is_stopped_with_a_reason(start, stream):
+    engine, runtime = start(stop_background_for_urgent=True)
+    background = hold(engine, runtime, "held prompt", "background", path="/completion", prompt="held prompt", stream=stream)
+    voice = Call(engine, "voice", "voice")
+    assert voice.answer["message"]["content"] == "echo voice"
+    background.done()
+    if stream:
+        assert "preempted" in background.lines[-1]["error"]["message"]
+    else:
+        assert background.error[0] == 503 and "ask again" in background.error[1]["error"]
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/v1/chat/completions"])
+def test_a_background_answer_that_is_not_streamed_is_stopped_with_a_503(start, path):
+    engine, runtime = start(stop_background_for_urgent=True)
+    background = hold(engine, runtime, priority="background", path=path)
+    voice = Call(engine, "voice", "voice")
+    assert voice.done().error is None
+    status, body = background.done().error
+    assert status == 503 and "ask again" in json.dumps(body)
+    assert_nothing_is_left(engine)
+
+
+def test_a_chat_is_never_stopped_for_a_voice_request(start):
+    engine, runtime = start(stop_background_for_urgent=True)
+    chat = hold(engine, runtime, stream=True)
+    voice = queue_up(engine, "voice", "voice")
+    time.sleep(0.3)
+    assert waiting(engine) == 1
+    runtime.gate("held first").set()
+    assert chat.lines[-1]["done_reason"] == "stop"
+    voice.done()
+
+
+class OneSlotPool:
+    closing = False
+
+    def slots_for(self, name):
+        return 1
+
+    def is_awaited(self, name):
+        return False
+
+
+def entering(queue: TurnQueue, turn: Turn, order: list) -> threading.Thread:
+    def run():
+        queue.enter(turn, MAIN)
+        order.append(turn)
+        queue.leave(turn)
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    until(lambda: turn in queue.waiting, "the turn never queued")
+    return thread
+
+
+@pytest.mark.parametrize("waited, first", [(599, "chat"), (600, "background")])
+def test_a_background_request_that_waited_long_enough_moves_up_one_step(waited, first):
+    now = [0.0]
+    queue = TurnQueue(OneSlotPool(), limit=10, promote_after=600, stop_background=False, clock=lambda: now[0])
+    holder = Turn()
+    queue.enter(holder, MAIN)
+    order = []
+    threads = [entering(queue, Turn("background"), order)]
+    now[0] = waited
+    threads.append(entering(queue, Turn("chat"), order))
+    queue.leave(holder)
+    for thread in threads:
+        thread.join(WAIT_SECONDS)
+    assert order[0].kind == first and len(order) == 2
+
+
+def test_a_chat_that_waited_long_enough_goes_before_newer_voice_requests():
+    now = [0.0]
+    queue = TurnQueue(OneSlotPool(), limit=10, promote_after=600, stop_background=False, clock=lambda: now[0])
+    holder = Turn()
+    queue.enter(holder, MAIN)
+    order = []
+    threads = [entering(queue, Turn("chat"), order)]
+    now[0] = 600
+    threads.append(entering(queue, Turn("voice"), order))
+    queue.leave(holder)
+    for thread in threads:
+        thread.join(WAIT_SECONDS)
+    assert [turn.kind for turn in order] == ["chat", "voice"]
+
+
+@pytest.mark.parametrize("settings", [{"queue_limit": -1}, {"background_wait_seconds": 0}, {"stop_background_for_urgent": "yes"}])
+def test_wrong_queue_settings_are_refused(settings):
+    with pytest.raises(ValueError):
+        Config(**settings)

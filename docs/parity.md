@@ -55,7 +55,7 @@ why. [api.md](api.md) has the details of each route.
 
 | Feature | How |
 |---|---|
-| Parallel slots, KV cache type, flash attention, batch sizes | `parallel` (a number or `auto`), `kv_cache_type`, `flash_attn`, `batch`, `ubatch`, for all models and per model in `model_settings` |
+| Parallel slots, KV cache type, flash attention, batch sizes | `parallel` (a number or `auto`, with a [priority queue](configuration.md#slots-the-queue-and-priority)), `kv_cache_type`, `flash_attn`, `batch`, `ubatch`, for all models and per model in `model_settings` |
 | Speculative decoding (draft model or n-gram) | `speculative` |
 | Vision projector files | Pulled with the model and passed at load |
 | LoRA adapters | `lora` in `model_settings`, or `ADAPTER` in a recipe |

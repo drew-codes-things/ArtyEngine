@@ -426,6 +426,8 @@ class RunnerPool:
         self.load_lock = threading.RLock()
         self.test_lock = threading.Lock()
         self.waiting: Counter[str] = Counter()
+        self.awaited: Counter[str] = Counter()
+        self.queued = lambda name: False
         self.crashes: Counter[str] = Counter()
         self.rested: set[str] = set()
         self.evictions = 0
@@ -974,6 +976,17 @@ class RunnerPool:
             return None if reading.ram_free_mb is None else usable_ram_mb(reading.ram_free_mb)
         return gpu_usable_mb(reading, 0) if reading.gpu_free_mb else None
 
+    def slots_for(self, name: str) -> int:
+        runner = self.runners.get(name)
+        if runner and runner.alive:
+            return runner.slots
+        by_hand = flag_value(self.config.extra_args_for(name, self.resolve_name), SLOT_FLAGS)
+        configured = self.config.settings_for(name, self.resolve_name).get("parallel", self.config.parallel)
+        return gate_slots(sizing_slots(configured) if by_hand is None else by_hand)
+
+    def is_awaited(self, name: str) -> bool:
+        return self.awaited[name] > 0
+
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
         passed_on = [] if plan.model.is_embedding else plan.extra_args
         return threads_for_load(self.processor, plan.run, passed_on, plan.runtime.runner_binary,
@@ -1094,7 +1107,7 @@ class RunnerPool:
         else:
             runner.expires_at = runner.last_used + keep_alive
             runner.expires_wall = time.time() + keep_alive
-        return keep_alive == 0 or runner.unload_requested
+        return (keep_alive == 0 and not self.queued(runner.name)) or runner.unload_requested
 
     def release(self, runner: Runner, keep_alive: float | None) -> None:
         stop_now = False
@@ -1191,8 +1204,12 @@ class RunnerPool:
             if not runner:
                 return
             deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
-            while runner.in_flight and runner.alive and time.monotonic() < deadline:
-                self.state.wait(timeout=1)
+            self.awaited[name] += 1
+            try:
+                while runner.in_flight and runner.alive and time.monotonic() < deadline:
+                    self.state.wait(timeout=1)
+            finally:
+                self.awaited[name] -= 1
             if runner.in_flight and runner.alive:
                 raise LoadError(f"{name} is still answering another request with different settings; try again when it is done")
             if runner.process.poll() is not None:
@@ -1206,6 +1223,14 @@ class RunnerPool:
         if needed_mb == 0:
             return
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
+        marked: set[str] = set()
+        try:
+            self._evict_until_it_fits(needed_mb, for_name, deadline, marked)
+        finally:
+            with self.state:
+                self.awaited.subtract(marked)
+
+    def _evict_until_it_fits(self, needed_mb: int, for_name: str, deadline: float, marked: set[str]) -> None:
         while True:
             with self.state:
                 ours = sum(runner.estimate_mb for runner in self.runners.values())
@@ -1215,13 +1240,17 @@ class RunnerPool:
                 if within_budget and fits_card:
                     return
                 on_card = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
-                idle = sorted((runner for runner in on_card if runner.in_flight == 0), key=lambda runner: runner.last_used)
+                idle = sorted((runner for runner in on_card if runner.in_flight == 0 and not self.queued(runner.name)),
+                              key=lambda runner: runner.last_used)
                 if not idle and not on_card:
                     if not fits_card:
                         log.warning("%s needs ~%d MiB but only %d MiB is free on the card (used by other programs); "
                                     "the model runner will fit what it can", for_name, needed_mb, card.free_mb)
                     return
                 if not idle:
+                    newly_awaited = {runner.name for runner in on_card} - marked
+                    marked.update(newly_awaited)
+                    self.awaited.update(newly_awaited)
                     if time.monotonic() > deadline:
                         raise LoadError(f"no room on the GPU for {for_name}: every loaded model is busy")
                     self.state.wait(timeout=1)
@@ -1409,7 +1438,8 @@ class RunnerPool:
         now = time.monotonic()
         with self.state:
             expired = [runner for runner in self.runners.values()
-                       if expire and runner.in_flight == 0 and runner.expires_at is not None and runner.expires_at <= now]
+                       if expire and runner.in_flight == 0 and runner.expires_at is not None and runner.expires_at <= now
+                       and (runner.unload_requested or not self.queued(runner.name))]
             dead = [runner for runner in self.runners.values() if runner.process.poll() is not None]
             for runner in expired + dead:
                 runner.stopping = True
