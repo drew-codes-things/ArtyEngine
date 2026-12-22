@@ -132,6 +132,33 @@ def test_a_file_that_fits_partly_replaces_a_large_loss_only_when_its_loss_was_me
     assert chosen(found, card(usable=4000, spill=16000)) == "Q2_K"
 
 
+@pytest.mark.parametrize("small", ["IQ1_S", "IQ1_M", "Q1_0"])
+@pytest.mark.parametrize("names, best", [
+    (("Q4_K_M",), "Q4_K_M"), (("IQ4_XS",), "IQ4_XS"), (("IQ3_M",), "IQ3_M"), (("Q3_K_S",), "Q3_K_S"),
+    (("IQ4_XS", "Q4_K_M", "Q8_0"), "Q4_K_M"),
+])
+def test_a_format_under_two_bits_gives_way_to_a_file_of_enough_bits_that_fits_partly(small, names, best):
+    sizes = {"IQ3_M": 12500, "Q3_K_S": 12400, "IQ4_XS": 14500, "Q4_K_M": 15750, "Q8_0": 27370, small: 6200}
+    hardware = card(usable=7500, spill=28000)
+    picked, why = recommend(offers(small, *names, **sizes), hardware)
+    assert picked.name == best and fit(picked, hardware) == PARTLY
+    assert small in why and "part of it in processor memory" in why
+
+
+@pytest.mark.parametrize("hardware", [card(), card(usable=500, spill=16000), card(usable=None), cpu("avx2")],
+                         ids=["fits", "partly", "unknown fit", "processor"])
+@pytest.mark.parametrize("name", ["IQ1_S", "IQ1_M", "Q1_0"])
+def test_a_format_under_two_bits_that_is_the_only_choice_is_said_to_answer_much_worse(name, hardware):
+    picked, why = recommend(offers(name), hardware)
+    assert picked.name == name and "warning" in why and "answers will be much worse" in why
+
+
+def test_a_format_under_two_bits_is_kept_when_only_files_of_too_few_bits_fit_partly():
+    found = offers("IQ1_S", "IQ3_S", "Q2_K", IQ1_S=6200, IQ3_S=11000, Q2_K=10000)
+    picked, why = recommend(found, card(usable=7500, spill=28000))
+    assert picked.name == "IQ1_S" and "answers will be much worse" in why
+
+
 @pytest.mark.parametrize("names", [("Q8_0", "F16"), ("Q8_0", "Q4_K_M")], ids=["nearly equal", "worse"])
 def test_only_a_clearly_better_file_is_offered_as_better(names):
     found = offers(*names)

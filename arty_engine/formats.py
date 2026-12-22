@@ -14,6 +14,8 @@ SAME_LOSS = 0.01
 VERY_SMALL_LOSS = 0.06
 SMALL_LOSS = 0.2
 NOTICEABLE_LOSS = 0.7
+FEWEST_USABLE_BITS = 2.0
+ENOUGH_BITS = 3.5
 UNMEASURED_RANK = "ranked first by bits per weight (the runtime publishes no quality figure for its format)"
 FORMAT_TOKEN = re.compile(r"(?<![a-z0-9])(?:p?i?t?q\d+(?:_[a-z0-9]+)*|bf16|f16|f32|f8_e4m3|mxfp4(?:_moe)?|nvfp4)(?![a-z0-9])", re.I)
 
@@ -219,11 +221,26 @@ def loses_little_enough(offer: Offer) -> bool:
     return offer.known.loss is not None and offer.known.loss <= NOTICEABLE_LOSS
 
 
+def has_too_few_bits(offer: Offer) -> bool:
+    return offer.known.bits < FEWEST_USABLE_BITS
+
+
+def better_than(chosen: Offer, partly: list) -> list:
+    if has_too_few_bits(chosen):
+        return [offer for offer in partly if offer.known.bits >= ENOUGH_BITS]
+    return [offer for offer in partly if loses_little_enough(offer)] if loses_much(chosen) else []
+
+
+def warning_words(chosen: Offer) -> str:
+    if has_too_few_bits(chosen):
+        return (f"; warning: {chosen.name} keeps only about {chosen.known.bits:.2f} bits per weight, so its answers will be much "
+                "worse than the full model's")
+    return "; warning: this file loses a large amount of quality" if loses_much(chosen) else ""
+
+
 def recommend(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
     chosen, why = pick(offers, hardware)
-    if chosen is not None and loses_much(chosen):
-        why = f"{why}; warning: this file loses a large amount of quality"
-    return chosen, why
+    return chosen, why if chosen is None else why + warning_words(chosen)
 
 
 def pick(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
@@ -233,11 +250,12 @@ def pick(offers: list, hardware: Hardware) -> tuple[Offer | None, str]:
     by_fit = {state: [offer for offer in allowed if fit(offer, hardware) == state] for state in (FITS, PARTLY, UNKNOWN_FIT)}
     if by_fit[FITS]:
         chosen = smallest_of_the_best(preferred(by_fit[FITS], hardware))
-        better_partly = [offer for offer in by_fit[PARTLY] if loses_little_enough(offer)]
-        if loses_much(chosen) and better_partly:
+        better_partly = better_than(chosen, by_fit[PARTLY])
+        if better_partly:
+            lack = "keeps too few bits per weight for good answers" if has_too_few_bits(chosen) else "loses a large amount of quality"
             return smallest_acceptable(better_partly), (
-                f"{chosen.name}, which fits wholly in the {hardware.usable_mb} MiB usable on the card, loses a large amount of "
-                "quality; this better one fits with part of it in processor memory")
+                f"{chosen.name}, which fits wholly in the {hardware.usable_mb} MiB usable on the card, {lack}; this better one "
+                "fits with part of it in processor memory")
         rank = "the best quality" if chosen.known.loss is not None else UNMEASURED_RANK
         return chosen, (f"{rank} among the files that fit in the {hardware.usable_mb} MiB usable {hardware.place}"
                         f"{speed_reason(chosen, hardware)}")
