@@ -236,6 +236,42 @@ def test_a_file_whose_size_is_not_known_says_why(engine_for, listed, file, why):
     assert entry["size_mb"] is None and not entry["recommendable"] and why in entry["not_recommended_because"]
 
 
+SPREADS = {
+    "0.5B": {"IQ1_S": 300, "IQ2_M": 310, "Q2_K": 300, "Q3_K_M": 340, "Q4_K_M": 380, "Q5_K_M": 420, "Q6_K": 500,
+             "Q8_0": 507, "F16": 949},
+    "1B": {"IQ1_S": 390, "IQ2_M": 460, "Q2_K": 550, "Q3_K_M": 660, "Q4_K_M": 770, "Q5_K_M": 870, "Q6_K": 970,
+           "Q8_0": 1020, "F16": 1925},
+    "4B": {"IQ1_S": 1150, "IQ2_M": 1550, "Q2_K": 1650, "Q3_K_M": 2000, "Q4_K_M": 2370, "Q5_K_M": 2700, "Q6_K": 3050,
+           "Q8_0": 3940, "F16": 7410},
+    "27B": {"IQ1_S": 6200, "IQ2_M": 9300, "Q2_K": 10000, "Q3_K_M": 12700, "Q4_K_M": 15750, "Q5_K_M": 18300,
+            "Q6_K": 21150, "Q8_0": 27370, "F16": 51500},
+    "35B mixture of experts": {"IQ1_S": 7800, "IQ2_M": 11500, "Q2_K": 12800, "Q3_K_M": 16400, "Q4_K_M": 20900,
+                               "Q5_K_M": 24300, "Q6_K": 27400, "Q8_0": 35400, "F16": 66800},
+}
+
+
+def spread_listing(model):
+    return [sibling(f"model-{name}.gguf", size) for name, size in SPREADS[model].items()]
+
+
+@pytest.mark.parametrize("model", SPREADS)
+def test_no_quant_of_a_model_of_any_size_is_taken_for_a_helper(engine_for, model):
+    answer = advice(engine_for(spread_listing(model)))
+    assert [entry["file"] for entry in answer["files"] if not entry["recommendable"]] == []
+
+
+@pytest.mark.parametrize("model", SPREADS)
+def test_a_draft_model_beside_the_quants_of_any_size_is_still_taken_for_one(engine_for, model):
+    draft = sibling("tiny-Q8_0.gguf", SPREADS[model]["Q8_0"] // 8)
+    entry = by_file(advice(engine_for([*spread_listing(model), draft])))["tiny-Q8_0.gguf"]
+    assert "holds about" in entry["not_recommended_because"]
+
+
+def test_a_small_model_is_advised_to_take_its_best_file(engine_for, monkeypatch):
+    monkeypatch.setattr(advisor, "gpu_usable_mb", lambda reading, main: 12000)
+    assert advice(engine_for(spread_listing("0.5B")))["recommended"]["format"] == "Q8_0"
+
+
 @pytest.fixture
 def card_room(monkeypatch):
     monkeypatch.setattr(advisor, "gpu_usable_mb", lambda reading, main: 10000)

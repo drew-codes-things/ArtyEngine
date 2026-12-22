@@ -20,6 +20,7 @@ SPLIT_PART = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.I)
 HELPER_NAME = re.compile(r"(?<![a-z])(draft|mtp|dflash|eagle3|projector|vocoder|vae|imatrix|lora|adapter)(?![a-z])", re.I)
 HELPER_SHARE_OF_WEIGHTS = 0.5
 MOST_BITS_PER_WEIGHT = 32.0
+REFERENCE_FEWEST_BITS = 4.0
 CUDA_BUILD = re.compile(r"cuda-(\d+)\.(\d+)")
 FIRST_CUDA_WITH_FP4 = (12, 8)
 NATIVE_FP4_COMPUTE_MAJOR = 12
@@ -130,8 +131,8 @@ def offers_in(siblings: list, repo_name: str) -> tuple[list, int]:
     return marked_helpers(offers), projector_mb(siblings, projectors)
 
 
-def weights_of(offer: Offer) -> float:
-    return offer.size_mb / (offer.known.bits if offer.known else MOST_BITS_PER_WEIGHT)
+def weights_of(offer: Offer, fewest_bits: float = 0.0) -> float:
+    return offer.size_mb / max(offer.known.bits if offer.known else MOST_BITS_PER_WEIGHT, fewest_bits)
 
 
 def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool) -> str:
@@ -144,7 +145,7 @@ def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool)
 
 
 def marked_helpers(offers: list) -> list:
-    most_weights = max((weights_of(offer) for offer in offers if offer.size_mb is not None), default=0)
+    most_weights = max((weights_of(offer, REFERENCE_FEWEST_BITS) for offer in offers if offer.size_mb is not None), default=0)
     some_names_are_plain = any(not HELPER_NAME.search(offer.file) for offer in offers)
     marked = []
     for offer in offers:
