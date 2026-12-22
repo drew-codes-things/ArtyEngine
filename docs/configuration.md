@@ -181,6 +181,9 @@ owner starts that test:
 curl -s localhost:11438/api/load-test -d '{"model": "<model>"}'
 ```
 
+It needs no key: any program on the engine's own machine can start it, and a proxy there that adds no forwarded header
+passes too ([Security](security.md#the-load-test)).
+
 The test unloads every idle model, then loads this one once per mode, dropping its files from the file cache first, and
 times each from the start of the load to the first one-token answer. It is refused while a model is answering or
 loading, and stops, recording nothing, as soon as a request needs the engine (a request waits at most for one first

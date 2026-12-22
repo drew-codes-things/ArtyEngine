@@ -47,6 +47,7 @@ NOT_IMPLEMENTED = 501
 ATTEMPTS_WHEN_A_RUNNER_DIES = 2
 ENGINE_RELEASE_FOLDER = re.compile(r"runtime-[A-Za-z0-9.]+(?:-[A-Za-z0-9.]+)*?-(?:linux|windows)-[A-Za-z0-9.-]+")
 EXTERNAL_RUNTIME = "external"
+PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 
 
@@ -469,6 +470,10 @@ def is_this_machine(address: str) -> bool:
     return (getattr(parsed, "ipv4_mapped", None) or parsed).is_loopback
 
 
+def came_through_a_proxy(header_names) -> bool:
+    return any("forwarded" in name.lower() or name.lower() in PROXY_HEADERS for name in header_names)
+
+
 def listens_on_loopback(listen: str) -> bool:
     hostname = hostname_of(listen)
     return hostname in LOCAL_HOSTNAMES or hostname.startswith("127.")
@@ -716,6 +721,8 @@ def make_handler(engine: Engine):
         def load_test(self):
             if not is_this_machine(self.client_address[0]):
                 raise ApiError(403, "a load test unloads idle models, so only a request from the engine's own machine starts one")
+            if came_through_a_proxy(self.headers):
+                raise ApiError(403, "a load test unloads idle models, so a request passed on by a proxy does not start one")
             model = engine.runnable_model(self._body().get("model"))
             if remote.is_remote(model):
                 raise ApiError(400, f"{model.name} is loaded by a remote server, so there is nothing to time here")

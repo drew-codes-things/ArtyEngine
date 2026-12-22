@@ -12,3 +12,11 @@ Each model runner the engine starts listens on 127.0.0.1 only and gets its own r
 from a file only it and the runner can read (removed once the runner is up) and sends with every request, so other
 programs on the machine can not use a runner directly. The runners' logs in `state_dir/logs` are written through a
 filter that takes out links and the runtime library's names.
+
+## The load test
+
+`POST /api/load-test` unloads idle models and loads one several times. It is open without a key to every request that
+comes from a loopback address. A reverse proxy or tunnel on the same machine connects from loopback as well, so the
+engine cannot tell whom it speaks for by the address. Requests with a header that proxies add (`Forwarded`, any
+`X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of these still passes: block
+`/api/load-test` in the proxy, or have it require a login.

@@ -2,6 +2,7 @@ import json
 import os
 import threading
 import time
+import urllib.request
 from dataclasses import replace
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pytest
 
 from arty_engine import loadmode
 from arty_engine import runner as runner_module
+from arty_engine import server
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.loadmode import (DIRECT, HDD, LOCKED, MAPPED, NETWORK, SSD, UNKNOWN_KIND, Disk, Facts, LoadRecords,
@@ -526,6 +528,45 @@ def test_the_load_test_route_and_the_state_routes(tmp_path):
         assert error_of(lambda: http_json(f"{running.url}/api/load-test", {}))[0] == 400
     finally:
         running.close()
+
+
+@pytest.fixture
+def testable_engine(tmp_path):
+    running = RunningEngine(tmp_path, ANSWER, runner_binary=str(tmp_path / PINNED / "arty-runtime-server"), auto_ctx=False,
+                            default_keep_alive="-1", vram_budget_mb=100000)
+    pool = running.engine.pool
+    pool.disks, pool.drop_cache = lambda path: LOCAL_SSD, lambda path: None
+    yield running
+    running.close()
+
+
+def ask_for_a_load_test(running, headers=None):
+    request = urllib.request.Request(f"{running.url}/api/load-test", data=json.dumps({"model": MODEL}).encode(),
+                                     headers={"Content-Type": "application/json", **(headers or {})}, method="POST")
+    with urllib.request.urlopen(request, timeout=30) as response:
+        return json.loads(response.read())
+
+
+def test_a_load_test_is_only_started_from_the_engine_s_own_machine(testable_engine, monkeypatch):
+    asked = []
+    monkeypatch.setattr(server, "is_this_machine", lambda address: asked.append(address))
+    status, answer = error_of(lambda: ask_for_a_load_test(testable_engine))
+    assert status == 403 and "own machine" in answer["error"] and asked == ["127.0.0.1"]
+    assert testable_engine.launcher.launched == []
+
+
+@pytest.mark.parametrize("address, is_own", [("127.0.0.1", True), ("::1", True), ("::ffff:127.0.0.1", True), ("192.0.2.7", False),
+                                             ("::ffff:192.0.2.7", False), ("fe80::1%eth0", False), ("", False)])
+def test_only_a_loopback_address_is_the_engine_s_own_machine(address, is_own):
+    assert server.is_this_machine(address) is is_own
+
+
+@pytest.mark.parametrize("header", ["Forwarded", "X-Forwarded-For", "x-forwarded-host", "X-Forwarded-Proto", "X-Original-Forwarded-For",
+                                    "X-Real-IP", "Via"])
+def test_a_load_test_passed_on_by_a_proxy_is_refused(testable_engine, header):
+    status, answer = error_of(lambda: ask_for_a_load_test(testable_engine, {header: "127.0.0.1"}))
+    assert status == 403 and "proxy" in answer["error"] and testable_engine.launcher.launched == []
+    assert ask_for_a_load_test(testable_engine)["recorded"]
 
 
 def wait_until(condition, seconds=10):
