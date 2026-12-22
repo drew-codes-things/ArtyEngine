@@ -164,11 +164,11 @@ def unjudged_main(offers: list, split_mb: dict, some_names_are_plain: bool) -> O
         return seeming_weights(offer, split_mb)
 
     plain = [offer for offer in offers if not (some_names_are_plain and pull.HELPER_NAME.search(offer.file))]
-    judged = [offer for offer in plain if offer.known and offer.size_mb is not None]
-    most_judged = max(map(weights, judged), default=0)
-    unjudged = [offer for offer in plain if offer not in judged and most_judged < HELPER_SHARE_OF_WEIGHTS * weights(offer)]
-    without_size = [offer for offer in plain if offer.known and offer not in judged and not weights(offer)]
-    return max(unjudged, key=weights, default=next(iter(without_size), None))
+    most_judged = max((weights(offer) for offer in plain if offer.known and offer.size_mb is not None), default=0)
+    unjudged = [offer for offer in plain if offer.known is None or offer.size_mb is None]
+    heavy = [offer for offer in unjudged if most_judged < HELPER_SHARE_OF_WEIGHTS * weights(offer)]
+    without_size = [offer for offer in unjudged if offer.known and not weights(offer)]
+    return max(heavy, key=weights, default=next(iter(without_size), None))
 
 
 def is_named_like_the_model(offer: Offer, main: Offer, repo_name: str) -> bool:
@@ -184,15 +184,19 @@ def doubt_reason(offer: Offer, main: Offer | None, repo_name: str) -> str:
             "whether this is a helper file")
 
 
-def most_weights_beside(offer: Offer, offers: list) -> float:
+def heaviest_by_name(offers: list) -> dict:
+    heaviest = {}
+    for offer in offers:
+        if offer.size_mb is not None:
+            words = name_words(offer.file)
+            floored, true = heaviest.get(words, (0, 0))
+            heaviest[words] = max(floored, weights_of(offer, REFERENCE_FEWEST_BITS)), max(true, weights_of(offer))
+    return heaviest
+
+
+def most_weights_beside(offer: Offer, heaviest: dict) -> float:
     own = name_words(offer.file)
-
-    def weights(other):
-        others = name_words(other.file)
-        may_be_one_model = own <= others or others <= own
-        return weights_of(other, REFERENCE_FEWEST_BITS if may_be_one_model else 0.0)
-
-    return max((weights(other) for other in offers if other.size_mb is not None), default=0)
+    return max((floored if own <= words or words <= own else true for words, (floored, true) in heaviest.items()), default=0)
 
 
 def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool) -> str:
@@ -207,9 +211,11 @@ def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool)
 def marked_helpers(offers: list, split_mb: dict, repo_name: str) -> list:
     some_names_are_plain = any(not pull.HELPER_NAME.search(offer.file) for offer in offers)
     main = unjudged_main(offers, split_mb, some_names_are_plain)
+    heaviest = heaviest_by_name(offers)
     marked = []
     for offer in offers:
-        reason = helper_reason(offer, most_weights_beside(offer, offers), some_names_are_plain) or doubt_reason(offer, main, repo_name)
+        reason = (helper_reason(offer, most_weights_beside(offer, heaviest), some_names_are_plain)
+                  or doubt_reason(offer, main, repo_name))
         marked.append(replace(offer, problem=reason, helper=True) if reason else offer)
     return marked
 
