@@ -19,23 +19,27 @@ SYSTEMS = {"linux": LINUX, "win32": WINDOWS, "darwin": MAC}
 BINDING_SYSTEMS = (LINUX, WINDOWS)
 AVX2, AVX512, AMX = "avx2", "avx512", "amx"
 INSTRUCTION_SETS = (AVX2, AVX512, AMX)
+DOTPROD = "dotprod"
+CPUINFO_ARM_DOTPROD = "asimddp"
 CPUINFO_FLAGS = {AVX2: "avx2", AVX512: "avx512f", AMX: "amx_tile"}
 CPUINFO = "proc/cpuinfo"
 CPU_TOPOLOGY = "sys/devices/system/cpu/cpu{number}/topology"
 PERFORMANCE_CPUS = "sys/devices/cpu_core/cpus"
-EFFICIENCY_CPUS = "sys/devices/cpu_atom/cpus"
+KINDS_OF_CORES = "sys/devices/cpu_*/cpus"
 RELATION_CORE, RELATION_PACKAGE, RELATION_ALL = 0, 3, 0xFFFF
 RECORD_HEADER = struct.Struct("<II")
 CORE_RECORD = struct.Struct("<BB20xH")
 GROUP_AFFINITY = struct.Struct("<QH6x")
 CPUS_PER_GROUP = 64
 WINDOWS_AVX2_FEATURE, WINDOWS_AVX512_FEATURE = 40, 41
+WINDOWS_ARM_DOTPROD_FEATURE = 43
 WINDOWS_AMX_STATE_BIT = 18
 WINDOWS_READ_PROCESS = 0x0400 | 0x0010
 WINDOWS_ALL_MODULES = 3
 MOST_WINDOWS_MODULES = 1024
 LONGEST_MODULE_NAME = 260
 MAC_AVX2, MAC_AVX512 = "hw.optional.avx2_0", "hw.optional.avx512f"
+MAC_DOTPROD = "hw.optional.arm.FEAT_DotProd"
 CORES_THAT_LEAVE_ONE_FREE = 4
 MOST_BINDABLE_CPUS = 64
 CPU_LIBRARY = re.compile(rf"{CORE_WORD}-cpu-(\w+)\.(?:so|dll)", re.IGNORECASE)
@@ -66,6 +70,7 @@ class Processor:
     sockets: int = 0
     cpu_limit: int | None = None
     instruction_sets: tuple = ()
+    kinds_known: bool = True
 
     @property
     def performance_cores(self) -> int:
@@ -87,9 +92,10 @@ class Processor:
 
     def describe(self) -> dict:
         found = dict(self.instruction_sets)
+        counts_known = bool(self.cores) and self.kinds_known
         return {"cores": len(self.cores) or None, "logical_cpus": self.logical or None,
-                "performance_cores": self.performance_cores if self.cores else None,
-                "efficiency_cores": self.efficiency_cores if self.cores else None, "sockets": self.sockets or None,
+                "performance_cores": self.performance_cores if counts_known else None,
+                "efficiency_cores": self.efficiency_cores if counts_known else None, "sockets": self.sockets or None,
                 "cpu_limit": self.cpu_limit, "instruction_sets": {name: found.get(name) for name in INSTRUCTION_SETS}}
 
 
@@ -152,7 +158,8 @@ def cpuinfo_blocks(text: str) -> list[dict]:
 def cpuinfo_instruction_sets(blocks: list[dict]) -> tuple:
     flags = next((block["flags"].split() for block in blocks if "flags" in block), None)
     if flags is None:
-        return ()
+        features = next((block["Features"].split() for block in blocks if "Features" in block), ())
+        return ((DOTPROD, True),) if CPUINFO_ARM_DOTPROD in features else ()
     return tuple((name, flag in flags) for name, flag in CPUINFO_FLAGS.items())
 
 
@@ -161,6 +168,13 @@ def grouped_cores(places: dict, slow: frozenset) -> tuple:
     for cpu, (core, socket) in places.items():
         members.setdefault((core, socket), []).append(cpu)
     return tuple(Core(tuple(sorted(cpus)), socket, fast=cpus[0] not in slow) for (_, socket), cpus in members.items())
+
+
+def slow_cpus(root: Path, cpus) -> frozenset | None:
+    if not any(text_of(path) for path in root.glob(KINDS_OF_CORES)):
+        return frozenset()
+    performance = text_of(root / PERFORMANCE_CPUS)
+    return frozenset(cpus) - cpu_numbers(performance) if performance else None
 
 
 def sysfs_places(root: Path, allowed: list) -> dict:
@@ -185,11 +199,10 @@ def linux_processor(root: Path = Path("/"), allowed=None, cgroup: Path = CGROUP_
     allowed = sorted(os.sched_getaffinity(0) if allowed is None else allowed)
     blocks = cpuinfo_blocks(text_of(root / CPUINFO))
     places = sysfs_places(root, allowed) or cpuinfo_places(blocks, allowed)
-    performance, efficiency = text_of(root / PERFORMANCE_CPUS), text_of(root / EFFICIENCY_CPUS)
-    slow = cpu_numbers(efficiency) if performance and efficiency else frozenset()
-    cores = grouped_cores(places, slow)
+    slow = slow_cpus(root, places)
+    cores = grouped_cores(places, slow or frozenset())
     return Processor(LINUX, cores, len(places), len({core.socket for core in cores}), cgroup_cpu_limit(cgroup, listing),
-                     cpuinfo_instruction_sets(blocks))
+                     cpuinfo_instruction_sets(blocks), kinds_known=slow is not None)
 
 
 def cpus_in_groups(record: bytes, count: int) -> tuple:
@@ -254,9 +267,10 @@ def windows_own_mask(kernel) -> int:
 
 def windows_instruction_sets(kernel) -> tuple:
     kernel.GetEnabledXStateFeatures.restype = ctypes.c_uint64
-    return ((AVX2, bool(kernel.IsProcessorFeaturePresent(WINDOWS_AVX2_FEATURE))),
+    sets = ((AVX2, bool(kernel.IsProcessorFeaturePresent(WINDOWS_AVX2_FEATURE))),
             (AVX512, bool(kernel.IsProcessorFeaturePresent(WINDOWS_AVX512_FEATURE))),
             (AMX, bool(kernel.GetEnabledXStateFeatures() >> WINDOWS_AMX_STATE_BIT & 1)))
+    return sets + (((DOTPROD, True),) if kernel.IsProcessorFeaturePresent(WINDOWS_ARM_DOTPROD_FEATURE) else ())
 
 
 def mac_number(name: str) -> int | None:
@@ -270,6 +284,7 @@ def mac_processor(number=mac_number) -> Processor:
     efficiency = number("hw.perflevel1.physicalcpu") or 0
     cores = (Core(fast=True),) * performance + (Core(fast=False),) * efficiency
     sets = ((AVX2, bool(number(MAC_AVX2))), (AVX512, bool(number(MAC_AVX512))), (AMX, False)) if cores else ()
+    sets += ((DOTPROD, True),) if cores and number(MAC_DOTPROD) else ()
     return Processor(MAC, cores, number("hw.logicalcpu") or 0, number("hw.packages") or 0, instruction_sets=sets)
 
 
@@ -297,7 +312,7 @@ def choose_threads(processor: Processor) -> ThreadChoice:
     threads = fast - 1 if leaves_one_free else fast
     prompt_threads = processor.within_limit(len(processor.cores))
     everything, performance = processor.cpus(), processor.cpus(fast_only=True)
-    can_bind = (processor.is_hybrid and processor.system in BINDING_SYSTEMS and bool(everything)
+    can_bind = (processor.is_hybrid and threads > 1 and processor.system in BINDING_SYSTEMS and bool(everything)
                 and max(everything) < MOST_BINDABLE_CPUS)
     kind = "performance cores" if processor.is_hybrid else "cores"
     limited = f" within a limit of {processor.cpu_limit} CPUs" if processor.cpu_limit is not None else ""
@@ -326,7 +341,7 @@ def threads_for_load(processor: Processor, run: dict, extra_args: list, runner_b
 
 def without_cpu_numbers(processor: Processor) -> Processor:
     return Processor(processor.system, tuple(Core((), core.socket, core.fast) for core in processor.cores), processor.logical,
-                     processor.sockets, processor.cpu_limit, processor.instruction_sets)
+                     processor.sockets, processor.cpu_limit, processor.instruction_sets, processor.kinds_known)
 
 
 def library_in(text: str) -> str:
@@ -371,12 +386,19 @@ def loaded_cpu_library(pid: int, platform: str = sys.platform) -> str:
         return ""
 
 
-def summary(processor: Processor) -> str:
+def cpu_load_choice(processor: Processor, runner_binary: str) -> ThreadChoice:
+    return threads_for_load(processor, {}, [], runner_binary, lambda: True)
+
+
+def summary(processor: Processor, choice: ThreadChoice | None = None) -> str:
     if not processor.cores:
         return UNREADABLE
     sets = [name for name, present in processor.instruction_sets if present]
-    choice = choose_threads(processor)
-    return (f"{len(processor.cores)} usable cores ({processor.performance_cores} performance, {processor.efficiency_cores} "
-            f"efficiency), {processor.logical} logical CPUs, sockets: {processor.sockets}, instruction sets: "
-            f"{', '.join(sets) or 'none of ' + ', '.join(INSTRUCTION_SETS)}; models on the processor generate with "
-            f"{choice.threads} threads and read prompts with {choice.prompt_threads} ({choice.why})")
+    choice = choice or choose_threads(processor)
+    given = (f"generate with {choice.threads} threads and read prompts with {choice.prompt_threads} ({choice.why})"
+             if choice.threads else f": {choice.why}")
+    kinds = (f"{processor.performance_cores} performance, {processor.efficiency_cores} efficiency" if processor.kinds_known
+             else "which are performance cores is unknown")
+    return (f"{len(processor.cores)} usable cores ({kinds}), {processor.logical} logical CPUs, sockets: {processor.sockets}, "
+            f"instruction sets: {', '.join(sets) or 'none of ' + ', '.join(INSTRUCTION_SETS)}; models on the processor"
+            f"{' ' if choice.threads else ''}{given}")

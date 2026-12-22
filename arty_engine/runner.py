@@ -571,6 +571,9 @@ class RunnerPool:
         return MemoryReading(gpu_free_mb=tuple(sorted(free, reverse=True)), ram_free_mb=ram,
                              gpu_cap_mb=max(0, self.config.vram_budget_mb - others))
 
+    def free_memory_for(self, name: str, settings: dict, cpu_only: bool) -> MemoryReading | None:
+        return self._memory_reading(name, settings, cpu_only, credit_idle=True)
+
     def _flash_attention_applies(self, run: dict, cache_type: str, name: str) -> bool:
         setting = run.get("flash_attn", self.config.flash_attn)
         extra_args = self.config.extra_args_for(name, self.resolve_name)
@@ -885,7 +888,8 @@ class RunnerPool:
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
-        return threads_for_load(self.processor, plan.run, plan.extra_args, plan.runtime.runner_binary,
+        passed_on = [] if plan.model.is_embedding else plan.extra_args
+        return threads_for_load(self.processor, plan.run, passed_on, plan.runtime.runner_binary,
                                 lambda: self._runs_on_the_processor(plan))
 
     def _runs_on_the_processor(self, plan: LaunchPlan) -> bool:
@@ -897,7 +901,10 @@ class RunnerPool:
         cards = self.memories()
         if not cards:
             return False
-        weights_and_cache_mb = self.full_estimate_mb(plan) - self.config.load_overhead_mb
+        cache_types = cache_types_in(plan.extra_args, plan.run.get("kv_cache_type", self.config.kv_cache_type))
+        estimates = [self.full_estimate_mb(replace(plan, load_options={**plan.load_options, "kv_cache_type": kind}))
+                     for kind in cache_types]
+        weights_and_cache_mb = sum(estimates) / len(estimates) - self.config.load_overhead_mb
         return weights_and_cache_mb > sum(card.free_mb for card in cards)
 
     def _workers_for(self, plan: LaunchPlan) -> list[rpc.RpcWorker]:

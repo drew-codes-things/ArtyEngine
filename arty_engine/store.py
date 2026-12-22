@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -452,12 +453,15 @@ def engine_manifest(layers: list[dict], config: dict | None = None) -> dict:
 def write_manifest(root: Path, name: ModelName, manifest: dict) -> Path:
     path = name.manifest_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + PARTIAL_SUFFIX)
-    with open(temporary, "w") as handle:
-        handle.write(json.dumps(manifest))
-        handle.flush()
-        os.fsync(handle.fileno())
-    temporary.replace(path)
+    temporary = path.with_name(f"{secrets.token_hex(8)}{PARTIAL_SUFFIX}")
+    try:
+        with open(temporary, "x") as handle:
+            handle.write(json.dumps(manifest))
+            handle.flush()
+            os.fsync(handle.fileno())
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
     sync_folder(path.parent)
     return path
 

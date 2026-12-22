@@ -1,5 +1,6 @@
 import struct
 import sys
+import threading
 
 import pytest
 
@@ -11,6 +12,7 @@ from arty_engine.runtime import runs_a_pinned_release
 RELEASE_FOLDER = "runtime-b12110-linux-x64"
 FLAGS = "fpu sse4_2 avx avx2"
 CORE_RELATION, CACHE_RELATION, PACKAGE_RELATION = 0, 2, 3
+READ_TIMEOUT_SECONDS = 5
 
 
 def write(path, text):
@@ -219,3 +221,133 @@ def test_the_loaded_processor_library_is_named(text, name):
 ])
 def test_only_releases_this_engine_pins_count_as_known(folder, pinned):
     assert runs_a_pinned_release(f"/srv/{folder}/arty-runtime-server") is pinned
+
+
+def kinds_of_cores(root, **kinds):
+    for kind, cpus in kinds.items():
+        write(root / f"sys/devices/{kind}/cpus", cpus)
+    return root
+
+
+THREE_KINDS = paired(6) + single(8, start=12) + single(2, start=20)
+
+
+@pytest.mark.parametrize("kinds, counts, threads, mask", [
+    ({"cpu_core": "0-11", "cpu_atom": "12-19", "cpu_lowpower": "20-21"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({"cpu_core": "0-11", "cpu_lowpower": "12-21"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({"cpu_core": "0-11", "cpu_unheardof": "12-21"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({"cpu_core": "0-11", "cpu_atom": "12-19"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({}, (16, 0, 22, 1), (15, 16), ""),
+], ids=["three-kinds", "no-atom-list", "a-kind-nobody-knows", "cores-in-no-list", "no-kinds"])
+def test_only_the_performance_kind_counts_as_fast(tmp_path, kinds, counts, threads, mask):
+    found = read_linux(kinds_of_cores(linux_machine(tmp_path, THREE_KINDS), **kinds), range(22))
+    assert counted(found) == counts and chosen(found) == threads
+    assert choose_threads(found).binding_arguments == (["-C", mask, "-Cb", "3fffff"] if mask else [])
+
+
+def test_generation_on_one_thread_is_not_bound_because_the_runtime_would_not_apply_it():
+    cores = (Core((0, 1)),) + tuple(Core((2 + core,), fast=False) for core in range(4))
+    choice = choose_threads(Processor(LINUX, cores, 6, 1))
+    assert (choice.threads, choice.prompt_threads, choice.binding_arguments) == (1, 5, [])
+
+
+def test_an_affinity_on_efficiency_cores_only_uses_them_all_and_binds_nothing(tmp_path):
+    found = read_linux(linux_machine(tmp_path, paired(6) + single(8, start=12), slow="12-19"), range(12, 20))
+    assert counted(found) == (0, 8, 8, 1) and chosen(found) == (7, 8) and not choose_threads(found).binds
+
+
+def test_one_cpu_without_a_sibling_list_leaves_cpuinfo_to_say_which_cpus_share_a_core(tmp_path):
+    root = linux_machine(tmp_path, paired(4))
+    (root / "sys/devices/system/cpu/cpu7/topology/thread_siblings_list").unlink()
+    assert counted(read_linux(root, range(8))) == (4, 0, 8, 1)
+
+
+def test_a_package_number_below_zero_counts_as_the_first_socket(tmp_path):
+    root = linux_machine(tmp_path, single(4))
+    for cpu in (0, 1):
+        write(root / f"sys/devices/system/cpu/cpu{cpu}/topology/physical_package_id", "-1")
+    assert read_linux(root, range(4)).sockets == 1
+
+
+def test_a_record_of_no_size_is_refused_rather_than_read_for_ever():
+    refused = []
+
+    def read():
+        try:
+            windows_processor(struct.pack("<II", CACHE_RELATION, 0), 0, ())
+        except ValueError:
+            refused.append(True)
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    reader.join(READ_TIMEOUT_SECONDS)
+    assert refused == [True]
+
+
+@pytest.mark.parametrize("system", [MAC, ""])
+def test_a_system_that_cannot_bind_never_gets_a_mask(system):
+    assert not choose_threads(hybrid(system)).binds
+
+
+def test_a_hybrid_processor_with_no_cpu_numbers_is_not_bound():
+    cores = (Core(), Core(), Core(fast=False))
+    assert choose_threads(Processor(LINUX, cores, 3, 1)).binding_arguments == []
+
+
+@pytest.mark.parametrize("last_cpu, bound", [(63, True), (64, False)])
+def test_cpus_past_the_first_64_are_not_bound(last_cpu, bound):
+    cores = (Core((0,)), Core((1,)), Core((last_cpu,), fast=False))
+    assert choose_threads(Processor(LINUX, cores, 3, 1)).binds is bound
+
+
+@pytest.mark.parametrize("cpu_max, limit", [("350000 100000", 3), ("199999 100000", 1), ("100000 0", None)])
+def test_a_quota_is_cut_to_whole_cpus_and_a_period_of_zero_says_nothing(tmp_path, cpu_max, limit):
+    assert read_linux(linux_machine(tmp_path, single(16), cpu_max=cpu_max), range(16)).cpu_limit == limit
+
+
+def test_a_release_is_recognised_by_where_the_binary_really_is(tmp_path, monkeypatch):
+    folder = tmp_path / RELEASE_FOLDER
+    (folder / "sub").mkdir(parents=True)
+    assert runs_a_pinned_release(str(folder / "sub" / ".." / "arty-runtime-server"))
+    monkeypatch.chdir(folder)
+    assert runs_a_pinned_release("arty-runtime-server")
+
+
+def test_a_release_whose_number_only_starts_like_a_pinned_one_is_not_pinned():
+    assert not runs_a_pinned_release("/srv/runtime-b121100-linux-x64/arty-runtime-server")
+
+
+@pytest.mark.parametrize("performance_list", [None, ""], ids=["unreadable", "empty"])
+def test_a_missing_performance_list_is_unknown_and_changes_no_thread_count(tmp_path, performance_list):
+    root = linux_machine(tmp_path, paired(6) + single(8, start=12), slow="12-19")
+    listed = root / "sys/devices/cpu_core/cpus"
+    listed.unlink()
+    if performance_list is not None:
+        write(listed, performance_list)
+    found = read_linux(root, range(20))
+    shown = found.describe()
+    assert (shown["cores"], shown["performance_cores"], shown["efficiency_cores"]) == (14, None, None)
+    assert chosen(found) == (13, 14) and not choose_threads(found).binds
+    assert "which are performance cores is unknown" in processor.summary(found)
+    assert "0 performance" not in processor.summary(found)
+    assert processor.without_cpu_numbers(found).describe()["performance_cores"] is None
+
+
+def test_empty_files_for_every_processor_kind_say_nothing_about_the_cores(tmp_path):
+    root = kinds_of_cores(linux_machine(tmp_path, paired(4)), cpu_core="", cpu_atom="")
+    found = read_linux(root, range(8))
+    assert counted(found) == (4, 0, 8, 1) and found.describe()["performance_cores"] == 4
+
+
+def test_an_arm_processor_with_dot_product_is_noticed():
+    assert processor.cpuinfo_instruction_sets([{"Features": "fp asimd asimddp"}]) == ((processor.DOTPROD, True),)
+    assert processor.cpuinfo_instruction_sets([{"Features": "fp asimd"}]) == ()
+    assert dict(processor.mac_processor({"hw.physicalcpu": 4, processor.MAC_DOTPROD: 1}.get).instruction_sets)[processor.DOTPROD]
+
+
+@pytest.mark.parametrize("present, found", [({43}, True), (set(), False)])
+def test_windows_notices_the_arm_dot_product_instructions(present, found):
+    class Kernel:
+        GetEnabledXStateFeatures = staticmethod(lambda: 0)
+        IsProcessorFeaturePresent = staticmethod(lambda feature: feature in present)
+    assert dict(processor.windows_instruction_sets(Kernel)).get(processor.DOTPROD, False) is found

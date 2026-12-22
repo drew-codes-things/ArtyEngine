@@ -31,6 +31,7 @@
 | `internal_models` | `[]` | Models kept out of `/api/tags` (such as a draft model); they still answer by name |
 | `model_aliases` | `{}` | Old names that keep answering as another installed model: `{"<old name>": "<model>"}`; hidden from lists, never chained ([names](#model-names)) |
 | `restricted_words` | `[]` | Words that mark a model as restricted (single words, most specific first): found in a pulled model's names or download name, they come first in its short name, and a model whose name or label holds one is listed with `restricted: true` ([names](#model-names)) |
+| `bench_report` | empty | The result file of a `bench/bench.py` run on this machine ([bench.md](bench.md)); `/api/formats` shows its speeds for installed models as measured ([which file to pull](api.md#which-file-to-pull)) |
 | `short_names_file` | empty | A JSON file of short names and the Hugging Face files they download from ([names](#model-names)); empty for none, and a file that is not there counts as none (one warning at start) |
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
@@ -116,10 +117,11 @@ variables empty.
 
 When a model, or some of its layers, runs on the processor, the engine picks the thread counts itself. It reads the
 processor once at start: the cores it may use, which of them are performance and which efficiency cores, the sockets,
-and whether AVX2, AVX-512 and AMX are there. A container or service held to some cores or to a CPU quota counts only
+and whether AVX2, AVX-512, AMX and, on ARM, the dot product instructions are there. A container or service held to some cores or to a CPU quota counts only
 those. On Linux it reads `/proc/cpuinfo`, `/sys/devices/system/cpu`, the process affinity and the cgroup quota
-(versions 1 and 2); on Windows and macOS it asks the system. A processor that cannot be read is `null` in the state,
-and the runtime's own defaults stay.
+(versions 1 and 2); on Windows and macOS it asks the system. Where Linux names kinds of cores, only the cores it lists as
+performance cores count as such. A processor that cannot be read is `null` in the state, and the runtime's own
+defaults stay.
 
 | Setting in `model_settings` | Without it | Runtime argument |
 |---|---|---|
@@ -127,7 +129,8 @@ and the runtime's own defaults stay.
 | `prompt_threads` | Reading the prompt uses one thread per usable core, performance and efficiency | `-tb` |
 
 On a chip with both kinds of cores, on Linux and Windows, generation is also bound to the performance cores (`-C`) and
-prompt reading to every usable core (`-Cb`). It is not bound when `numa` is set, which places threads its own way.
+prompt reading to every usable core (`-Cb`). It is not bound when `numa` is set, which places threads its own way, or
+when generation gets only one thread, which the runtime does not move to the mask.
 
 The engine leaves the runtime's defaults alone when:
 
@@ -142,8 +145,9 @@ The engine leaves the runtime's defaults alone when:
 
 The runtime package holds one processor library per instruction set level and picks the best one the processor can run
 when it starts, so the engine does not choose one. `cpu_library` in `/api/ps` names the one that was loaded (`null` where it
-cannot be read, such as macOS). `/api/status` shows the processor and the choice for a CPU-only load under
-`processor`; `/api/ps` shows `threads`, `prompt_threads`, `bound_to_performance_cores` and `why` for each loaded model.
+cannot be read, such as macOS). `/api/status` shows the processor under
+`processor`, with what a CPU-only load on the default runtime gets (no thread counts, and why, when it gets none);
+`/api/ps` shows `threads`, `prompt_threads`, `bound_to_performance_cores` and `why` for each loaded model.
 The same is logged once at start and printed by `--check-config`. `bench/bench.py --parts cpu` compares thread counts
 ([bench.md](bench.md)).
 

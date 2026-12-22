@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import gpu, recipes, remote, streamcalls, toolcalls, translate
+from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
@@ -27,9 +27,10 @@ from .config import Config, load_config
 from .gguf import GgufError
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
-from .processor import choose_threads, read_processor, summary
+from .processor import cpu_load_choice, read_processor, summary
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
+from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
 from .warm import WarmKeeper
@@ -49,6 +50,7 @@ ENGINE_RELEASE_FOLDER = re.compile(r"runtime-[A-Za-z0-9.]+(?:-[A-Za-z0-9.]+)*?-(
 EXTERNAL_RUNTIME = "external"
 PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
+SUCCESS = {"status": "success"}
 
 
 class ApiError(Exception):
@@ -107,6 +109,7 @@ class Engine:
         self.names = NameBook(Path(config.state_dir), config.alias_targets())
         self.pool.resolve_name = self.resolved_name
         self.pull_lock = threading.Lock()
+        self.listing_lock = threading.Lock()
         self.leak_lock = threading.Lock()
         self.replies_with_leaks: Counter[str] = Counter()
         self.internal_names = {parse_name(name).display for name in config.internal_models}
@@ -624,6 +627,7 @@ def make_handler(engine: Engine):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,
                             "/api/embeddings": self.embeddings, "/api/pull": self.pull, "/api/tags": self.tags, "/api/ps": self.ps,
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
+                            "/api/formats": self.formats,
                             "/api/rename": self.rename, "/api/load-test": self.load_test,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
@@ -661,7 +665,8 @@ def make_handler(engine: Engine):
             self._send_json(200, {"version": VERSION, "gpu_backend": backend.name,
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
-                                  "processor": {**engine.pool.processor.describe(), **choose_threads(engine.pool.processor).describe()},
+                                  "processor": {**engine.pool.processor.describe(),
+                                                **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status()})
 
@@ -678,6 +683,13 @@ def make_handler(engine: Engine):
                                   "details": model.details, "model_info": engine.store.gguf_metadata(model),
                                   "capabilities": model.capabilities, "modified_at": iso_time(model.modified_at),
                                   "runnable": model.runnable, **recorded_source(model)})
+
+        def formats(self):
+            request = self._body()
+            try:
+                self._send_json(200, advisor.advise(engine, request))
+            except advisor.AdviceError as error:
+                raise ApiError(error.status, str(error)) from error
 
         def delete(self):
             request = self._body()
@@ -747,20 +759,19 @@ def make_handler(engine: Engine):
             stream = request.get("stream", True) is not False
             if not engine.pull_lock.acquire(blocking=False):
                 raise ApiError(409, "a pull is running; create when it is done")
+            lines = []
             try:
-                if stream:
-                    lines = []
-                    made = recipes.create(engine.store, request, lines.append, engine.keep_free_bytes)
-                    self._start_stream()
-                    for line in lines:
-                        self._stream_line(line)
-                    self._stream_line({"status": "success"})
-                    self._end_stream()
-                else:
-                    made = recipes.create(engine.store, request, lambda update: None, engine.keep_free_bytes)
-                    self._send_json(200, {"status": "success"})
+                made = recipes.create(engine.store, request, lines.append, engine.keep_free_bytes)
             finally:
                 engine.pull_lock.release()
+            if stream:
+                self._start_stream()
+                for line in lines:
+                    self._stream_line(line)
+                self._stream_line(SUCCESS)
+                self._end_stream()
+            else:
+                self._send_json(200, SUCCESS)
             engine.pool.unload(made, rest=False)
             log.info("made %s from %s", made, request.get("from") or "a recipe")
 
@@ -773,10 +784,14 @@ def make_handler(engine: Engine):
             self._refuse_old_name(destination)
             if remote.is_remote_name(request.get("source")):
                 raise ApiError(400, "a remote model can't be copied")
+            if not engine.pull_lock.acquire(blocking=False):
+                raise ApiError(409, "another model is being written; copy when it is done")
             try:
                 made = recipes.copy(engine.store, engine.resolved_name(request.get("source")), destination, engine.keep_free_bytes)
             except ModelNotFound as error:
                 raise ApiError(404, f"model '{request.get('source')}' not found") from error
+            finally:
+                engine.pull_lock.release()
             engine.pool.unload(made, rest=False)
             self._send_json(200, {"status": "success"})
 
@@ -1046,17 +1061,23 @@ def make_handler(engine: Engine):
                     log.warning("%s asked to pull %s from %s", self.client_address[0], name, source)
                 if stream:
                     self._start_stream()
-                    self._follow_pull(name, engine.puller.pull(name, self._stream_line, source))
-                    self._end_stream()
-                else:
-                    self._follow_pull(name, engine.puller.pull(name, lambda update: None, source))
-                    self._send_json(200, {"status": "success"})
+                progress = self._stream_before_success if stream else lambda update: None
+                self._follow_pull(name, engine.puller.pull(name, progress, source))
             except PullError as error:
                 raise ApiError(error.status, str(error)) from error
             except ModelNotFound as error:
                 raise ApiError(400, str(error)) from error
             finally:
                 engine.pull_lock.release()
+            if stream:
+                self._stream_line(SUCCESS)
+                self._end_stream()
+            else:
+                self._send_json(200, SUCCESS)
+
+        def _stream_before_success(self, update: dict) -> None:
+            if update != SUCCESS:
+                self._stream_line(update)
 
         def _answer_installed(self, asked: str, served: str, stream: bool) -> None:
             self._follow_pull(served, False)
@@ -1185,7 +1206,8 @@ def check_config(path: str | None) -> int:
         return 1
     print(f"config is good: {path or 'built-in defaults'}; {len(short_names)} short names to pull by, "
           f"{len(names.aliases())} old names, store {config.store}")
-    print(f"processor: {summary(read_processor())}")
+    processor, runner_binary = read_processor(), locate_binary(resolve_backend(config).runner_binary, SERVER)
+    print(f"processor: {summary(processor, cpu_load_choice(processor, runner_binary))}")
     return 0
 
 
@@ -1202,7 +1224,8 @@ def serve(config: Config) -> None:
     try:
         warn_when_no_models(engine.store, config)
         log_backend(backend, engine.pool.memory())
-        log.info("processor: %s", summary(engine.pool.processor))
+        choice = cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary)
+        log.info("processor: %s", summary(engine.pool.processor, choice))
         log.info("arty-engine %s on %s, models from %s, model runner %s, VRAM budget %d MiB", VERSION, config.listen,
                  ", ".join(str(root) for root in config.roots), backend.runner_binary, config.vram_budget_mb)
         server.serve_forever()
@@ -1227,7 +1250,8 @@ def exit_on_terminate(*_) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
-                                     epilog="Other modes: arty-engine worker --help, arty-engine runtime --help")
+                                     epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
+                                            "arty-engine formats --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")
