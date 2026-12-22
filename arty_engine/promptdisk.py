@@ -2,15 +2,13 @@ import hashlib
 import http.client
 import json
 import logging
-import math
 import os
-import re
 import shutil
 import socket
 import stat
 import threading
 import time
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -46,7 +44,6 @@ SAVE_TIMEOUT_SECONDS = 10
 ERASE_TIMEOUT_SECONDS = 2
 SHORTEST_RESTORE_LIMIT_SECONDS = 2.0
 LONGEST_RESTORE_LIMIT_SECONDS = 10.0
-SHA256_TEXT = re.compile(r"[0-9a-f]{64}")
 
 
 class PromptProblem(Exception):
@@ -70,18 +67,6 @@ def sha256_of(text: str) -> str:
 
 def is_count(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
-
-
-def is_seconds(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value >= 0
-
-
-def is_sha256(value) -> bool:
-    return isinstance(value, str) and bool(SHA256_TEXT.fullmatch(value))
-
-
-def or_none(check):
-    return lambda value: value is None or check(value)
 
 
 @dataclass(frozen=True)
@@ -114,29 +99,21 @@ class SavedPrompt:
                 "restore_seconds": self.restore_seconds}
 
 
-FIELD_CHECKS = {
-    "model": lambda value: isinstance(value, str), "model_digest": is_sha256, "launch": is_sha256, "text_sha256": is_sha256,
-    "tokens": is_count, "size": is_count, "sha256": is_sha256, "saved_at": is_seconds, "used_at": is_seconds,
-    "read_seconds": is_seconds, "save_seconds": is_seconds, "restored_at": or_none(is_seconds),
-    "restore_seconds": or_none(is_seconds),
-}
-
-
 def iso_of(seconds: float | None) -> str | None:
     return None if seconds is None else iso_time(datetime.fromtimestamp(seconds, tz=timezone.utc))
 
 
 def read_record(path: Path) -> SavedPrompt | None:
     try:
-        values = json.loads(path.read_text())
-    except (OSError, ValueError, RecursionError):
+        record = SavedPrompt(**json.loads(path.read_text()))
+    except (OSError, ValueError, TypeError, RecursionError):
         return None
-    if not isinstance(values, dict) or set(values) != {item.name for item in fields(SavedPrompt)}:
-        return None
-    if not all(FIELD_CHECKS[name](value) for name, value in values.items()):
-        return None
-    record = SavedPrompt(**values)
     return record if path.name == FILE_PREFIX + record.key + RECORD_SUFFIX else None
+
+
+def new_private_file(path: Path) -> int:
+    path.unlink(missing_ok=True)
+    return os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
 
 
 class PromptFiles:
@@ -165,9 +142,7 @@ class PromptFiles:
         path = self.path(record, RECORD_SUFFIX)
         partial = self.path(record, RECORD_SUFFIX + PARTIAL_SUFFIX)
         with self.lock:
-            partial.unlink(missing_ok=True)
-            descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
-            with os.fdopen(descriptor, "w") as output:
+            with os.fdopen(new_private_file(partial), "w") as output:
                 json.dump(asdict(record), output)
             os.replace(partial, path)
 
@@ -213,8 +188,7 @@ class PromptFiles:
     def start_partial(self, record: SavedPrompt) -> Path:
         partial = self.path(record, STATE_SUFFIX + PARTIAL_SUFFIX)
         partial.parent.chmod(PRIVATE_FOLDER_MODE)
-        partial.unlink(missing_ok=True)
-        os.close(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE))
+        os.close(new_private_file(partial))
         return partial
 
     def remove_partials(self) -> None:
