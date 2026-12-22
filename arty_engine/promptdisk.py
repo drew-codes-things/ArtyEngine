@@ -15,6 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .autoctx import kv_cache_mb
+from .config import load_config
 from .gguf import GgufError
 from .scrub import scrub
 from .store import ModelNotFound, iso_time
@@ -37,6 +38,7 @@ SETUP_FIELDS = ("tools", "tool_choice", "parallel_tool_calls", "response_format"
 SHORTEST_FIXED_TOKENS = 1024
 SLOT = 0
 TICK_SECONDS = 5.0
+SETTINGS_SECONDS = 1.0
 QUIET_SECONDS = 60.0
 CALL_TIMEOUT_SECONDS = 30
 READ_TIMEOUT_SECONDS = 300
@@ -181,7 +183,6 @@ class PromptFiles:
     def publish(self, record: SavedPrompt, partial: Path) -> None:
         with self.lock:
             try:
-                partial.chmod(PRIVATE_FILE_MODE)
                 os.replace(partial, self.path(record))
                 self.write_record(record)
             except OSError:
@@ -208,6 +209,13 @@ class PromptFiles:
         with self.lock:
             for path in self._found(f"{self.folder_name(model)}/{FILE_PREFIX}*"):
                 path.unlink(missing_ok=True)
+
+    def start_partial(self, record: SavedPrompt) -> Path:
+        partial = self.path(record, STATE_SUFFIX + PARTIAL_SUFFIX)
+        partial.parent.chmod(PRIVATE_FOLDER_MODE)
+        partial.unlink(missing_ok=True)
+        os.close(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE))
+        return partial
 
     def remove_partials(self) -> None:
         with self.lock:
@@ -368,18 +376,39 @@ class PromptKeeper:
         self.keep_free_bytes = pool.config.pull_keep_free_mb * MIB
         self.waiting: dict[str, Setup] = {}
         self.failed: set[tuple[str, str]] = set()
+        self.settings_file = ""
+        self.settings_version = None
+        self.latest_config = pool.config
         self.problems: dict[str, str] = {}
 
     def start(self) -> None:
-        threading.Thread(target=self._run_forever, name="prompt-keeper", daemon=True).start()
+        for name, step, pause in (("prompt-keeper", self.tick, TICK_SECONDS), ("prompt-settings", self.follow_settings, SETTINGS_SECONDS)):
+            threading.Thread(target=self._run_forever, args=(step, pause), name=name, daemon=True).start()
 
-    def _run_forever(self) -> None:
+    def _run_forever(self, step, pause_seconds: float) -> None:
         while not self.pool.closing:
-            time.sleep(TICK_SECONDS)
+            time.sleep(pause_seconds)
             try:
-                self.tick()
+                step()
             except Exception:
                 log.exception("keeping the fixed prompt on disk failed")
+
+    def follow_settings(self) -> None:
+        if not self.settings_file:
+            return
+        try:
+            found = os.stat(self.settings_file)
+            version = (found.st_ino, found.st_mtime_ns, found.st_size)
+            if version == self.settings_version:
+                return
+            self.settings_version = version
+            self.latest_config = load_config(self.settings_file)
+        except (OSError, ValueError, LookupError, TypeError, RecursionError) as error:
+            log.debug("could not read %s to see whether prompts are still kept: %s", self.settings_file, error)
+            return
+        for model in {record.model for record in self.files.records()} | set(self.waiting):
+            if not self.pool.keeps_prompt(model):
+                self.forget(model)
 
     def sweep(self) -> None:
         try:
@@ -529,10 +558,8 @@ class PromptKeeper:
         record = SavedPrompt(model=runner.name, model_digest=runner.plan.model.load_digest, launch=runner.prompt_launch,
                              text_sha256=sha256_of(text), tokens=tokens, size=0, sha256="", saved_at=now,
                              used_at=now, read_seconds=read_seconds, save_seconds=0.0)
-        partial = self.files.path(record, STATE_SUFFIX + PARTIAL_SUFFIX)
+        partial = self.files.start_partial(record)
         try:
-            partial.parent.chmod(PRIVATE_FOLDER_MODE)
-            partial.unlink(missing_ok=True)
             started = time.monotonic()
             self._write_state(runner, work, partial.name, tokens)
             save_seconds = round(time.monotonic() - started, 3)

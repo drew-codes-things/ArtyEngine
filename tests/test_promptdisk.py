@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from arty_engine import promptdisk
+from arty_engine import promptdisk, server
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.promptdisk import FILE_PREFIX, MOST_FILES
@@ -215,6 +215,17 @@ def test_only_the_engine_s_account_can_read_the_files(machine):
     saved_by(machine)
     assert machine.folder().stat().st_mode & 0o777 == 0o700
     assert {path.stat().st_mode & 0o777 for path in machine.folder().iterdir()} == {0o600}
+
+
+def test_the_file_is_private_before_the_runtime_writes_into_it(machine):
+    modes = []
+
+    def look_and_save(body):
+        modes.append(((machine.folder() / body["filename"]).stat().st_mode & 0o777, machine.folder().stat().st_mode & 0o777))
+        return machine.runtime.save(body)
+    machine.runtime.overrides["save"] = look_and_save
+    saved_by(machine)
+    assert modes == [(0o600, 0o700)]
 
 
 def test_it_is_restored_after_a_restart_before_the_first_request(machine):
@@ -634,6 +645,76 @@ def test_turning_it_off_removes_the_files_and_saves_no_more(machine, off):
     ask(engine, QUESTIONS[0])
     engine.pool.prompts.tick()
     assert machine.files() == [] and "restore" not in machine.runtime.calls
+
+
+def follow(engine: Engine, path, text: str) -> None:
+    path.write_text(text)
+    engine.pool.prompts.settings_file = str(path)
+    engine.pool.prompts.follow_settings()
+
+
+def settings_text(**settings) -> str:
+    return json.dumps({"model_settings": {MODEL: ON}, **settings})
+
+
+SWITCHED_OFF = [{"model_settings": {MODEL: {"prompt_on_disk": False}}}, {"model_settings": {}}, {"prompt_disk_mb": 0}]
+
+
+@pytest.mark.parametrize("off", SWITCHED_OFF)
+def test_switching_it_off_in_the_settings_file_removes_the_files_without_a_restart(machine, tmp_path, off):
+    engine = saved_by(machine)
+    follow(engine, tmp_path / "engine.json", settings_text())
+    assert len(machine.files()) == 2 and engine.pool.prompts.describe()["on_for"] == [MODEL]
+    follow(engine, tmp_path / "engine.json", settings_text(**off))
+    assert machine.files() == [] and engine.pool.prompts.describe()["on_for"] == [] and engine.pool.loaded()
+    ask(engine, QUESTIONS[0])
+    engine.pool.prompts.tick()
+    assert machine.files() == [] and machine.runtime.calls.count("save") == 1
+
+
+def test_a_settings_file_that_cannot_be_read_changes_nothing(machine, tmp_path):
+    engine = saved_by(machine)
+    follow(engine, tmp_path / "engine.json", "{")
+    assert len(machine.files()) == 2
+    (tmp_path / "engine.json").unlink()
+    engine.pool.prompts.follow_settings()
+    assert len(machine.files()) == 2
+
+
+@pytest.mark.parametrize("step", ["read", "save"])
+def test_switching_it_off_while_it_is_being_saved_leaves_nothing(machine, tmp_path, step):
+    engine = machine.start()
+    held = Held(getattr(machine.runtime, step))
+    machine.runtime.overrides[step] = held
+    ask(engine, QUESTIONS[0])
+    saving = in_background(engine.pool.prompts.tick)
+    assert held.reached.wait(10)
+    follow(engine, tmp_path / "engine.json", settings_text(**SWITCHED_OFF[0]))
+    held.go_on.set()
+    saving.join(10)
+    assert machine.files() == [] and machine.runtime.calls.count("save") == (step == "save")
+
+
+def test_the_settings_file_is_looked_at_while_the_engine_runs(machine, tmp_path, monkeypatch):
+    monkeypatch.setattr(promptdisk, "SETTINGS_SECONDS", 0.01)
+    engine = saved_by(machine)
+    path = tmp_path / "engine.json"
+    path.write_text(settings_text(**SWITCHED_OFF[0]))
+    monkeypatch.setattr(server, "Engine", lambda config, backend: engine)
+
+    class ServesUntilTheFilesAreGone:
+        def __init__(self, *arguments):
+            pass
+
+        def serve_forever(self):
+            deadline = time.monotonic() + 10
+            while machine.files() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert machine.files() == []
+    monkeypatch.setattr(server, "ThreadingHTTPServer", ServesUntilTheFilesAreGone)
+    monkeypatch.setattr(server, "make_handler", lambda engine: None)
+    monkeypatch.setattr(server.signal, "signal", lambda *arguments: None)
+    server.main(["--config", str(path)])
 
 
 def test_a_runtime_that_is_not_a_pinned_release_saves_nothing(machine):

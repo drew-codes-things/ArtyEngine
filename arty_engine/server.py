@@ -23,7 +23,7 @@ from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
-from .config import Config, load_config
+from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
@@ -1221,9 +1221,10 @@ def check_config(path: str | None) -> int:
     return 0
 
 
-def serve(config: Config) -> None:
+def serve(config: Config, settings_file: str = "") -> None:
     backend = resolve_backend(config)
     engine = Engine(config, backend=backend)
+    engine.pool.prompts.settings_file = settings_file
     engine.pool.start_reaper()
     engine.warm.start()
     engine.remotes.start_checks()
@@ -1276,4 +1277,4 @@ def main(argv=None) -> None:
     config = load_config(arguments.config)
     if arguments.listen:
         config.listen = arguments.listen
-    serve(config)
+    serve(config, arguments.config or os.environ.get(CONFIG_ENV, ""))

@@ -735,8 +735,8 @@ class RunnerPool:
         return -1 if name == self.main_model() else None
 
     def keeps_prompt(self, name: str) -> bool:
-        settings = self.config.settings_for(name, self.resolve_name)
-        return bool(self.config.prompt_disk_mb) and settings.get(PROMPT_ON_DISK, False)
+        return all(config.prompt_disk_mb and config.settings_for(name, self.resolve_name).get(PROMPT_ON_DISK, False)
+                   for config in (self.config, self.prompts.latest_config))
 
     def wants_prompt(self, runner: Runner) -> bool:
         return bool(runner.prompt_launch) and runner.alive and not runner.unload_requested and self.keeps_prompt(runner.name)
