@@ -168,7 +168,7 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
   is preferred. If no file fits wholly, one that fits with part in processor memory is named, and says so.
   The same happens when the file that would be picked has a measured large quality loss and one that fits partly has a
   measured loss that is not large. A recommended file with a measured large loss comes with a warning in `why`.
-  A format of fewer than 2 bits per weight also gives way to a file of 3.5 bits or more that fits partly; when none
+  A format of fewer than 2 bits per weight, or `IQ2_XXS`, `IQ2_XS` or `IQ2_S`, also gives way to a file of 3.5 bits or more that fits partly; when none
   does, `why` warns that its answers will be much worse.
 - On the processor, formats with a reordered or matrix kernel for its instructions (AVX2, AVX-512, AMX, ARM dot
   product) come first, unless their quality cost is large.

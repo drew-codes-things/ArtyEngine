@@ -16,6 +16,7 @@ SMALL_LOSS = 0.2
 NOTICEABLE_LOSS = 0.7
 FEWEST_USABLE_BITS = 2.0
 ENOUGH_BITS = 3.5
+SQUEEZED_TO_TWO_BITS = ("IQ2_XXS", "IQ2_XS", "IQ2_S")
 UNMEASURED_RANK = "ranked first by bits per weight (the runtime publishes no quality figure for its format)"
 FORMAT_TOKEN = re.compile(r"(?<![a-z0-9])(?:p?i?t?q\d+(?:_[a-z0-9]+)*|bf16|f16|f32|f8_e4m3|mxfp4(?:_moe)?|nvfp4)(?![a-z0-9])", re.I)
 
@@ -222,7 +223,7 @@ def loses_little_enough(offer: Offer) -> bool:
 
 
 def has_too_few_bits(offer: Offer) -> bool:
-    return offer.known.bits < FEWEST_USABLE_BITS
+    return offer.known.bits < FEWEST_USABLE_BITS or offer.name in SQUEEZED_TO_TWO_BITS
 
 
 def better_than(chosen: Offer, partly: list) -> list:

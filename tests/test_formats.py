@@ -159,6 +159,20 @@ def test_a_format_under_two_bits_is_kept_when_only_files_of_too_few_bits_fit_par
     assert picked.name == "IQ1_S" and "answers will be much worse" in why
 
 
+@pytest.mark.parametrize("squeezed", ["IQ2_XXS", "IQ2_XS", "IQ2_S"])
+def test_an_ordinary_model_squeezed_to_about_two_bits_gives_way_or_is_warned_about(squeezed):
+    hardware = card(usable=7500, spill=28000)
+    picked, why = recommend(offers(squeezed, "Q4_K_M", **{squeezed: 6200, "Q4_K_M": 15750}), hardware)
+    assert picked.name == "Q4_K_M" and f"{squeezed}, which fits wholly" in why
+    assert "answers will be much worse" in recommend(offers(squeezed), hardware)[1]
+
+
+def test_a_model_made_for_two_bits_does_not_give_way():
+    found = offers("Q2_0", "Q4_K_M", Q2_0=6200, Q4_K_M=15750)
+    picked, why = recommend(found, card(usable=7500, spill=28000))
+    assert picked.name == "Q2_0" and "warning" not in why
+
+
 @pytest.mark.parametrize("names", [("Q8_0", "F16"), ("Q8_0", "Q4_K_M")], ids=["nearly equal", "worse"])
 def test_only_a_clearly_better_file_is_offered_as_better(names):
     found = offers(*names)
