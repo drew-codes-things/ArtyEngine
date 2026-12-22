@@ -27,8 +27,10 @@ from .config import Config, load_config
 from .gguf import GgufError
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
+from .processor import cpu_load_choice, read_processor, summary
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
+from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
 
@@ -399,6 +401,12 @@ def runtime_release_name(binary: str) -> str:
     return folder if ENGINE_RELEASE_FOLDER.fullmatch(folder) else EXTERNAL_RUNTIME
 
 
+def processor_entry(runner: Runner) -> dict:
+    threads = runner.plan.run.get("threads")
+    return {**runner.plan.thread_choice.describe(), "threads": threads,
+            "prompt_threads": runner.plan.run.get("prompt_threads", threads), "cpu_library": runner.cpu_library or None}
+
+
 def ps_entry(runner: Runner) -> dict:
     model = runner.plan.model
     measured = runner.vram_mb()
@@ -410,7 +418,8 @@ def ps_entry(runner: Runner) -> dict:
             "context_free_mb": runner.plan.ctx_free_mb, "context_placement": runner.plan.ctx_placement,
             "context_note": runner.plan.ctx_note, "speculative": runner.plan.speculative.draft or runner.plan.speculative.spec_type or "",
             "rpc_workers": [{"label": worker.label, "address": worker.address} for worker in runner.plan.workers],
-            "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary)}
+            "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary),
+            "processor": processor_entry(runner)}
 
 
 def built_one_by_one(items: list, name_of, build, listing: str) -> list[dict]:
@@ -640,6 +649,8 @@ def make_handler(engine: Engine):
             self._send_json(200, {"version": VERSION, "gpu_backend": backend.name,
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
+                                  "processor": {**engine.pool.processor.describe(),
+                                                **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status()})
 
         def show(self):
@@ -1142,6 +1153,8 @@ def check_config(path: str | None) -> int:
         return 1
     print(f"config is good: {path or 'built-in defaults'}; {len(short_names)} short names to pull by, "
           f"{len(names.aliases())} old names, store {config.store}")
+    processor, runner_binary = read_processor(), locate_binary(resolve_backend(config).runner_binary, SERVER)
+    print(f"processor: {summary(processor, cpu_load_choice(processor, runner_binary))}")
     return 0
 
 
@@ -1157,6 +1170,8 @@ def serve(config: Config) -> None:
     try:
         warn_when_no_models(engine.store, config)
         log_backend(backend, engine.pool.memory())
+        choice = cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary)
+        log.info("processor: %s", summary(engine.pool.processor, choice))
         log.info("arty-engine %s on %s, models from %s, model runner %s, VRAM budget %d MiB", VERSION, config.listen,
                  ", ".join(str(root) for root in config.roots), backend.runner_binary, config.vram_budget_mb)
         server.serve_forever()

@@ -34,7 +34,7 @@
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
-| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `parallel`, `kv_cache_type`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
+| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
 | `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
@@ -52,7 +52,8 @@ until it is there the engine starts with no short names and says so once).
 
 Before restarting the engine on a changed config, check it the way a start reads it:
 `python3 -m arty_engine --config <file> --check-config` reads the settings, the short names file and the saved model
-names, prints `config is good` or `config is not good: <why>`, and exits 0 or 1 without starting anything.
+names, prints `config is good` or `config is not good: <why>`, and exits 0 or 1 without starting anything. A good
+config is followed by a line about [the processor](#models-on-the-processor).
 
 ## Model names
 
@@ -109,6 +110,46 @@ otherwise `cpu`. The engine logs its choice, the reason and the card's free memo
 devices hidden: `CUDA_VISIBLE_DEVICES` empty for `cuda`, `ROCR_VISIBLE_DEVICES` empty for `rocm` (an empty
 `HIP_VISIBLE_DEVICES` hides nothing), nothing more for `vulkan`. With `cpu` every request runs that way, with both
 variables empty.
+
+## Models on the processor
+
+When a model, or some of its layers, runs on the processor, the engine picks the thread counts itself. It reads the
+processor once at start: the cores it may use, which of them are performance and which efficiency cores, the sockets,
+and whether AVX2, AVX-512 and AMX are there. A container or service held to some cores or to a CPU quota counts only
+those. On Linux it reads `/proc/cpuinfo`, `/sys/devices/system/cpu`, the process affinity and the cgroup quota
+(versions 1 and 2); on Windows and macOS it asks the system. Where Linux names kinds of cores, only the cores it lists as
+performance cores count as such. A processor that cannot be read is `null` in the state, and the runtime's own
+defaults stay.
+
+| Setting in `model_settings` | Without it | Runtime argument |
+|---|---|---|
+| `threads` | Generation uses one thread per usable performance core, less one that stays free when there are 4 or more, never below 1 | `-t` |
+| `prompt_threads` | Reading the prompt uses one thread per usable core, performance and efficiency | `-tb` |
+
+On a chip with both kinds of cores, on Linux and Windows, generation is also bound to the performance cores (`-C`) and
+prompt reading to every usable core (`-Cb`). It is not bound when `numa` is set, which places threads its own way, or
+when generation gets only one thread, which the runtime does not move to the mask.
+
+The engine leaves the runtime's defaults alone when:
+
+- `threads`, a request's `num_thread`, a thread or core argument in `extra_args`, or the runtime's own environment
+  variable for threads is set: what is set by hand always wins, and `prompt_threads` then only applies when it is set too;
+- the model is not known to use the processor. It is known to when the load is CPU only, `gpu_layers` or `num_gpu` is
+  below the model's layer count, `tensor_overrides`, `cpu_moe`, `cpu_moe_layers` or `kv_offload: false` keep work off the card,
+  the automatic context size chose `gpu+ram`, or the weights and cache are larger than the free memory of all cards
+  together. A model that only just fails to fit can be missed, and then runs as before;
+- the runtime is not a release this engine pins ([install.md](install.md#the-model-runtime)), since its arguments are
+  not known.
+
+The runtime package holds one processor library per instruction set level and picks the best one the processor can run
+when it starts, so the engine does not choose one. `cpu_library` in `/api/ps` names the one that was loaded (`null` where it
+cannot be read, such as macOS). `/api/status` shows the processor under
+`processor`, with what a CPU-only load on the default runtime gets (no thread counts, and why, when it gets none);
+`/api/ps` shows `threads`, `prompt_threads`, `bound_to_performance_cores` and `why` for each loaded model.
+The same is logged once at start and printed by `--check-config`. `bench/bench.py --parts cpu` compares thread counts
+([bench.md](bench.md)).
+
+RPC workers keep their own `threads` setting ([rpc.md](rpc.md#the-worker-side)).
 
 ## A second runtime for some models
 

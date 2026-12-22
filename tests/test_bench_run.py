@@ -134,3 +134,33 @@ def test_the_speed_part_says_unavailable_for_counts_and_first_tokens_it_never_go
     assert result["long_prompt_tokens"] == "unavailable"
     assert result["story_tokens"] == "unavailable"
     assert result["unavailable_speeds"] == bench.SPEED_REPEATS
+
+
+def test_the_cpu_part_compares_the_engine_s_choice_with_given_thread_counts(tmp_path, monkeypatch):
+    bodies, processor = [], {"threads": 5, "prompt_threads": 14, "cpu_library": "haswell"}
+
+    def fake_call(base, path, body=None, timeout=bench.TIMEOUT_SECONDS):
+        if path == "/api/status":
+            return {"processor": {"cores": 14}}
+        if path == "/api/ps":
+            return {"models": [{"name": "small:latest", "processor": processor}]}
+        bodies.append(body)
+        return {"eval_count": 20, "eval_duration": 2_000_000_000, "prompt_eval_count": 300, "prompt_eval_duration": 1_000_000_000}
+
+    monkeypatch.setattr(bench, "call", fake_call)
+    monkeypatch.setattr(bench, "unload_all", lambda base: None)
+    monkeypatch.setattr(sys, "argv", bench_arguments(tmp_path, "--parts", "cpu", "--cpu-models", "small:latest", "--thread-counts", "0,4"))
+    assert bench.main() == 0
+    part = json.loads((tmp_path / "bench.json").read_text())["cpu:small:latest"]
+    assert part["machine"] == {"cores": 14}
+    assert [(result["asked_threads"], result["prompt_tokens_per_second"], result["generate_tokens_per_second"], result["processor"])
+            for result in part["results"]] == [("engine's choice", 300.0, 10.0, processor), (4, 300.0, 10.0, processor)]
+    assert all(body["options"]["num_gpu"] == 0 for body in bodies)
+    assert [body["options"].get("num_thread") for body in bodies] == [None, None, 4, 4]
+
+
+@pytest.mark.parametrize("counts", ["-1", "four", ""])
+def test_a_thread_count_that_is_no_count_is_refused(tmp_path, monkeypatch, counts):
+    monkeypatch.setattr(sys, "argv", bench_arguments(tmp_path, f"--thread-counts={counts}"))
+    with pytest.raises(SystemExit):
+        bench.main()

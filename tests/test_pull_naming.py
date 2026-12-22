@@ -237,7 +237,8 @@ def test_the_config_check_passes_a_good_config_and_names_what_it_read(tmp_path, 
                                   "short_names_file": str(tmp_path / "missing.json")}))
     with pytest.raises(SystemExit) as stopped:
         server.main(["--config", str(config), "--check-config"])
-    assert stopped.value.code == 0 and "config is good" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert stopped.value.code == 0 and "config is good" in printed and "processor: " in printed
 
 
 @pytest.mark.parametrize("broken", ["unknown_key", "short_names", "names_book"])

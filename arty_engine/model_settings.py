@@ -104,7 +104,8 @@ LAYOUT_CHECKS = {
 }
 RUN_CHECKS = {
     "parallel": whole(1), "kv_cache_type": one_of(KV_CACHE_TYPES), "flash_attn": one_of(SWITCH_WORDS),
-    "batch": whole(1), "ubatch": whole(1), "threads": whole(1), "cache_reuse": whole(0), "load_mode": one_of(LOAD_MODES),
+    "batch": whole(1), "ubatch": whole(1), "threads": whole(1), "prompt_threads": whole(1), "cache_reuse": whole(0),
+    "load_mode": one_of(LOAD_MODES),
     "kv_offload": switch, "numa": one_of(NUMA_MODES), "rope_scaling": one_of(ROPE_SCALING), "rope_scale": positive_number,
     "rope_freq_base": positive_number, "rope_freq_scale": positive_number, "yarn_orig_ctx": whole(0), "lora": adapters,
 }
@@ -197,6 +198,8 @@ def run_arguments(settings: dict) -> list[str]:
     arguments = []
     if "threads" in settings:
         arguments += ["-t", str(settings["threads"])]
+    if "prompt_threads" in settings:
+        arguments += ["-tb", str(settings["prompt_threads"])]
     if "load_mode" in settings:
         arguments += ["-lm", settings["load_mode"]]
     if settings.get("kv_offload") is False:
