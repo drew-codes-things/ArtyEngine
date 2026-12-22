@@ -2,11 +2,13 @@ import pytest
 
 from arty_engine import processor, server
 from arty_engine import runner as runner_module
+from arty_engine.autoctx import PLACEMENT_GPU_AND_RAM
 from arty_engine.backend import Backend
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.processor import (LINUX, NOT_ON_THE_PROCESSOR, OTHER_RUNTIME, SET_BY_HAND, UNREADABLE, Core, Processor,
                                    choose_threads)
+from arty_engine.rpc import RpcWorker
 from arty_engine.runner import FOREVER, RunnerPool
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, http_json
@@ -225,3 +227,43 @@ def test_the_start_log_says_what_models_on_the_processor_get(tmp_path, monkeypat
         server.serve(config)
     lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith("processor: ")]
     assert len(lines) == 1 and expected in lines[0]
+
+
+def test_the_overhead_of_loading_is_not_counted_as_weights(tmp_path):
+    pool, _ = make_pool(tmp_path)
+    plan = pool.plan(pool.store.get(MODEL), 1024)
+    needed = pool.full_estimate_mb(plan) - pool.config.load_overhead_mb
+    pool.memories = lambda: [GpuMemory(total_mb=needed, used_mb=0)]
+    assert not pool._runs_on_the_processor(plan)
+    pool.memories = lambda: [GpuMemory(total_mb=needed - 1, used_mb=0)]
+    assert pool._runs_on_the_processor(plan)
+
+
+def test_as_many_layers_as_the_model_has_leave_none_on_the_processor(tmp_path):
+    arguments, _ = loaded_arguments(*make_pool(tmp_path, model_settings={MODEL: {"gpu_layers": QWEN3["qwen3.block_count"]}}),
+                                    cpu_only=False)
+    assert thread_arguments(arguments) == {}
+
+
+def test_a_context_the_engine_spilled_into_ram_runs_on_the_processor(tmp_path):
+    pool, _ = make_pool(tmp_path)
+    plan = pool.plan(pool.store.get(MODEL), 1024)
+    assert not pool._runs_on_the_processor(plan)
+    plan.ctx_placement = PLACEMENT_GPU_AND_RAM
+    assert pool._runs_on_the_processor(plan)
+
+
+def test_cards_that_cannot_be_read_or_workers_that_add_room_are_not_called_too_small(tmp_path):
+    pool, _ = make_pool(tmp_path, cards=((12288, 12287),))
+    plan = pool.plan(pool.store.get(MODEL), 1024)
+    assert pool._runs_on_the_processor(plan)
+    plan.workers = (RpcWorker("10.0.0.2:50052", "far", 8000),)
+    assert not pool._runs_on_the_processor(plan)
+    plan.workers = ()
+    pool.memories = lambda: []
+    assert not pool._runs_on_the_processor(plan)
+
+
+def test_numa_in_the_environment_places_the_threads_itself(tmp_path, monkeypatch):
+    monkeypatch.setenv(processor.NUMA_VARIABLE, "distribute")
+    assert thread_arguments(loaded_arguments(*make_pool(tmp_path))[0]) == {"-t": "5", "-tb": "14"}
