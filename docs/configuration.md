@@ -142,8 +142,8 @@ The engine leaves the runtime's defaults alone when:
 
 The runtime package holds one processor library per instruction set level and picks the best one the processor can run
 when it starts, so the engine does not choose one. `cpu_library` in `/api/ps` names the one that was loaded (`null` where it
-cannot be read, such as macOS). `/api/status` shows the processor and the choice for a CPU-only load under
-`processor`; `/api/ps` shows `threads`, `prompt_threads`, `bound_to_performance_cores` and `why` for each loaded model.
+cannot be read, such as macOS). `/api/status` shows the processor under `processor`, with what a CPU-only load on the default runtime gets (no thread
+counts, and why, when it gets none); `/api/ps` shows `threads`, `prompt_threads`, `bound_to_performance_cores` and `why` for each loaded model.
 The same is logged once at start and printed by `--check-config`. `bench/bench.py --parts cpu` compares thread counts
 ([bench.md](bench.md)).
 

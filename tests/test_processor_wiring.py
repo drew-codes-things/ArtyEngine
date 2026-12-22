@@ -1,6 +1,7 @@
 import pytest
 
-from arty_engine import processor
+from arty_engine import processor, server
+from arty_engine import runner as runner_module
 from arty_engine.backend import Backend
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
@@ -184,3 +185,43 @@ def test_a_larger_cache_given_as_arguments_no_longer_fits(tmp_path):
     arguments, _ = loaded_arguments(*make_pool(tmp_path / "larger", cards=room, extra_args={MODEL: ["-ctk", "f32", "-ctv", "f32"]}),
                                     cpu_only=False)
     assert thread_arguments(arguments) == CHOSEN
+
+
+def status_of(tmp_path, folder):
+    running = RunningEngine(tmp_path, {}, runner_binary=str(tmp_path / folder / "arty-runtime-server"))
+    running.engine.pool.processor = hybrid()
+    try:
+        return http_json(f"{running.url}/api/status")["processor"]
+    finally:
+        running.close()
+
+
+@pytest.mark.parametrize("folder, variable, why", [("build", "", OTHER_RUNTIME), (RELEASE_FOLDER, "4", SET_BY_HAND)])
+def test_the_status_promises_no_threads_the_runtime_never_gets(tmp_path, monkeypatch, folder, variable, why):
+    monkeypatch.setenv(processor.THREADS_VARIABLE, variable)
+    shown = status_of(tmp_path, folder)
+    assert (shown["threads"], shown["prompt_threads"], shown["bound_to_performance_cores"], shown["why"]) == (None, None, False, why)
+    assert shown["cores"] == 14
+
+
+@pytest.mark.parametrize("folder, expected", [
+    (RELEASE_FOLDER, "models on the processor generate with 5 threads and read prompts with 14 ("),
+    ("build", f"models on the processor: {OTHER_RUNTIME}"),
+])
+def test_the_start_log_says_what_models_on_the_processor_get(tmp_path, monkeypatch, caplog, folder, expected):
+    class ServesNothing:
+        def __init__(self, *arguments):
+            pass
+
+        def serve_forever(self):
+            pass
+
+    monkeypatch.setattr(server, "ThreadingHTTPServer", ServesNothing)
+    monkeypatch.setattr(server.signal, "signal", lambda *arguments: None)
+    monkeypatch.setattr(runner_module, "read_processor", hybrid)
+    config = Config(listen="127.0.0.1:0", store=str(build_store(tmp_path / "own")), state_dir=str(tmp_path / "state"),
+                    runner_binary=str(tmp_path / folder / "arty-runtime-server"), gpu_backend="cpu")
+    with caplog.at_level("INFO"):
+        server.serve(config)
+    lines = [record.getMessage() for record in caplog.records if record.getMessage().startswith("processor: ")]
+    assert len(lines) == 1 and expected in lines[0]

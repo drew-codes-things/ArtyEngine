@@ -375,12 +375,18 @@ def loaded_cpu_library(pid: int, platform: str = sys.platform) -> str:
         return ""
 
 
-def summary(processor: Processor) -> str:
+def cpu_load_choice(processor: Processor, runner_binary: str) -> ThreadChoice:
+    return threads_for_load(processor, {}, [], runner_binary, lambda: True)
+
+
+def summary(processor: Processor, choice: ThreadChoice | None = None) -> str:
     if not processor.cores:
         return UNREADABLE
     sets = [name for name, present in processor.instruction_sets if present]
-    choice = choose_threads(processor)
+    choice = choice or choose_threads(processor)
+    given = (f"generate with {choice.threads} threads and read prompts with {choice.prompt_threads} ({choice.why})"
+             if choice.threads else f": {choice.why}")
     return (f"{len(processor.cores)} usable cores ({processor.performance_cores} performance, {processor.efficiency_cores} "
             f"efficiency), {processor.logical} logical CPUs, sockets: {processor.sockets}, instruction sets: "
-            f"{', '.join(sets) or 'none of ' + ', '.join(INSTRUCTION_SETS)}; models on the processor generate with "
-            f"{choice.threads} threads and read prompts with {choice.prompt_threads} ({choice.why})")
+            f"{', '.join(sets) or 'none of ' + ', '.join(INSTRUCTION_SETS)}; models on the processor"
+            f"{' ' if choice.threads else ''}{given}")
