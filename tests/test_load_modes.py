@@ -6,11 +6,12 @@ from pathlib import Path
 import pytest
 
 from arty_engine import loadmode
+from arty_engine import runner as runner_module
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.loadmode import (DIRECT, HDD, LOCKED, MAPPED, NETWORK, SSD, UNKNOWN_KIND, Disk, Facts, LoadRecords,
                                   allowed_modes, disk_of, fastest, read_facts)
-from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
+from arty_engine.runner import FOREVER, LoadError, LoadTestRefused, RunnerPool
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
 from fake_runner import FakeLauncher
@@ -396,6 +397,54 @@ def test_a_lock_refused_in_a_real_load_is_forgotten_and_not_claimed(tmp_path):
     assert runner.plan.run["load_mode"] == MAPPED and runner.plan.load_choice.why == loadmode.LOCK_REFUSED
     assert pool.records.timed(pool._load_facts(runner.plan).key) == {MAPPED: 9.0}
     pool.shutdown()
+
+
+def broken(*args, **kwargs):
+    raise RuntimeError("made up fault")
+
+
+def alive(launcher):
+    return [process for process in launcher.launched if process.returncode is None]
+
+
+@pytest.mark.parametrize("break_it", [lambda pool: setattr(pool, "disks", broken), lambda pool: setattr(pool, "ram", broken),
+                                      lambda pool: setattr(pool.records, "timed", broken)])
+def test_a_fault_while_the_mode_is_chosen_loads_with_the_default_mode(tmp_path, break_it):
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {DIRECT: 4.0})
+    break_it(pool)
+    runner = load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None and runner.plan.load_choice.why == loadmode.CHOICE_FAILED
+    pool.shutdown()
+    assert alive(launcher) == []
+
+
+@pytest.mark.parametrize("load", [load_once, lambda pool, store: pool.warm_load(store.get(MODEL))])
+def test_a_fault_while_a_load_is_recorded_leaves_the_runtime_in_the_pool(tmp_path, caplog, load):
+    pool, store, launcher = make_pool(tmp_path)
+    pool.records.note_load = broken
+    load(pool, store)
+    assert [runner.name for runner in pool.loaded()] == [MODEL] and "could not record the load" in caplog.text
+    pool.shutdown()
+    assert alive(launcher) == []
+
+
+def test_a_fault_while_a_refused_lock_is_forgotten_stops_the_runtime(tmp_path):
+    pool, store, launcher = make_pool(tmp_path, launcher=RefusedLock(tmp_path / "state"))
+    remember(pool, store, {LOCKED: 2.0})
+    pool.records.forget_mode = broken
+    with pytest.raises(LoadError, match="unexpected error; the engine log has the details"):
+        load_once(pool, store)
+    assert len(launcher.launched) == 1 and alive(launcher) == [] and pool.loading == {} and pool.loaded() == []
+
+
+@pytest.mark.parametrize("step", ["start_scrubbed_log", "loaded_cpu_library"])
+def test_a_fault_after_the_runtime_started_stops_it(tmp_path, monkeypatch, step):
+    pool, store, launcher = make_pool(tmp_path)
+    monkeypatch.setattr(runner_module, step, broken)
+    with pytest.raises(LoadError, match="unexpected error"):
+        load_once(pool, store)
+    assert len(launcher.launched) == 1 and alive(launcher) == [] and pool.loading == {}
 
 
 def test_load_and_swap_times_are_kept_per_model(tmp_path):

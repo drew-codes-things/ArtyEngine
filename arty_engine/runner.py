@@ -690,9 +690,15 @@ class RunnerPool:
         started, evictions = time.monotonic(), self.evictions
         runner = load(plan)
         swap_seconds = time.monotonic() - started if self.evictions > evictions else None
-        used = replace(runner.plan.load_choice, mode=runner.plan.run.get("load_mode", ""))
-        self.records.note_load(runner.name, runner.load_seconds, swap_seconds, used)
+        self._record_load(runner, swap_seconds)
         return runner
+
+    def _record_load(self, runner: Runner, swap_seconds: float | None) -> None:
+        try:
+            used = replace(runner.plan.load_choice, mode=runner.plan.run.get("load_mode", ""))
+            self.records.note_load(runner.name, runner.load_seconds, swap_seconds, used)
+        except Exception:
+            log.exception("could not record the load of %s; it stays loaded", runner.name)
 
     def main_model(self) -> str:
         configured = self.config.main_model
@@ -725,8 +731,8 @@ class RunnerPool:
             self._retire(model.name)
             if not self._fits_without_unloading(plan):
                 return NO_ROOM
-            runner = self._load_and_record(plan, partial(self._load_as_planned, purpose=WARM))
             keep_alive = parse_keep_alive(self.idle_setting(model.name), self.config.default_keep_alive)
+            runner = self._load_and_record(plan, partial(self._load_as_planned, purpose=WARM))
             with self.state:
                 unwanted = self.closing or model.name in self.rested
                 if not unwanted:
@@ -838,6 +844,13 @@ class RunnerPool:
         return loadmode.read_facts(plan.weight_files, self.disks, self.ram(), self.lock_limit())
 
     def _load_choice(self, plan: LaunchPlan) -> LoadChoice:
+        try:
+            return self._remembered_load_choice(plan)
+        except Exception:
+            log.exception("could not choose a load mode for %s", plan.model.name)
+            return LoadChoice(loadmode.CHOICE_FAILED)
+
+    def _remembered_load_choice(self, plan: LaunchPlan) -> LoadChoice:
         obstacle = loadmode.hand_set_or_unknown(plan.run, plan.extra_args, plan.runtime.runner_binary, bool(plan.workers))
         if obstacle:
             return LoadChoice(obstacle)
@@ -1154,26 +1167,35 @@ class RunnerPool:
             process = self.launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
                                     start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
-                            api_key=api_key, log_thread=start_scrubbed_log(process, log_path), key_file=key_file)
+                            api_key=api_key, key_file=key_file)
             with self.state:
                 self.loading[id(runner)] = runner
             try:
+                runner.log_thread = start_scrubbed_log(process, log_path)
                 self._wait_until_ready(runner, log_path)
+                self._finish_loading(runner, started, log_path, log_offset)
             except LoadError:
                 self._stop(runner)
                 raise
+            except Exception as error:
+                self._stop(runner)
+                log.exception("loading %s failed after its runtime had started", plan.model.name)
+                raise LoadError(f"loading {plan.model.name} failed on an unexpected error; the engine log has the details") from error
         finally:
             if runner is not None:
                 with self.state:
                     self.loading.pop(id(runner), None)
             key_file.unlink(missing_ok=True)
+        return runner
+
+    def _finish_loading(self, runner: Runner, started: float, log_path: Path, log_offset: int) -> None:
+        plan = runner.plan
         runner.load_seconds = time.monotonic() - started
-        runner.cpu_library = loaded_cpu_library(process.pid)
-        log.info("loaded %s in %.1fs on port %d", plan.model.name, runner.load_seconds, port)
+        runner.cpu_library = loaded_cpu_library(runner.process.pid)
+        log.info("loaded %s in %.1fs on port %d", plan.model.name, runner.load_seconds, runner.port)
         if plan.purpose != TEST and plan.load_choice.mode == loadmode.LOCKED and loadmode.LOCK_FAILED in text_from(log_path, log_offset):
             runner.plan = replace(plan, load_choice=LoadChoice(loadmode.LOCK_REFUSED, loadmode.MAPPED))
             self._forget_locking(plan)
-        return runner
 
     def _forget_locking(self, plan: LaunchPlan) -> None:
         log.warning("%s could not be locked in memory, so locking it is no longer remembered", plan.model.name)

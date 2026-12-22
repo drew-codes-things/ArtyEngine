@@ -41,6 +41,7 @@ OTHER_RUNTIME = f"the runtime is not a release this engine pins, so {RUNTIME_DEF
 ON_WORKERS = f"the model is spread over rpc workers, so {RUNTIME_DEFAULT}"
 NOT_TIMED = f"no timed load is recorded for this file on this disk, so {RUNTIME_DEFAULT}"
 UNKNOWN_DISK = f"the disk the model is on could not be told, so {RUNTIME_DEFAULT}"
+CHOICE_FAILED = f"choosing a load mode failed, so {RUNTIME_DEFAULT}; the engine log has the details"
 LOCK_REFUSED = "the runtime could not lock it in memory, so it is only memory mapped"
 REMEMBERED = "the fastest in the timed load of this file on this disk"
 REMEMBERED_WITHOUT_LOCK = "the fastest timed mode that is safe now; there is not enough free memory or lock limit to lock it"
