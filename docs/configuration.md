@@ -148,6 +148,45 @@ The same is logged once at start and printed by `--check-config`. `bench/bench.p
 
 RPC workers keep their own `threads` setting ([rpc.md](rpc.md#the-worker-side)).
 
+## Load modes and load times
+
+The runtime can read a model file memory mapped (its default), with direct reads that bypass the file cache, or memory
+mapped and locked in RAM. Which is fastest depends on the disk, so the engine only picks one after timing it, and the
+owner starts that test:
+
+```bash
+curl -s localhost:11438/api/load-test -d '{"model": "<model>"}'
+```
+
+The test unloads every idle model, then loads this one once per mode, dropping its files from the file cache first, and
+times each from the start of the load to the first one-token answer. It is refused while a model is answering or
+loading, and stops, recording nothing, as soon as a request needs the engine (a request waits at most for one first
+answer). The result is kept in `state_dir/load_times.json` for that file (path, size and time of change) on that disk
+(file system, device and kind), so a replaced file or a moved one is unknown again.
+
+Later loads pass the fastest timed mode (`-lm`); a mode replaces memory mapping only when it was at least 5% faster.
+Nothing is added to the command line when:
+
+- `load_mode` is set in `model_settings`, a request's `use_mmap` or `use_mlock`, a load mode argument in `extra_args`,
+  or the runtime's own environment variable for the load mode: what is set by hand always wins;
+- the file has no timed load on this disk;
+- the disk cannot be told. Only Linux is read (`/proc/self/mountinfo` and `/sys`), and only ext2, ext3, ext4, XFS,
+  Btrfs and F2FS on a device that says whether it rotates. ZFS, network and overlay file systems, Windows and macOS are
+  unknown;
+- the runtime is not a release this engine pins, or the model is spread over RPC workers.
+
+Direct reads are only tried on ext4, XFS, Btrfs and F2FS. Locking is only tried or used when the model (with its
+projector and draft) is at most half of the free RAM, leaves 2 GB free, and fits the engine's lock limit
+(`ulimit -l`). That limit is small by default, also under systemd, so set `LimitMEMLOCK=` in the service to allow
+locking. A lock the runtime says it could not take is neither recorded nor reported as used.
+
+`/api/status` shows under `load_times`, for each model the engine loaded: `last_load_seconds` and
+`typical_load_seconds` (from starting the runtime until it is ready, median of the last 20), `last_swap_seconds` and
+`typical_swap_seconds` (the same plus unloading the models that had to make room; `null` until that happened),
+`load_mode` (`null` when the engine passed none) and `why`. `/api/ps` shows `load_mode` and `load_seconds` for each
+loaded model. A memory mapped model can be ready before all of it has been read, which the load test's first answer
+counts and these two numbers may not.
+
 ## A second runtime for some models
 
 Every model runs on the default runtime (`runner_binary`, or the backend's entry in `runtimes`) unless its

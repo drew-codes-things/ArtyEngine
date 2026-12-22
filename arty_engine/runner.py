@@ -1,3 +1,4 @@
+import http.client
 import json
 import logging
 import os
@@ -9,12 +10,14 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
-from . import gpu, rpc
+from . import gpu, loadmode, rpc
 from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
                       AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb,
                       kv_shape, largest_count)
@@ -23,8 +26,9 @@ from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
-from .model_settings import (FAIL, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for, run_arguments,
-                             run_settings)
+from .loadmode import LoadChoice, LoadRecords
+from .model_settings import (FAIL, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
+                             run_arguments, run_settings)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .runtime import SERVER, binary_in, locate_binary
 from .store import Model, ModelNotFound, ModelStore, parse_name
@@ -48,11 +52,22 @@ PRIVATE_FOLDER_MODE = 0o700
 LOG_DRAIN_SECONDS = 2
 DEATH_WAIT_SECONDS = 3.0
 DEATH_POLL_SECONDS = 0.1
+LOAD_TIMES_FILE = "load_times.json"
+FIRST_ANSWER_TIMEOUT_SECONDS = 120
+TEST = "test"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
 
 
 class LoadError(RuntimeError):
+    pass
+
+
+class LoadAborted(LoadError):
+    pass
+
+
+class LoadTestRefused(LoadError):
     pass
 
 
@@ -152,6 +167,8 @@ class LaunchPlan:
     ctx_note: str = ""
     ctx_held: bool = False
     thread_choice: ThreadChoice = ThreadChoice(RUNTIME_DEFAULT)
+    load_choice: LoadChoice = LoadChoice(loadmode.RUNTIME_DEFAULT)
+    purpose: str = ""
 
     @property
     def key(self) -> tuple:
@@ -170,7 +187,12 @@ class LaunchPlan:
 
     @property
     def run(self) -> dict:
-        return {**self.thread_choice.settings, **run_settings(self.settings), **self.load_options}
+        chosen_mode = {"load_mode": self.load_choice.mode} if self.load_choice.mode else {}
+        return {**self.thread_choice.settings, **chosen_mode, **run_settings(self.settings), **self.load_options}
+
+    @property
+    def weight_files(self) -> list[Path]:
+        return [path for path in (self.model.model_path, self.model.projector_path, self.draft_path) if path]
 
 
 def library_folders(plan: LaunchPlan) -> list[str]:
@@ -231,6 +253,7 @@ class Runner:
     log_thread: threading.Thread | None = None
     key_file: Path | None = None
     cpu_library: str = ""
+    abandoned: bool = False
 
     @property
     def name(self) -> str:
@@ -328,7 +351,8 @@ def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) 
 
 class RunnerPool:
     def __init__(self, config: Config, store: ModelStore, launcher=subprocess.Popen, memory=None, backend: Backend | None = None,
-                 prober=rpc.probe, memories=None, ram=None, processor: Processor | None = None):
+                 prober=rpc.probe, memories=None, ram=None, processor: Processor | None = None, disks=loadmode.disk_of,
+                 lock_limit=loadmode.lock_limit_bytes, drop_cache=None):
         self.backend = backend or resolve_backend(config)
         self.runtime_folder = config.runtime_folder
         self.config = replace(config, runner_binary=locate_binary(self.backend.runner_binary, SERVER),
@@ -349,8 +373,16 @@ class RunnerPool:
         self.runners: dict[str, Runner] = {}
         self.loading: dict[int, Runner] = {}
         self.state = threading.Condition()
-        self.load_lock = threading.Lock()
+        self.load_lock = threading.RLock()
+        self.test_lock = threading.Lock()
+        self.waiting: Counter[str] = Counter()
+        self.evictions = 0
+        self.closing = False
+        self.disks = disks
+        self.lock_limit = lock_limit
+        self.drop_cache = drop_cache or (loadmode.drop_from_cache if hasattr(os, "posix_fadvise") else None)
         self.state_dir = Path(config.state_dir)
+        self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
         self._remove_stale_key_files()
         self._reaper = threading.Thread(target=self._reap_forever, name="keep-alive-reaper", daemon=True)
         self._watcher = threading.Thread(target=self._watch_workers_forever, name="rpc-worker-watch", daemon=True)
@@ -427,11 +459,25 @@ class RunnerPool:
         held = self._held_auto_runner(model.name, cpu_only)
         if held:
             return held, ""
-        with self.load_lock:
+        with self._wanted_lock(model.name):
             held = self._held_auto_runner(model.name, cpu_only)
             if held:
                 return held, ""
             return self._measured_context(model, settings, speculative, cpu_only)
+
+    @contextmanager
+    def _wanted_lock(self, name: str):
+        with self.state:
+            self.waiting[name] += 1
+        try:
+            self.load_lock.acquire()
+        finally:
+            with self.state:
+                self.waiting[name] -= 1
+        try:
+            yield
+        finally:
+            self.load_lock.release()
 
     def _held_auto_runner(self, name: str, cpu_only: bool) -> AutoContext | None:
         with self.state:
@@ -619,7 +665,7 @@ class RunnerPool:
             runner = self._reuse(plan)
             if runner:
                 return runner, 0.0
-            with self.load_lock:
+            with self._wanted_lock(model.name):
                 runner = self._reuse(plan)
                 if runner:
                     return runner, 0.0
@@ -628,11 +674,114 @@ class RunnerPool:
                 if plan.uses_named_runtime:
                     plan.runtime = self._installed_runtime(plan)
                 self._retire(model.name)
-                runner = self._load(plan)
+                runner = self._load_and_record(plan, self._load)
                 with self.state:
                     runner.in_flight = 1
                     self.runners[model.name] = runner
                 return runner, runner.load_seconds
+
+    def _load_and_record(self, plan: LaunchPlan, load) -> Runner:
+        started, evictions = time.monotonic(), self.evictions
+        runner = load(plan)
+        swap_seconds = time.monotonic() - started if self.evictions > evictions else None
+        used = replace(runner.plan.load_choice, mode=runner.plan.run.get("load_mode", ""))
+        self.records.note_load(runner.name, runner.load_seconds, swap_seconds, used)
+        return runner
+
+    def time_load_modes(self, model: Model) -> dict:
+        if not self.test_lock.acquire(blocking=False):
+            raise LoadTestRefused("a load test is already running")
+        try:
+            if not self.load_lock.acquire(timeout=STOP_GRACE_SECONDS):
+                raise LoadTestRefused("a model is loading; start the load test when it is done")
+            try:
+                return self._time_load_modes(model)
+            finally:
+                self.load_lock.release()
+        finally:
+            self.test_lock.release()
+
+    def _time_load_modes(self, model: Model) -> dict:
+        plan = self.plan(model, None)
+        if plan.uses_named_runtime:
+            plan.runtime = self._installed_runtime(plan)
+        uses_workers = bool(self.health.workers) and plan.rpc_mode != RPC_NEVER and (
+            plan.rpc_mode == RPC_ALWAYS or self.full_estimate_mb(plan) > self.config.vram_budget_mb)
+        obstacle = loadmode.hand_set_or_unknown(plan.run, plan.extra_args, plan.runtime.runner_binary, uses_workers)
+        if obstacle:
+            raise LoadTestRefused(f"there is nothing to time for {model.name}: {obstacle}")
+        if self.drop_cache is None:
+            raise LoadTestRefused("this system cannot drop a file from its cache, so load times would not compare")
+        facts = self._load_facts(plan)
+        if facts is None:
+            raise LoadTestRefused(f"there is nothing to time for {model.name}: {loadmode.UNKNOWN_DISK}")
+        self._unload_everything_idle()
+        estimate = self.estimate_mb(plan)
+        plan = replace(plan, thread_choice=self._thread_choice(plan))
+        modes = loadmode.allowed_modes(self._load_facts(plan) or facts)
+        seconds, failed, interrupted = {}, {}, ""
+        for mode in modes:
+            try:
+                seconds[mode] = self._time_one_load(replace(plan, load_choice=LoadChoice("a load test", mode)), estimate)
+            except LoadAborted as error:
+                interrupted = str(error)
+                break
+            except (LoadError, OSError, ValueError, http.client.HTTPException) as error:
+                log.warning("load test of %s with %s failed: %s", model.name, mode, error)
+                failed[mode] = str(error)
+        recorded = bool(seconds) and not interrupted
+        if recorded:
+            self.records.note_test(facts.key, seconds)
+        return {"model": model.name, "disk": facts.disk.describe(), "seconds": seconds, "failed": failed,
+                "interrupted": interrupted, "recorded": recorded,
+                "chosen": loadmode.fastest(seconds, modes) if recorded else ""}
+
+    def _unload_everything_idle(self) -> None:
+        with self.state:
+            if any(runner.in_flight for runner in self.runners.values()):
+                raise LoadTestRefused("a model is answering a request; start the load test when it is done")
+            idle = list(self.runners.values())
+            for runner in idle:
+                runner.stopping = True
+            self.runners.clear()
+        for runner in idle:
+            log.info("unloading %s for a load test", runner.name)
+            self._stop(runner)
+
+    def _time_one_load(self, plan: LaunchPlan, estimate: int) -> float:
+        for path in plan.weight_files:
+            self.drop_cache(path)
+        log_path = self._log_path(plan.model.name)
+        offset = size_of(log_path)
+        started = time.monotonic()
+        runner = self._launch(replace(plan, purpose=TEST), estimate)
+        with self.state:
+            self.loading[id(runner)] = runner
+        try:
+            self._check_abandoned(runner)
+            ask_for_a_first_answer(runner)
+            self._check_abandoned(runner)
+            seconds = time.monotonic() - started
+        finally:
+            self._stop(runner)
+            with self.state:
+                self.loading.pop(id(runner), None)
+            if runner.log_thread:
+                runner.log_thread.join(timeout=LOG_DRAIN_SECONDS)
+        if plan.load_choice.mode == loadmode.LOCKED and loadmode.LOCK_FAILED in text_from(log_path, offset):
+            raise LoadError("the runtime could not lock the model in memory")
+        return round(seconds, 3)
+
+    def _load_facts(self, plan: LaunchPlan) -> loadmode.Facts | None:
+        return loadmode.read_facts(plan.weight_files, self.disks, self.ram(), self.lock_limit())
+
+    def _load_choice(self, plan: LaunchPlan) -> LoadChoice:
+        obstacle = loadmode.hand_set_or_unknown(plan.run, plan.extra_args, plan.runtime.runner_binary, bool(plan.workers))
+        if obstacle:
+            return LoadChoice(obstacle)
+        if not self.records.has_tests:
+            return LoadChoice(loadmode.NOT_TIMED)
+        return loadmode.remembered_choice(self.records, self._load_facts(plan))
 
     def _load(self, plan: LaunchPlan) -> Runner:
         try:
@@ -655,7 +804,8 @@ class RunnerPool:
     def _load_as_planned(self, plan: LaunchPlan) -> Runner:
         estimate = self.estimate_mb(plan)
         self._make_room(estimate, plan.model.name)
-        return self._launch(replace(plan, thread_choice=self._thread_choice(plan)), estimate)
+        plan = replace(plan, thread_choice=self._thread_choice(plan))
+        return self._launch(replace(plan, load_choice=self._load_choice(plan)), estimate)
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
         return threads_for_load(self.processor, plan.run, plan.extra_args, plan.runtime.runner_binary,
@@ -705,6 +855,7 @@ class RunnerPool:
             for runner in holders:
                 runner.stopping = True
                 del self.runners[runner.name]
+                self.evictions += 1
         for runner in holders:
             log.info("unloading %s to free rpc worker %s for %s", runner.name,
                      ", ".join(worker.label for worker in runner.plan.workers), name)
@@ -827,6 +978,13 @@ class RunnerPool:
     def unload(self, name: str) -> bool:
         with self.state:
             runner = self.runners.get(name)
+            for loading in self.loading.values():
+                if loading.name != name:
+                    continue
+                if loading.plan.purpose:
+                    loading.abandoned = True
+                else:
+                    loading.unload_requested = True
         if not runner:
             return False
         self.unload_runner(runner)
@@ -888,16 +1046,23 @@ class RunnerPool:
                 victim = idle[0]
                 victim.stopping = True
                 del self.runners[victim.name]
+                self.evictions += 1
             log.info("unloading %s to make room for %s", victim.name, for_name)
             self._stop(victim)
 
+    def _log_path(self, name: str) -> Path:
+        return self.state_dir / "logs" / f"{safe_file_name(name)}.log"
+
     def _launch(self, plan: LaunchPlan, estimate: int) -> Runner:
+        if self.closing:
+            raise LoadAborted("the engine is stopping")
         port = free_port()
         if plan.slot_dir:
             plan.slot_dir.mkdir(parents=True, exist_ok=True)
         logs = self.state_dir / "logs"
         logs.mkdir(parents=True, exist_ok=True)
-        log_path = logs / f"{safe_file_name(plan.model.name)}.log"
+        log_path = self._log_path(plan.model.name)
+        log_offset = size_of(log_path)
         environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
@@ -931,7 +1096,29 @@ class RunnerPool:
         runner.load_seconds = time.monotonic() - started
         runner.cpu_library = loaded_cpu_library(process.pid)
         log.info("loaded %s in %.1fs on port %d", plan.model.name, runner.load_seconds, port)
+        if plan.purpose != TEST and plan.load_choice.mode == loadmode.LOCKED and loadmode.LOCK_FAILED in text_from(log_path, log_offset):
+            runner.plan = replace(plan, load_choice=LoadChoice(loadmode.LOCK_REFUSED, loadmode.MAPPED))
+            self._forget_locking(plan)
         return runner
+
+    def _forget_locking(self, plan: LaunchPlan) -> None:
+        log.warning("%s could not be locked in memory, so locking it is no longer remembered", plan.model.name)
+        facts = self._load_facts(plan)
+        if facts:
+            self.records.forget_mode(facts.key, loadmode.LOCKED)
+
+    def _check_abandoned(self, runner: Runner) -> None:
+        if self.closing:
+            raise LoadAborted("the engine is stopping")
+        if runner.abandoned:
+            raise LoadAborted(f"{runner.name} was unloaded while it was loading")
+        purpose = runner.plan.purpose
+        if not purpose:
+            return
+        with self.state:
+            wanted = any(self.waiting.values())
+        if wanted:
+            raise LoadAborted(f"a request needed the engine while {runner.name} was loading")
 
     def _remove_stale_key_files(self) -> None:
         folder = self.state_dir / KEYS_FOLDER
@@ -982,6 +1169,7 @@ class RunnerPool:
         deadline = time.monotonic() + self.config.load_timeout_seconds
         next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
         while time.monotonic() < deadline:
+            self._check_abandoned(runner)
             if runner.process.poll() is not None:
                 if runner.log_thread:
                     runner.log_thread.join(timeout=LOG_DRAIN_SECONDS)
@@ -1066,6 +1254,7 @@ class RunnerPool:
 
     def shutdown(self) -> None:
         with self.state:
+            self.closing = True
             runners = list(self.runners.values()) + list(self.loading.values())
             self.runners.clear()
             self.loading.clear()
@@ -1074,6 +1263,36 @@ class RunnerPool:
             self._stop(runner)
             if runner.key_file:
                 runner.key_file.unlink(missing_ok=True)
+
+
+def size_of(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def text_from(path: Path, offset: int) -> str:
+    try:
+        with open(path, "rb") as handle:
+            handle.seek(offset)
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def ask_for_a_first_answer(runner: Runner) -> None:
+    model = runner.plan.model
+    if is_reranker(model):
+        path, body = "/v1/rerank", {"query": "hello", "documents": ["hello"]}
+    elif model.is_embedding:
+        path, body = "/v1/embeddings", {"input": ["hello"]}
+    else:
+        path, body = "/completion", {"prompt": "hello", "n_predict": 1}
+    request = urllib.request.Request(f"{runner.base_url}{path}", data=json.dumps(body).encode(), headers=runner.headers,
+                                     method="POST")
+    with urllib.request.urlopen(request, timeout=FIRST_ANSWER_TIMEOUT_SECONDS) as response:
+        response.read()
 
 
 def safe_file_name(name: str) -> str:

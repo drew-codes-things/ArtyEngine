@@ -29,7 +29,7 @@ from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
 from .processor import choose_threads, read_processor, summary
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
-from .runner import LoadError, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
+from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
 
@@ -418,7 +418,9 @@ def ps_entry(runner: Runner) -> dict:
             "context_note": runner.plan.ctx_note, "speculative": runner.plan.speculative.draft or runner.plan.speculative.spec_type or "",
             "rpc_workers": [{"label": worker.label, "address": worker.address} for worker in runner.plan.workers],
             "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary),
-            "processor": processor_entry(runner)}
+            "processor": processor_entry(runner),
+            "load_mode": {"mode": runner.plan.run.get("load_mode"), "why": runner.plan.load_choice.why},
+            "load_seconds": round(runner.load_seconds, 3)}
 
 
 def built_one_by_one(items: list, name_of, build, listing: str) -> list[dict]:
@@ -611,7 +613,7 @@ def make_handler(engine: Engine):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,
                             "/api/embeddings": self.embeddings, "/api/pull": self.pull, "/api/tags": self.tags, "/api/ps": self.ps,
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
-                            "/api/rename": self.rename,
+                            "/api/rename": self.rename, "/api/load-test": self.load_test,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
                             "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/apply-template": self.apply_template,
@@ -649,7 +651,8 @@ def make_handler(engine: Engine):
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
                                   "processor": {**engine.pool.processor.describe(), **choose_threads(engine.pool.processor).describe()},
-                                  "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status()})
+                                  "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
+                                  "load_times": engine.pool.records.describe()})
 
         def show(self):
             request = self._body()
@@ -703,6 +706,24 @@ def make_handler(engine: Engine):
         def not_in_engine(self):
             raise ApiError(501, f"the engine doesn't do {urlsplit(self.path).path}: it has no registry to push to; models come "
                                 "from Hugging Face pulls, /api/create and /api/copy")
+
+        def load_test(self):
+            if not is_this_machine(self.client_address[0]):
+                raise ApiError(403, "a load test unloads idle models, so only a request from the engine's own machine starts one")
+            model = engine.runnable_model(self._body().get("model"))
+            if remote.is_remote(model):
+                raise ApiError(400, f"{model.name} is loaded by a remote server, so there is nothing to time here")
+            request_id = uuid.uuid4().hex
+            engine.trainer.busy(request_id)
+            try:
+                result = engine.pool.time_load_modes(model)
+            except LoadTestRefused as error:
+                raise ApiError(409, str(error)) from error
+            except LoadError as error:
+                raise ApiError(500, str(error)) from error
+            finally:
+                engine.trainer.done(request_id)
+            self._send_json(200, result)
 
         def create(self):
             request = self._body()

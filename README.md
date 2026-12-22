@@ -69,6 +69,8 @@ is published as release `runtime-b12110`.
   and unloads the least recently used idle models until it fits `vram_budget_mb` and the card's free memory.
   A model loaded on the CPU (`num_gpu: 0`) needs none of it, so it never unloads or waits for another model.
   `keep_alive` says how long a model stays loaded.
+- **Load times.** A load test the owner starts times the runtime's load modes and remembers the fastest per model file
+  and disk ([docs/configuration.md](docs/configuration.md#load-modes-and-load-times)).
 - **Hugging Face pulls.** `hf.co/<owner>/<repo>:<quant>` picks the matching GGUF (and a vision projector when the
   repository has one, F16 first), checks its sha256, resumes partial downloads and keeps to a bandwidth cap. Short names listed
   in the config's `short_names_file` are pulled from the Hugging Face file it names for them and keep the short name. Pulled models go into the engine's own store. Hugging Face is the only
@@ -150,7 +152,8 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `POST /api/create`, `/api/copy`, `/api/blobs/<digest>` | Models made from a recipe, a model or sent files; second names; blob uploads |
 | `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank` | The OpenAI-style protocol, streamed as server-sent events |
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |
-| `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state |
+| `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times |
+| `POST /api/load-test` | Times a model's load modes, from the engine's own machine only |
 | `POST /api/push` | **501** |
 
 Every answer carries `Server: arty-engine/<version>`. All endpoints, the cases that answer 501, 404 or 409, how leaked

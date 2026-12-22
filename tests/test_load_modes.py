@@ -1,0 +1,390 @@
+import json
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+from arty_engine import loadmode
+from arty_engine.config import Config
+from arty_engine.gpu import GpuMemory
+from arty_engine.loadmode import (DIRECT, HDD, LOCKED, MAPPED, NETWORK, SSD, UNKNOWN_KIND, Disk, Facts, LoadRecords,
+                                  allowed_modes, disk_of, fastest, read_facts)
+from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
+from arty_engine.store import ModelStore
+from engine_harness import RunningEngine, error_of, http_json
+from fake_runner import FakeLauncher
+from fake_store import build_store
+
+MODEL = "qwen3:14b"
+OTHER = "looker:9b"
+PINNED = "runtime-b12110-linux-cuda-12.8-x64"
+ANSWER = {"/completion": {"json": {"content": "hi"}}}
+ROOMY_RAM_MB = 64000
+LOCAL_SSD = Disk(SSD, "ext4", "/dev/nvme0n1p2")
+
+
+def make_pool(tmp_path, launcher=None, disk=LOCAL_SSD, ram_mb=ROOMY_RAM_MB, lock_limit=loadmode.NO_LOCK_LIMIT, free_mb=12000,
+              folder=PINNED, **settings):
+    settings.setdefault("auto_ctx", False)
+    settings.setdefault("vram_budget_mb", 100000)
+    config = Config(store=str(tmp_path / "own"), model_roots=[str(tmp_path / "other")], state_dir=str(tmp_path / "state"),
+                    runner_binary=str(tmp_path / folder / "arty-runtime-server"), load_overhead_mb=100, **settings)
+    build_store(tmp_path / "other")
+    store = ModelStore(config.roots)
+    launcher = launcher or FakeLauncher(ANSWER)
+    pool = RunnerPool(config, store, launcher=launcher, memory=lambda: GpuMemory(total_mb=12288, used_mb=12288 - free_mb),
+                      ram=lambda: ram_mb, disks=lambda path: disk, lock_limit=lambda: lock_limit, drop_cache=lambda path: None)
+    return pool, store, launcher
+
+
+def taking_measurable_time(launcher):
+    def launch(arguments, **kwargs):
+        time.sleep(0.05)
+        return launcher(arguments, **kwargs)
+    return launch
+
+
+def load_mode_flag(process):
+    arguments = process.arguments
+    return arguments[arguments.index("-lm") + 1] if "-lm" in arguments else None
+
+
+def load_once(pool, store, name=MODEL, **request):
+    runner, _ = pool.acquire(store.get(name), None, **request)
+    pool.release(runner, FOREVER)
+    return runner
+
+
+def remember(pool, store, seconds, name=MODEL):
+    plan = pool.plan(store.get(name), None)
+    pool.records.note_test(pool._load_facts(plan).key, seconds)
+
+
+def test_without_a_timed_load_the_command_line_is_unchanged(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    runner = load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None and runner.plan.load_choice.why == loadmode.NOT_TIMED
+    pool.shutdown()
+
+
+def test_a_remembered_mode_is_used_for_that_model_only(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {MAPPED: 9.0, DIRECT: 4.0})
+    load_once(pool, store)
+    load_once(pool, store, OTHER)
+    assert [load_mode_flag(process) for process in launcher.launched] == [DIRECT, None]
+    pool.shutdown()
+
+
+def test_what_is_remembered_survives_a_restart(tmp_path):
+    pool, store, _ = make_pool(tmp_path)
+    remember(pool, store, {MAPPED: 9.0, DIRECT: 4.0})
+    pool.shutdown()
+    again, store, launcher = make_pool_again(tmp_path)
+    load_once(again, store)
+    assert load_mode_flag(launcher.launched[0]) == DIRECT
+    again.shutdown()
+
+
+def make_pool_again(tmp_path):
+    config = Config(store=str(tmp_path / "own"), model_roots=[str(tmp_path / "other")], state_dir=str(tmp_path / "state"),
+                    runner_binary=str(tmp_path / PINNED / "arty-runtime-server"), auto_ctx=False)
+    store = ModelStore(config.roots)
+    launcher = FakeLauncher(ANSWER)
+    pool = RunnerPool(config, store, launcher=launcher, memory=lambda: None, ram=lambda: ROOMY_RAM_MB,
+                      disks=lambda path: LOCAL_SSD, lock_limit=lambda: None)
+    return pool, store, launcher
+
+
+def test_a_replaced_model_file_is_unknown_again(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {DIRECT: 4.0})
+    path = store.get(MODEL).model_path
+    path.write_bytes(path.read_bytes() + b"replaced")
+    load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None
+    pool.shutdown()
+
+
+def test_the_same_file_on_another_disk_is_unknown(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {DIRECT: 4.0})
+    pool.disks = lambda path: Disk(HDD, "ext4", "/dev/sdb1")
+    load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("disk", [Disk(), Disk(NETWORK, "nfs4", "nas:/models"), Disk(UNKNOWN_KIND, "zfs", "tank")])
+def test_a_disk_that_cannot_be_told_changes_nothing(tmp_path, disk):
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {DIRECT: 4.0})
+    pool.disks = lambda path: disk
+    runner = load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None and runner.plan.load_choice.why == loadmode.UNKNOWN_DISK
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("settings, request_options, expected", [
+    ({"model_settings": {MODEL: {"load_mode": "none"}}}, {}, "none"),
+    ({"extra_args": {MODEL: ["--load-mode", "mmap"]}}, {}, None),
+    ({"extra_args": {MODEL: ["--no-mmap"]}}, {}, None),
+    ({}, {"load_options": {"load_mode": "mmap+mlock"}}, "mmap+mlock"),
+])
+def test_a_load_mode_set_by_hand_always_wins(tmp_path, settings, request_options, expected):
+    pool, store, launcher = make_pool(tmp_path, **settings)
+    remember(pool, store, {DIRECT: 4.0})
+    runner = load_once(pool, store, **request_options)
+    assert load_mode_flag(launcher.launched[0]) == expected
+    assert DIRECT not in launcher.launched[0].arguments and runner.plan.load_choice.why == loadmode.SET_BY_HAND
+    pool.shutdown()
+
+
+def test_the_runtime_s_own_variable_counts_as_set_by_hand(tmp_path, monkeypatch):
+    monkeypatch.setenv(loadmode.LOAD_MODE_VARIABLE, "none")
+    pool, store, launcher = make_pool(tmp_path)
+    remember(pool, store, {DIRECT: 4.0})
+    load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None
+    pool.shutdown()
+
+
+def test_a_runtime_from_elsewhere_gets_no_load_mode(tmp_path):
+    pool, store, launcher = make_pool(tmp_path, folder="build")
+    remember(pool, store, {DIRECT: 4.0})
+    load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) is None
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("ram_mb, lock_limit, expected", [
+    (ROOMY_RAM_MB, loadmode.NO_LOCK_LIMIT, LOCKED),
+    (2000, loadmode.NO_LOCK_LIMIT, MAPPED),
+    (ROOMY_RAM_MB, 1, MAPPED),
+    (ROOMY_RAM_MB, None, MAPPED),
+    (None, loadmode.NO_LOCK_LIMIT, MAPPED),
+])
+def test_a_remembered_lock_is_only_used_while_it_is_safe(tmp_path, ram_mb, lock_limit, expected):
+    pool, store, launcher = make_pool(tmp_path, ram_mb=ram_mb, lock_limit=lock_limit)
+    remember(pool, store, {MAPPED: 9.0, LOCKED: 2.0})
+    load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) == expected
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("size_mb, free_mb, safe", [(1000, 4000, True), (1000, 2900, False), (9000, 16000, False),
+                                                    (7000, 16000, True)])
+def test_locking_leaves_most_of_the_free_memory_alone(size_mb, free_mb, safe):
+    facts = Facts("key", LOCAL_SSD, size_mb, free_mb, loadmode.NO_LOCK_LIMIT)
+    assert (LOCKED in allowed_modes(facts)) is safe
+
+
+def test_direct_reads_are_only_offered_where_the_file_system_takes_them():
+    assert DIRECT not in allowed_modes(Facts("key", Disk(HDD, "ext2", "/dev/sda1"), 10, None, None))
+    assert DIRECT in allowed_modes(Facts("key", Disk(HDD, "xfs", "/dev/sda1"), 10, None, None))
+
+
+def test_a_mode_has_to_be_clearly_faster_to_replace_memory_mapping():
+    assert fastest({MAPPED: 10.0, DIRECT: 9.8}, [MAPPED, DIRECT]) == MAPPED
+    assert fastest({MAPPED: 10.0, DIRECT: 8.0}, [MAPPED, DIRECT]) == DIRECT
+    assert fastest({DIRECT: 8.0}, [MAPPED]) == ""
+
+
+def fake_machine(tmp_path, mounts, rotational):
+    table = tmp_path / "proc" / "self" / "mountinfo"
+    table.parent.mkdir(parents=True)
+    table.write_text("".join(f"{number} 1 8:{number} / {point} rw - {filesystem} {source} rw\n"
+                             for number, (point, filesystem, source) in enumerate(mounts, start=2)))
+    for name, flag in rotational.items():
+        queue = tmp_path / "sys" / "class" / "block" / name / "queue"
+        queue.mkdir(parents=True)
+        (queue / "rotational").write_text(f"{flag}\n")
+    return tmp_path
+
+
+def test_the_disk_is_read_from_the_mount_that_holds_the_file(tmp_path):
+    root = fake_machine(tmp_path, [("/", "ext4", "/dev/sda1"), ("/srv/big\\040disk", "xfs", "/dev/sdb1"),
+                                   ("/srv/nas", "nfs4", "nas:/x"), ("/tank", "zfs", "tank")], {"sda1": 0, "sdb1": 1})
+
+    def disk(path):
+        return disk_of(Path(path), root, real_path=lambda found: path)
+
+    assert disk("/srv/models/a.gguf") == Disk(SSD, "ext4", "/dev/sda1")
+    assert disk("/srv/big disk/a.gguf") == Disk(HDD, "xfs", "/dev/sdb1")
+    assert disk("/srv/nas/a.gguf").kind == NETWORK
+    assert disk("/tank/a.gguf").kind == UNKNOWN_KIND
+
+
+def test_a_device_without_a_rotation_flag_and_a_machine_without_a_mount_table_are_unknown(tmp_path):
+    root = fake_machine(tmp_path, [("/", "ext4", "/dev/vda1")], {})
+    assert disk_of(Path("/a"), root, real_path=lambda found: "/a").kind == UNKNOWN_KIND
+    assert disk_of(Path("/a"), tmp_path / "nothing") == Disk()
+
+
+def test_a_missing_file_has_no_facts(tmp_path):
+    assert read_facts([tmp_path / "gone"], lambda path: LOCAL_SSD, 100, None) is None
+
+
+@pytest.mark.parametrize("content", ["not json", "[]", '{"tests": [], "models": 1}', '{"tests": {"k": {"mmap": "x"}}, "models": {}}'])
+def test_broken_saved_times_start_over(tmp_path, content):
+    path = tmp_path / "load_times.json"
+    path.write_text(content)
+    records = LoadRecords(path)
+    assert not records.has_tests and records.describe() == {}
+
+
+def test_a_load_test_times_each_mode_and_the_next_load_uses_the_fastest(tmp_path):
+    pool, store, launcher = make_pool(tmp_path, launcher=SlowModes({MAPPED: 0.4, DIRECT: 0.05, LOCKED: 0.4}))
+    result = pool.time_load_modes(store.get(MODEL))
+    assert sorted(result["seconds"]) == sorted([MAPPED, DIRECT, LOCKED])
+    assert result["chosen"] == DIRECT and result["recorded"] and result["disk"] == {"kind": SSD, "filesystem": "ext4"}
+    assert all(process.returncode == -15 for process in launcher.launched) and pool.loaded() == []
+    load_once(pool, store)
+    assert load_mode_flag(launcher.launched[-1]) == DIRECT
+    pool.shutdown()
+
+
+class SlowModes(FakeLauncher):
+    def __init__(self, delays):
+        super().__init__({})
+        self.delays = delays
+
+    def __call__(self, arguments, **kwargs):
+        mode = arguments[arguments.index("-lm") + 1] if "-lm" in arguments else None
+        delay = self.delays.get(mode, 0)
+
+        def answer(body):
+            time.sleep(delay)
+            return {"json": {"content": "hi"}}
+
+        self.replies = {"/completion": answer}
+        return super().__call__(arguments, **kwargs)
+
+
+def test_a_load_test_drops_the_file_from_the_cache_before_every_mode(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    dropped = []
+    pool.drop_cache = lambda path: dropped.append((path, len(launcher.launched)))
+    pool.time_load_modes(store.get(MODEL))
+    assert dropped == [(store.get(MODEL).model_path, count) for count in range(3)]
+
+
+def test_a_load_test_is_refused_while_a_model_is_answering(tmp_path):
+    pool, store, launcher = make_pool(tmp_path)
+    busy, _ = pool.acquire(store.get(OTHER), None)
+    with pytest.raises(LoadTestRefused, match="answering"):
+        pool.time_load_modes(store.get(MODEL))
+    assert busy.alive and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("settings, disk", [({"model_settings": {MODEL: {"load_mode": "mmap"}}}, LOCAL_SSD), ({}, Disk())])
+def test_a_load_test_with_nothing_to_choose_unloads_nothing(tmp_path, settings, disk):
+    pool, store, launcher = make_pool(tmp_path, disk=disk, **settings)
+    idle = load_once(pool, store, OTHER)
+    with pytest.raises(LoadTestRefused, match="nothing to time"):
+        pool.time_load_modes(store.get(MODEL))
+    assert idle.alive and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_request_stops_a_load_test_and_nothing_is_remembered(tmp_path):
+    hangs = FakeLauncher(ANSWER, loading_when=lambda arguments: arguments[arguments.index("-a") + 1] == MODEL)
+    pool, store, launcher = make_pool(tmp_path, launcher=hangs, load_timeout_seconds=30)
+    outcome = {}
+    tester = threading.Thread(target=lambda: outcome.update(pool.time_load_modes(store.get(MODEL))))
+    tester.start()
+    wait_until(lambda: launcher.launched)
+    other = load_once(pool, store, OTHER)
+    tester.join(20)
+    assert outcome["interrupted"] and not outcome["recorded"] and not pool.records.has_tests
+    assert other.alive and launcher.launched[0].returncode == -15
+    pool.shutdown()
+
+
+def test_a_mode_whose_load_hangs_is_left_out(tmp_path):
+    hangs = FakeLauncher(ANSWER, loading_when=lambda arguments: arguments[arguments.index("-lm") + 1] == DIRECT)
+    pool, store, launcher = make_pool(tmp_path, launcher=hangs, load_timeout_seconds=1)
+    result = pool.time_load_modes(store.get(MODEL))
+    assert DIRECT in result["failed"] and sorted(result["seconds"]) == sorted([MAPPED, LOCKED])
+    assert all(process.returncode == -15 for process in launcher.launched)
+    pool.shutdown()
+
+
+class RefusedLock(FakeLauncher):
+    def __init__(self, state_dir):
+        super().__init__(ANSWER)
+        self.log = state_dir / "logs" / "qwen3_14b.log"
+
+    def __call__(self, arguments, **kwargs):
+        if "mmap+mlock" in arguments:
+            self.log.parent.mkdir(parents=True, exist_ok=True)
+            with open(self.log, "a") as handle:
+                handle.write("warning: failed to mlock 10-byte buffer\n")
+        return super().__call__(arguments, **kwargs)
+
+
+def test_a_lock_the_runtime_refuses_is_not_timed_or_remembered(tmp_path):
+    pool, store, _ = make_pool(tmp_path, launcher=RefusedLock(tmp_path / "state"))
+    result = pool.time_load_modes(store.get(MODEL))
+    assert LOCKED in result["failed"] and LOCKED not in result["seconds"]
+    pool.shutdown()
+
+
+def test_a_lock_refused_in_a_real_load_is_forgotten_and_not_claimed(tmp_path):
+    pool, store, launcher = make_pool(tmp_path, launcher=RefusedLock(tmp_path / "state"))
+    remember(pool, store, {MAPPED: 9.0, LOCKED: 2.0})
+    runner = load_once(pool, store)
+    assert load_mode_flag(launcher.launched[0]) == LOCKED
+    assert runner.plan.run["load_mode"] == MAPPED and runner.plan.load_choice.why == loadmode.LOCK_REFUSED
+    assert pool.records.timed(pool._load_facts(runner.plan).key) == {MAPPED: 9.0}
+    pool.shutdown()
+
+
+def test_load_and_swap_times_are_kept_per_model(tmp_path):
+    pool, store, launcher = make_pool(tmp_path, vram_budget_mb=150)
+    pool.launcher = taking_measurable_time(launcher)
+    load_once(pool, store)
+    load_once(pool, store, OTHER)
+    times = pool.records.describe()
+    assert times[MODEL]["last_load_seconds"] > 0 and times[MODEL]["last_swap_seconds"] is None
+    assert times[OTHER]["last_swap_seconds"] >= times[OTHER]["last_load_seconds"]
+    assert times[OTHER]["typical_load_seconds"] == times[OTHER]["last_load_seconds"] and times[OTHER]["load_mode"] is None
+    saved = json.loads((tmp_path / "state" / "load_times.json").read_text())
+    assert sorted(saved["models"]) == sorted([MODEL, OTHER])
+    pool.shutdown()
+
+
+def test_typical_is_the_middle_of_the_kept_times(tmp_path):
+    records = LoadRecords(tmp_path / "load_times.json")
+    for seconds in (1.0, 100.0, 2.0):
+        records.note_load(MODEL, seconds, None, loadmode.LoadChoice("why", DIRECT))
+    entry = records.describe()[MODEL]
+    assert (entry["last_load_seconds"], entry["typical_load_seconds"], entry["load_mode"]) == (2.0, 2.0, DIRECT)
+
+
+def test_the_load_test_route_and_the_state_routes(tmp_path):
+    running = RunningEngine(tmp_path, ANSWER, runner_binary=str(tmp_path / PINNED / "arty-runtime-server"),
+                            default_keep_alive="-1", auto_ctx=False, vram_budget_mb=100000)
+    pool = running.engine.pool
+    pool.disks, pool.drop_cache, pool.ram = lambda path: LOCAL_SSD, lambda path: None, lambda: ROOMY_RAM_MB
+    pool.lock_limit = lambda: None
+    pool.launcher = taking_measurable_time(running.launcher)
+    try:
+        result = http_json(f"{running.url}/api/load-test", {"model": MODEL})
+        assert result["recorded"] and sorted(result["seconds"]) == sorted([MAPPED, DIRECT])
+        http_json(f"{running.url}/api/generate", {"model": MODEL})
+        status = http_json(f"{running.url}/api/status")
+        assert status["load_times"][MODEL]["last_load_seconds"] > 0
+        assert status["loaded"][0]["load_mode"] == {"mode": result["chosen"], "why": loadmode.REMEMBERED}
+        assert error_of(lambda: http_json(f"{running.url}/api/load-test", {}))[0] == 400
+    finally:
+        running.close()
+
+
+def wait_until(condition, seconds=10):
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, "condition not reached"
+        time.sleep(0.02)
