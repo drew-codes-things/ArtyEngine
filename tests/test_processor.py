@@ -225,3 +225,11 @@ def test_an_arm_processor_with_dot_product_is_noticed():
     assert processor.cpuinfo_instruction_sets([{"Features": "fp asimd asimddp"}]) == ((processor.DOTPROD, True),)
     assert processor.cpuinfo_instruction_sets([{"Features": "fp asimd"}]) == ()
     assert dict(processor.mac_processor({"hw.physicalcpu": 4, processor.MAC_DOTPROD: 1}.get).instruction_sets)[processor.DOTPROD]
+
+
+@pytest.mark.parametrize("present, found", [({43}, True), (set(), False)])
+def test_windows_notices_the_arm_dot_product_instructions(present, found):
+    class Kernel:
+        GetEnabledXStateFeatures = staticmethod(lambda: 0)
+        IsProcessorFeaturePresent = staticmethod(lambda feature: feature in present)
+    assert dict(processor.windows_instruction_sets(Kernel)).get(processor.DOTPROD, False) is found

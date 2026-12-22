@@ -182,3 +182,34 @@ def test_quality_is_told_in_words_with_the_measured_figure():
     assert quality_words(FORMATS["IQ4_XS"]).startswith("not measured")
     assert quality_words(None).startswith("unknown")
     assert ranked_loss(FORMATS["IQ4_XS"]) >= FORMATS["Q4_K_M"].loss
+
+
+def test_the_last_format_in_a_file_name_is_its_format():
+    assert format_token("merge-q4_0-Q8_0.gguf") == "Q8_0"
+
+
+def test_q5_0_is_told_with_its_own_figure():
+    words = quality_words(FORMATS["Q5_0"])
+    assert words.startswith("small (") and "+0.1316" in words
+
+
+@pytest.mark.parametrize("name, fast_with", [("IQ4_XS", "amx"), ("Q2_K", "avx512")])
+def test_a_format_is_expected_fast_only_with_the_instructions_that_have_its_kernel(name, fast_with):
+    for feature in ("avx2", "avx512", "amx", DOTPROD):
+        assert speed_words(offers(name)[0], cpu(feature)).startswith("expected fast") is (feature == fast_with)
+
+
+def test_a_ternary_file_is_left_for_the_processor_on_a_rocm_card():
+    assert "no card kernel" in refusal(offers("TQ2_0")[0], card(backend="rocm"))
+
+
+def test_a_file_loads_partly_up_to_the_card_and_processor_memory_together():
+    hardware = card(usable=1000, spill=1500)
+    assert [fit(offers("Q4_0", Q4_0=size)[0], hardware) for size in (2500, 2501)] == [PARTLY, TOO_BIG]
+    _, why = recommend(offers("Q4_K_M"), hardware)
+    assert "needs 4700 MiB and 2500 MiB is usable" in why
+
+
+def test_a_file_that_fits_only_partly_is_expected_much_slower():
+    words = speed_words(offers("Q4_K_M")[0], card(usable=1000, spill=16000))
+    assert words.startswith("expected much slower than a file that fits")

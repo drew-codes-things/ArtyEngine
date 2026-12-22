@@ -4,7 +4,8 @@ import threading
 
 import pytest
 
-from arty_engine import gpu, picker, pull
+from arty_engine import advisor, gpu, picker, pull
+from arty_engine.autoctx import VISION_BUFFER_MB
 from arty_engine.processor import Processor
 from arty_engine.server import runtime_release_name
 from arty_engine.store import engine_manifest, parse_name, write_manifest
@@ -77,6 +78,7 @@ def test_the_engine_advises_a_file_for_this_card_and_lists_every_file(engine_for
 @pytest.mark.parametrize("capabilities, release, native", [
     ([(12, 0)], RELEASE, True), ([(12, 0), (8, 6)], RELEASE, False), ([], RELEASE, False), ([(10, 0)], RELEASE, False),
     ([(12, 0)], "runtime-b12110-windows-cuda-12.4-x64", False), ([(12, 0)], "own-build", False),
+    ([(12, 0)], "runtime-b1-linux-cuda-12.8-x64", False),
 ])
 def test_fp4_needs_the_cards_and_the_runtime_build(engine_for, monkeypatch, tmp_path, capabilities, release, native):
     engine = engine_for([sibling("model-mxfp4.gguf", 4400)])
@@ -216,6 +218,96 @@ def test_a_file_list_past_the_size_limit_is_not_read(monkeypatch, extra, refused
             pull.get_json("https://example.invalid/list", "somewhere")
     else:
         assert pull.get_json("https://example.invalid/list", "somewhere") == {"siblings": []}
+
+
+def test_a_file_a_pull_would_not_take_is_not_offered_for_pull(engine_for):
+    files = by_file(advice(engine_for([sibling("a-Q8_0.gguf", 8100), sibling("model-Q8_0.gguf", 8100)])))
+    hidden = files["model-Q8_0.gguf"]
+    assert hidden["pull"] is None and "takes another file" in hidden["not_recommended_because"]
+    assert files["a-Q8_0.gguf"]["pull"] == f"hf.co/{REPO}:Q8_0"
+
+
+@pytest.mark.parametrize("listed, file, why", [
+    ({"rfilename": "model-Q8_0.gguf"}, "model-Q8_0.gguf", "gives no size"),
+    (sibling("model-Q8_0-00001-of-00002.gguf", 5000), "model-Q8_0.gguf", "only 1 of them are listed"),
+])
+def test_a_file_whose_size_is_not_known_says_why(engine_for, listed, file, why):
+    entry = by_file(advice(engine_for([listed])))[file]
+    assert entry["size_mb"] is None and not entry["recommendable"] and why in entry["not_recommended_because"]
+
+
+@pytest.fixture
+def card_room(monkeypatch):
+    monkeypatch.setattr(advisor, "gpu_usable_mb", lambda reading, main: 10000)
+    monkeypatch.setattr(advisor, "usable_ram_mb", lambda free: 5000)
+
+
+def fits_of(engine, **body):
+    return advice(engine, **body)["files"][0]["fits"]
+
+
+@pytest.mark.parametrize("cards, size, fits", [
+    (1, 9900, "fits"), (1, 9901, "partly"), (2, 9800, "fits"), (2, 9801, "partly"),
+    (1, 14900, "partly"), (1, 14901, "too big"),
+])
+def test_each_card_adds_a_load_overhead_and_the_rest_spills_to_memory(engine_for, card_room, cards, size, fits):
+    engine = engine_for([sibling("model-Q4_K_M.gguf", size)])
+    engine.engine.pool.memories = lambda: [gpu.GpuMemory(total_mb=12288, used_mb=0)] * cards
+    assert fits_of(engine) == fits
+
+
+@pytest.mark.parametrize("size, fits", [(5000, "fits"), (5001, "too big")])
+def test_the_processor_has_no_load_overhead_of_a_card(engine_for, card_room, size, fits):
+    assert fits_of(engine_for([sibling("model-Q4_K_M.gguf", size)]), num_gpu=0) == fits
+
+
+@pytest.mark.parametrize("projectors, needed", [([], 0), (["mmproj-F16.gguf", "mmproj-Q8_0.gguf"], 1000)])
+def test_a_projector_is_not_listed_and_its_memory_is_counted(engine_for, card_room, projectors, needed):
+    sizes = {"mmproj-F16.gguf": needed, "mmproj-Q8_0.gguf": 1}
+    buffer = VISION_BUFFER_MB if projectors else 0
+    largest = 9900 - needed - buffer
+    for size, fits in ((largest, "fits"), (largest + 1, "partly")):
+        listing = [sibling("model-Q4_K_M.gguf", size)] + [sibling(name, sizes[name]) for name in projectors]
+        answer = advice(engine_for(listing))
+        assert [(entry["file"], entry["fits"]) for entry in answer["files"]] == [("model-Q4_K_M.gguf", fits)]
+
+
+def test_only_the_engines_own_thread_choice_is_shown_as_the_processors_speed(engine_for, tmp_path):
+    report = tmp_path / "bench.json"
+    runs = [{"asked_threads": 2, "generate_tokens_per_second": 9.5},
+            {"asked_threads": "engine's choice", "generate_tokens_per_second": 3.5}]
+    report.write_text(json.dumps({"cpu:model-q8:latest": {"results": runs}}))
+    engine = engine_for(bench_report=str(report))
+    install(tmp_path, "model-q8", "model-Q8_0.gguf")
+    speed = by_file(advice(engine, num_gpu=0))["model-Q8_0.gguf"]["speed"]
+    assert "3.5 tokens per second" in speed
+
+
+def test_an_installed_model_of_another_repository_is_not_taken_for_this_one(engine_for, tmp_path):
+    report = tmp_path / "bench.json"
+    report.write_text(json.dumps({"speed:model-q8:latest": {"generate_tokens_per_second": 41.5}}))
+    engine = engine_for(bench_report=str(report))
+    install(tmp_path, "model-q8", "model-Q8_0.gguf", repo="other/model-GGUF")
+    answer = advice(engine)
+    assert answer["context_memory_mb"] is None
+    assert by_file(answer)["model-Q8_0.gguf"]["speed"].startswith("expected")
+
+
+@pytest.mark.parametrize("settings, context", [({}, 40960), ({"model-q8": {"max_ctx": 4096}}, 4096)])
+def test_the_context_is_capped_by_the_model_and_by_its_settings(engine_for, tmp_path, settings, context):
+    engine = engine_for(model_settings=settings)
+    install(tmp_path, "model-q8", "model-Q8_0.gguf")
+    answer = http_json(f"{engine.url}/api/formats", {"model": "model-q8", "num_ctx": 100000})
+    assert answer["context_length"] == context and answer["context_memory_mb"] > 0
+
+
+@pytest.mark.parametrize("backend_name", ["vulkan", "rocm"])
+def test_fp4_on_another_makers_card_runs_without_the_speed_up(engine_for, backend_name):
+    engine = engine_for([sibling("model-mxfp4.gguf", 4400)])
+    backend = engine.engine.pool.backend
+    engine.engine.pool.backend = type(backend)(backend_name, backend.reason, backend.runner_binary, backend.library_path)
+    speed = advice(engine)["recommended"]["speed"]
+    assert "without the FP4 speed-up" in speed and "only on NVIDIA cards" in speed
 
 
 def test_asking_downloads_and_changes_nothing(engine_for, tmp_path):
