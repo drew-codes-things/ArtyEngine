@@ -127,7 +127,8 @@ and the runtime's own defaults stay.
 | `prompt_threads` | Reading the prompt uses one thread per usable core, performance and efficiency | `-tb` |
 
 On a chip with both kinds of cores, on Linux and Windows, generation is also bound to the performance cores (`-C`) and
-prompt reading to every usable core (`-Cb`). It is not bound when `numa` is set, which places threads its own way.
+prompt reading to every usable core (`-Cb`). It is not bound when `numa` is set, which places threads its own way, or
+when generation gets only one thread, which the runtime does not move to the mask.
 
 The engine leaves the runtime's defaults alone when:
 

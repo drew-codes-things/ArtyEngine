@@ -301,7 +301,7 @@ def choose_threads(processor: Processor) -> ThreadChoice:
     threads = fast - 1 if leaves_one_free else fast
     prompt_threads = processor.within_limit(len(processor.cores))
     everything, performance = processor.cpus(), processor.cpus(fast_only=True)
-    can_bind = (processor.is_hybrid and processor.system in BINDING_SYSTEMS and bool(everything)
+    can_bind = (processor.is_hybrid and threads > 1 and processor.system in BINDING_SYSTEMS and bool(everything)
                 and max(everything) < MOST_BINDABLE_CPUS)
     kind = "performance cores" if processor.is_hybrid else "cores"
     limited = f" within a limit of {processor.cpu_limit} CPUs" if processor.cpu_limit is not None else ""

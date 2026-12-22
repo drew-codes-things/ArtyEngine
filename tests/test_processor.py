@@ -241,3 +241,9 @@ def test_only_the_performance_kind_counts_as_fast(tmp_path, kinds, counts, threa
     found = read_linux(kinds_of_cores(linux_machine(tmp_path, THREE_KINDS), **kinds), range(22))
     assert counted(found) == counts and chosen(found) == threads
     assert choose_threads(found).binding_arguments == (["-C", mask, "-Cb", "3fffff"] if mask else [])
+
+
+def test_generation_on_one_thread_is_not_bound_because_the_runtime_would_not_apply_it():
+    cores = (Core((0, 1)),) + tuple(Core((2 + core,), fast=False) for core in range(4))
+    choice = choose_threads(Processor(LINUX, cores, 6, 1))
+    assert (choice.threads, choice.prompt_threads, choice.binding_arguments) == (1, 5, [])
