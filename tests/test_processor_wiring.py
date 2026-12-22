@@ -17,6 +17,7 @@ from fake_store import QWEN3, add_model, build_store
 
 RELEASE_FOLDER = "runtime-b12110-linux-x64"
 MODEL = "qwen3:14b"
+EMBEDDER = "nomic-embed-text:latest"
 
 
 def hybrid():
@@ -267,3 +268,11 @@ def test_cards_that_cannot_be_read_or_workers_that_add_room_are_not_called_too_s
 def test_numa_in_the_environment_places_the_threads_itself(tmp_path, monkeypatch):
     monkeypatch.setenv(processor.NUMA_VARIABLE, "distribute")
     assert thread_arguments(loaded_arguments(*make_pool(tmp_path))[0]) == {"-t": "5", "-tb": "14"}
+
+
+@pytest.mark.parametrize("extra_args", [["--threads", "4"], ["--cpu-mask=3"], ["--numa", "isolate"]])
+def test_an_embedding_model_reports_the_threads_it_really_gets(tmp_path, extra_args):
+    arguments, choice = loaded_arguments(*make_pool(tmp_path, extra_args={EMBEDDER: extra_args}), model=EMBEDDER)
+    assert thread_arguments(arguments) == CHOSEN
+    assert (choice.threads, choice.prompt_threads, choice.why) == (5, 14, choose_threads(hybrid()).why)
+    assert not set(extra_args) & set(arguments)

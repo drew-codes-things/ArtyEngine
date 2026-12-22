@@ -692,7 +692,8 @@ class RunnerPool:
         return self._launch(replace(plan, thread_choice=self._thread_choice(plan)), estimate)
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
-        return threads_for_load(self.processor, plan.run, plan.extra_args, plan.runtime.runner_binary,
+        passed_on = [] if plan.model.is_embedding else plan.extra_args
+        return threads_for_load(self.processor, plan.run, passed_on, plan.runtime.runner_binary,
                                 lambda: self._runs_on_the_processor(plan))
 
     def _runs_on_the_processor(self, plan: LaunchPlan) -> bool:
