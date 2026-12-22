@@ -453,7 +453,7 @@ def engine_manifest(layers: list[dict], config: dict | None = None) -> dict:
 def write_manifest(root: Path, name: ModelName, manifest: dict) -> Path:
     path = name.manifest_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(f"{path.name}.{secrets.token_hex(8)}{PARTIAL_SUFFIX}")
+    temporary = path.with_name(f"{secrets.token_hex(8)}{PARTIAL_SUFFIX}")
     try:
         with open(temporary, "x") as handle:
             handle.write(json.dumps(manifest))

@@ -5,7 +5,7 @@ import urllib.request
 import pytest
 
 from arty_engine import recipes, store
-from arty_engine.store import engine_manifest, parse_name, write_manifest
+from arty_engine.store import MANIFEST_SUFFIX, engine_manifest, parse_name, write_manifest
 from engine_harness import RunningEngine, error_of, http_json
 
 SOURCE = "qwen3:14b"
@@ -47,6 +47,11 @@ def test_a_second_copy_is_refused_while_the_first_one_writes(engine, monkeypatch
         first.join(TIMEOUT_SECONDS)
     assert status == 409 and "copy when it is done" in answer["error"]
     assert "copied:latest" in [model["name"] for model in http_json(f"{engine.url}/api/tags")["models"]]
+
+
+def test_the_longest_tag_a_folder_can_hold_is_written(tmp_path):
+    name = parse_name("copied:" + "t" * (255 - len(MANIFEST_SUFFIX)))
+    assert write_manifest(tmp_path, name, engine_manifest([])).is_file()
 
 
 def test_two_writers_of_one_manifest_never_share_a_partial_file(tmp_path, monkeypatch):

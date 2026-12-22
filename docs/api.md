@@ -229,7 +229,8 @@ a disk; a copy otherwise, refused with 507 when it would leave less than `pull_k
 Every model, projector and adapter blob must be a GGUF file, or the create answers 400 and an existing model of that
 name stays as it was. `quantize` answers 501, a path on the engine's machine as `from` answers 400, and remote and
 internal names answer 409. A create runs only while no pull runs. A loaded model of the same name is unloaded so the next request uses
-the new one. `/api/copy` (`source`, `destination`) writes a second manifest for the same blobs.
+the new one. `/api/copy` (`source`, `destination`) writes a second manifest for the same blobs. It answers 409 while a
+pull, create or delete is running.
 
 Note: a template given to `/api/create` is stored and shown, but the runtime renders chats with the template inside
 the model file, as it does for pulled models.
