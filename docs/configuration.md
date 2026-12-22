@@ -117,7 +117,8 @@ When a model, or some of its layers, runs on the processor, the engine picks the
 processor once at start: the cores it may use, which of them are performance and which efficiency cores, the sockets,
 and whether AVX2, AVX-512 and AMX are there. A container or service held to some cores or to a CPU quota counts only
 those. On Linux it reads `/proc/cpuinfo`, `/sys/devices/system/cpu`, the process affinity and the cgroup quota
-(versions 1 and 2); on Windows and macOS it asks the system. A processor that cannot be read is `null` in the state,
+(versions 1 and 2); on Windows and macOS it asks the system. Where Linux names kinds of cores, only the cores it lists as
+performance cores count as such. A processor that cannot be read is `null` in the state,
 and the runtime's own defaults stay.
 
 | Setting in `model_settings` | Without it | Runtime argument |

@@ -219,3 +219,25 @@ def test_the_loaded_processor_library_is_named(text, name):
 ])
 def test_only_releases_this_engine_pins_count_as_known(folder, pinned):
     assert runs_a_pinned_release(f"/srv/{folder}/arty-runtime-server") is pinned
+
+
+def kinds_of_cores(root, **kinds):
+    for kind, cpus in kinds.items():
+        write(root / f"sys/devices/{kind}/cpus", cpus)
+    return root
+
+
+THREE_KINDS = paired(6) + single(8, start=12) + single(2, start=20)
+
+
+@pytest.mark.parametrize("kinds, counts, threads, mask", [
+    ({"cpu_core": "0-11", "cpu_atom": "12-19", "cpu_lowpower": "20-21"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({"cpu_core": "0-11", "cpu_lowpower": "12-21"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({"cpu_core": "0-11", "cpu_unheardof": "12-21"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({"cpu_core": "0-11", "cpu_atom": "12-19"}, (6, 10, 22, 1), (5, 16), "fff"),
+    ({}, (16, 0, 22, 1), (15, 16), ""),
+], ids=["three-kinds", "no-atom-list", "a-kind-nobody-knows", "cores-in-no-list", "no-kinds"])
+def test_only_the_performance_kind_counts_as_fast(tmp_path, kinds, counts, threads, mask):
+    found = read_linux(kinds_of_cores(linux_machine(tmp_path, THREE_KINDS), **kinds), range(22))
+    assert counted(found) == counts and chosen(found) == threads
+    assert choose_threads(found).binding_arguments == (["-C", mask, "-Cb", "3fffff"] if mask else [])

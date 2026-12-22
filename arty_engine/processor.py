@@ -23,7 +23,7 @@ CPUINFO_FLAGS = {AVX2: "avx2", AVX512: "avx512f", AMX: "amx_tile"}
 CPUINFO = "proc/cpuinfo"
 CPU_TOPOLOGY = "sys/devices/system/cpu/cpu{number}/topology"
 PERFORMANCE_CPUS = "sys/devices/cpu_core/cpus"
-EFFICIENCY_CPUS = "sys/devices/cpu_atom/cpus"
+KINDS_OF_CORES = "sys/devices/cpu_*/cpus"
 RELATION_CORE, RELATION_PACKAGE, RELATION_ALL = 0, 3, 0xFFFF
 RECORD_HEADER = struct.Struct("<II")
 CORE_RECORD = struct.Struct("<BB20xH")
@@ -163,6 +163,12 @@ def grouped_cores(places: dict, slow: frozenset) -> tuple:
     return tuple(Core(tuple(sorted(cpus)), socket, fast=cpus[0] not in slow) for (_, socket), cpus in members.items())
 
 
+def slow_cpus(root: Path, cpus) -> frozenset:
+    if not any(text_of(path) for path in root.glob(KINDS_OF_CORES)):
+        return frozenset()
+    return frozenset(cpus) - cpu_numbers(text_of(root / PERFORMANCE_CPUS))
+
+
 def sysfs_places(root: Path, allowed: list) -> dict:
     places = {}
     for cpu in allowed:
@@ -185,9 +191,7 @@ def linux_processor(root: Path = Path("/"), allowed=None, cgroup: Path = CGROUP_
     allowed = sorted(os.sched_getaffinity(0) if allowed is None else allowed)
     blocks = cpuinfo_blocks(text_of(root / CPUINFO))
     places = sysfs_places(root, allowed) or cpuinfo_places(blocks, allowed)
-    performance, efficiency = text_of(root / PERFORMANCE_CPUS), text_of(root / EFFICIENCY_CPUS)
-    slow = cpu_numbers(efficiency) if performance and efficiency else frozenset()
-    cores = grouped_cores(places, slow)
+    cores = grouped_cores(places, slow_cpus(root, places))
     return Processor(LINUX, cores, len(places), len({core.socket for core in cores}), cgroup_cpu_limit(cgroup, listing),
                      cpuinfo_instruction_sets(blocks))
 
