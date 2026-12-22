@@ -8,7 +8,8 @@ from pathlib import Path
 from . import gpu, pull, remote
 from .autoctx import VISION_BUFFER_MB, gpu_usable_mb, kv_shape, usable_ram_mb
 from .backend import CPU, CUDA, Machine
-from .formats import CARD, FITS, PROCESSOR, Hardware, Offer, alternatives, described, format_token, recommend
+from .formats import (CARD, FITS, FORMAT_TOKEN, PROCESSOR, Hardware, Offer, alternatives, described, format_token,
+                      recommend)
 from .gguf import GgufError
 from .model_settings import context_size, run_settings
 from .runtime import runs_a_pinned_release
@@ -22,6 +23,8 @@ HELPER_SHARE_OF_WEIGHTS = 0.5
 MOST_BITS_PER_WEIGHT = 32.0
 REFERENCE_FEWEST_BITS = 4.0
 MOST_FILE_BYTES = 1024 ** 4
+NAME_SEPARATORS = re.compile(r"[-._]+")
+FULL_PRECISION_WORD = re.compile(r"(?<![a-z0-9])fp(?:16|32)(?![a-z0-9])")
 CUDA_BUILD = re.compile(r"cuda-(\d+)\.(\d+)")
 FIRST_CUDA_WITH_FP4 = (12, 8)
 NATIVE_FP4_COMPUTE_MAJOR = 12
@@ -117,6 +120,12 @@ def split_offer(stem: str, entries: list) -> Offer:
                  problem=f"split into {expected} files{missing}, which the engine can't pull yet")
 
 
+def seeming_split_mb(entries: list) -> int:
+    expected = int(SPLIT_PART.search(entries[0]["rfilename"]).group(2))
+    sizes = [size for size in map(listed_size, entries) if size is not None]
+    return sum(sizes) * expected // len(sizes) // MIB if sizes else 0
+
+
 def offers_in(siblings: list, repo_name: str) -> tuple[list, int]:
     ggufs = [entry for entry in siblings if entry.get("rfilename", "").lower().endswith(".gguf")]
     projectors = [entry for entry in ggufs if "mmproj" in entry["rfilename"].lower()]
@@ -129,11 +138,36 @@ def offers_in(siblings: list, repo_name: str) -> tuple[list, int]:
         else:
             offers.append(single_offer(siblings, entry, repo_name))
     offers += [split_offer(stem, entries) for stem, entries in split.items()]
-    return marked_helpers(offers), projector_mb(siblings, projectors)
+    split_mb = {stem: seeming_split_mb(entries) for stem, entries in split.items()}
+    return marked_helpers(offers, split_mb), projector_mb(siblings, projectors)
 
 
 def weights_of(offer: Offer, fewest_bits: float = 0.0) -> float:
     return offer.size_mb / max(offer.known.bits if offer.known else MOST_BITS_PER_WEIGHT, fewest_bits)
+
+
+def model_name_of(file: str) -> str:
+    name = file.rsplit("/", 1)[-1].lower().removesuffix(".gguf")
+    without_format = FULL_PRECISION_WORD.sub("", FORMAT_TOKEN.sub("", name))
+    return NAME_SEPARATORS.sub("-", without_format).strip("-")
+
+
+def unjudged_main(offers: list, split_mb: dict, some_names_are_plain: bool) -> Offer | None:
+    def seeming_mb(offer):
+        return split_mb.get(offer.file, offer.size_mb or 0)
+
+    largest_judged = max((offer.size_mb for offer in offers if offer.known and offer.size_mb is not None), default=0)
+    unjudged = [offer for offer in offers if (offer.known is None or offer.size_mb is None) and seeming_mb(offer) > largest_judged
+                and not (some_names_are_plain and HELPER_NAME.search(offer.file))]
+    return max(unjudged, key=seeming_mb, default=None)
+
+
+def doubt_reason(offer: Offer, main: Offer | None) -> str:
+    if main is None or offer.problem or offer.known is None or model_name_of(offer.file) == model_name_of(main.file):
+        return ""
+    lack = "has a format the engine does not know" if main.known is None else "misses a part or a size"
+    return (f"{main.file} looks like the model and {lack}, and this file is not named like it, so the engine can't tell "
+            "whether this is a helper file")
 
 
 def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool) -> str:
@@ -145,12 +179,13 @@ def helper_reason(offer: Offer, most_weights: float, some_names_are_plain: bool)
     return ""
 
 
-def marked_helpers(offers: list) -> list:
+def marked_helpers(offers: list, split_mb: dict) -> list:
     most_weights = max((weights_of(offer, REFERENCE_FEWEST_BITS) for offer in offers if offer.size_mb is not None), default=0)
     some_names_are_plain = any(not HELPER_NAME.search(offer.file) for offer in offers)
+    main = unjudged_main(offers, split_mb, some_names_are_plain)
     marked = []
     for offer in offers:
-        reason = helper_reason(offer, most_weights, some_names_are_plain)
+        reason = helper_reason(offer, most_weights, some_names_are_plain) or doubt_reason(offer, main)
         marked.append(replace(offer, problem=reason, helper=True) if reason else offer)
     return marked
 

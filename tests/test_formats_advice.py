@@ -281,6 +281,31 @@ def test_a_bad_size_drops_that_entry_only(engine_for, size, bad):
         assert by_file(answer)[bad]["size_mb"] is None and not by_file(answer)[bad]["recommendable"]
 
 
+@pytest.mark.parametrize("main, lack", [
+    ([sibling("model.gguf", 5000)], "does not know"),
+    ([sibling("model-Q4_K_XL.gguf", 5000)], "does not know"),
+    ([sibling("model-Q8_0-00001-of-00002.gguf", 5000)], "misses a part"),
+    ([sibling("model-Q8_0-00002-of-00003.gguf", 700)], "misses a part"),
+])
+def test_no_helper_stands_in_for_a_main_file_that_can_not_be_judged(engine_for, main, lack):
+    answer = advice(engine_for([*main, sibling("tiny-Q8_0.gguf", 900)]))
+    assert answer["recommended"] is None and "each one says why" in answer["why"]
+    reason = by_file(answer)["tiny-Q8_0.gguf"]["not_recommended_because"]
+    assert "looks like the model" in reason and lack in reason
+
+
+@pytest.mark.parametrize("main", [sibling("model.gguf", 9000), sibling("model-F16-00001-of-00002.gguf", 8000)])
+def test_a_quant_named_like_a_main_file_that_can_not_be_judged_is_still_recommended(engine_for, main):
+    answer = advice(engine_for([main, sibling("Model.Q4_K_M.gguf", 4700)]))
+    assert answer["recommended"]["file"] == "Model.Q4_K_M.gguf"
+
+
+@pytest.mark.parametrize("word", ["fp16", "FP32"])
+def test_a_full_precision_word_is_not_part_of_the_models_name(engine_for, word):
+    answer = advice(engine_for([sibling(f"model-{word}.gguf", 16000), sibling("model-Q8_0.gguf", 8100)]))
+    assert answer["recommended"]["file"] == "model-Q8_0.gguf"
+
+
 @pytest.fixture
 def card_room(monkeypatch):
     monkeypatch.setattr(advisor, "gpu_usable_mb", lambda reading, main: 10000)
