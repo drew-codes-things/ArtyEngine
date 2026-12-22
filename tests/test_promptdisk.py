@@ -11,7 +11,7 @@ from arty_engine import promptdisk, server
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.promptdisk import FILE_PREFIX, MOST_FILES
-from arty_engine.runner import FOREVER, RunnerPool, launch_fingerprint
+from arty_engine.runner import FOREVER, RUNTIME_VARIABLE_PREFIX, RunnerPool, launch_fingerprint
 from arty_engine.server import Engine
 from arty_engine.store import ModelStore
 from arty_engine.translate import RequestError
@@ -107,6 +107,7 @@ def everything_sent(machine: Machine) -> str:
                        if request["path"] != "/v1/chat/completions"])
 
 
+QUIET_SECONDS = promptdisk.QUIET_SECONDS
 PRIVATE = "Alice lives in the blue house"
 
 
@@ -267,6 +268,16 @@ def test_the_fingerprint_follows_the_model_file_the_template_and_the_backend(mac
     second = launch_fingerprint(engine.pool.config, plan, "cuda")
     os.utime(plan.model.model_path, ns=(0, 0))
     assert len({first, second, launch_fingerprint(engine.pool.config, plan, "cuda")}) == 3
+
+
+def test_the_fingerprint_follows_the_environment_the_runtime_reads(machine, monkeypatch):
+    engine = machine.start()
+    plan = engine.pool.plan(engine.store.get(MODEL), None)
+    first = launch_fingerprint(engine.pool.config, plan, "cuda")
+    monkeypatch.setenv("UNRELATED", "1")
+    assert launch_fingerprint(engine.pool.config, plan, "cuda") == first
+    monkeypatch.setenv(f"{RUNTIME_VARIABLE_PREFIX}N_GPU_LAYERS", "3")
+    assert launch_fingerprint(engine.pool.config, plan, "cuda") != first
 
 
 def test_changed_setup_text_is_written_new_and_then_restored(machine):
@@ -447,6 +458,50 @@ def test_a_chat_cannot_reach_the_slot_while_it_is_written(machine):
     asking.join(10)
     saving.join(10)
     assert kept_text(machine) == FIXED and "chat" in machine.runtime.calls
+
+
+def test_a_chat_that_came_and_went_before_the_write_stops_it(machine, monkeypatch):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0])
+    begin = engine.pool.begin_prompt_write
+
+    def begin_after_a_chat(runner, work):
+        ask(engine, PRIVATE, mark=None)
+        return begin(runner, work)
+    monkeypatch.setattr(engine.pool, "begin_prompt_write", begin_after_a_chat)
+    engine.pool.prompts.tick()
+    assert "save" not in machine.runtime.calls and machine.files() == []
+
+
+def test_a_request_that_takes_the_loaded_model_waits_for_the_write_too(machine):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0])
+    held = Held(machine.runtime.save)
+    machine.runtime.overrides["save"] = held
+    saving = in_background(engine.pool.prompts.tick)
+    assert held.reached.wait(10)
+    borrowed = []
+    borrowing = in_background(lambda: borrowed.append(engine.pool.borrow(MODEL)))
+    time.sleep(0.3)
+    assert borrowed == []
+    held.go_on.set()
+    borrowing.join(10)
+    saving.join(10)
+    assert borrowed == engine.pool.loaded() and len(machine.files()) == 2
+    engine.pool.give_back(borrowed[0])
+
+
+def test_nothing_is_read_or_saved_until_the_model_was_quiet_for_a_minute(machine, monkeypatch):
+    monkeypatch.setattr(promptdisk, "QUIET_SECONDS", QUIET_SECONDS)
+    engine = machine.start()
+    ask(engine, QUESTIONS[0])
+    runner = engine.pool.loaded()[0]
+    runner.last_used -= 55
+    engine.pool.prompts.tick()
+    assert machine.runtime.calls == ["launch", "chat"]
+    runner.last_used -= 10
+    engine.pool.prompts.tick()
+    assert len(machine.files()) == 2
 
 
 def test_a_request_does_not_wait_for_the_check_of_the_written_file(machine, monkeypatch):
