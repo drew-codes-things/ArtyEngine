@@ -4,8 +4,8 @@ ArtyEngine's AMD support has **never run on a real AMD card**. `tools/amd-check.
 machine that has one (a rented cloud machine is fine). It starts from a fresh copy of this repository, puts the
 runtime, the models, AMD's packages and pip's and Mesa's caches in a temporary folder under `$TMPDIR` (`/var/tmp` when
 that is not set, since `/tmp` is often in memory), and removes it at the end. With `--engine-url` the three models
-are pulled into that engine's own store and stay there. It writes `amd-check-report.txt` with a PASS or FAIL line per
-step, an overall result and the versions it found.
+are pulled into that engine's own store and stay there. It writes `amd-check-report.txt` with a PASS, PARTLY or FAIL line
+per step, an overall result and the versions it found, and replaces it after every step.
 
 The report's `machine:` line says which kind of machine it was: ordinary Linux with the amdgpu driver, or an AMD card
 reached from Linux inside Windows (WSL2). For a rented container see [tools/amd-rented.md](../tools/amd-rented.md).
@@ -37,7 +37,8 @@ has `/dev/dxg`, whatever its card, so the check takes the ROCm build only when `
 stops otherwise. Vulkan is not expected to work there and is never picked by itself.
 
 - ROCm 7.1 or newer in the image, with `rocminfo`; an older version stops the check before any download.
-- AMD's ROCm 10.0.0 packages are always installed, since an image's ROCm 7 can have libraries of the same names. Pass
+- AMD's ROCm 10.0.0 packages are installed, since an image's ROCm 7 can have libraries of the same names. They are skipped
+  when the folders in `LD_LIBRARY_PATH` hold all of them, because those folders come first and would win anyway. Pass
   `--no-rocm-wheels` to try the image's own.
 - The folders the machine put in `LD_LIBRARY_PATH` stay first; the check and the engine add theirs behind them. The
   `libraries` step names the folders the ROCm libraries were really loaded from. If the image lists its own ROCm folder
@@ -78,7 +79,8 @@ cat amd-check-report.txt
 and the report names it.
 
 The report's `result:` line is `PASS` only when every step ran and passed, the runtime's logs showed layers on the
-card for each model and none for the CPU chat. `FAIL` means a step failed. `INCOMPLETE` means the run was
+card for each model, every layer of it, and none for the CPU chat. `PARTLY` means a model ran with some layers on the card
+and the rest on the CPU, so its speeds are not the card's own. `FAIL` means a step failed. `INCOMPLETE` means the run was
 interrupted, stopped early with `--stop-after`, or could not check the card use (with `--engine-url` the runtime's
 logs are not reachable); its reason is on the same line.
 
@@ -89,6 +91,8 @@ against an engine you started yourself, `--no-rocm-wheels` refuses to install AM
 
 These are off unless you ask for them:
 
+- `--downloads <folder>` keeps the runtime, AMD's packages and the models there instead of removing them, and goes on with
+  what an earlier run left.
 - `--speed` measures the chat model's tokens per second, reading and writing, on the card and on the CPU.
 - `--tune` runs the engine's own [settings tuning](configuration.md#tuning-a-model-for-this-machine) once for the chat
   model, at most 10 minutes, and reports the speeds before and after.
@@ -98,8 +102,12 @@ These are off unless you ask for them:
   `INCOMPLETE`, or `FAIL` when a step had failed before.
 - `--json <file>` also writes the report as JSON, with the measured numbers under `measured`.
 
+A lost connection does not stop the check. Each download is tried up to three times and goes on from where it stopped, with
+a line every 10 seconds; a package of AMD's starts again from its beginning.
+
 Exit codes: 0 no step failed (the `result:` line says whether the run was complete), 1 a step failed, 2 no usable
-AMD GPU was found, 3 stopped by `--max-minutes`, 64 a wrong option, 130 interrupted.
+AMD GPU was found, 3 stopped by `--max-minutes`, 4 a model ran only
+partly on the card, 64 a wrong option, 130 interrupted.
 
 ## The steps
 
@@ -107,6 +115,7 @@ AMD GPU was found, 3 stopped by `--max-minutes`, 64 a wrong option, 130 interrup
 |---|---|---|
 | `tools` | the programs above; for ROCm with AMD's packages, `python3 -m venv` | they are all there |
 | `detect` | `lspci`, `/dev/kfd`, the amdgpu render node, the card's gfx target and `vulkaninfo` | an amdgpu render node is there; the backend is `rocm` with `/dev/kfd` and a target the ROCm build carries code for, else `vulkan`. Inside WSL2: `rocminfo` shows an AMD gfx target the ROCm build carries code for |
+| `download-size` | asks the release listing and Hugging Face for the sizes | (information) |
 | `download` | downloads `arty-runtime-linux-rocm-10.0-x64.zip` or `arty-runtime-linux-vulkan-x64.zip` from ArtyEngine's release `runtime-b12110` | its sha256 equals the digest pinned in `arty_engine/runtime_release.json`; nothing is unpacked or run otherwise. The release listing is a second check: a listing that disagrees fails the step, one that can't be read is noted and the check goes on. While no digest is pinned yet the step fails, unless `--allow-unpinned` is given: then the release listing is the only check, and a listing that can't be read fails the step |
 | `libraries` | `ldd` on the runtime's GPU backend library; for ROCm, installs AMD's `rocm[libraries,device-<gfx target>]==10.0.0` packages (the card's own kernel package, never a default one) into the temporary folder when the system lacks them, and uses both folders they put libraries in | every library it needs loads; the report names the device package installed |
 | `devices` | asks the runtime which devices it sees | it lists a `ROCm0` device, or a `Vulkan0` device that is AMD's (an Intel or other Vulkan device alone fails), so models run on the card; integrated graphics that should be hidden and are still listed fail the step |
@@ -117,15 +126,15 @@ AMD GPU was found, 3 stopped by `--max-minutes`, 64 a wrong option, 130 interrup
 | `chat`, `chat-cpu-only` | asks for the capital of France, on the card and with `num_gpu: 0` | the answer says Paris |
 | `embed` | embeds a sentence | 768 numbers come back |
 | `picture` | sends a generated picture of the text ROCK 42 | the answer holds the words ROCK and 42, whatever the punctuation |
-| `offload-chat`, `offload-embed`, `offload-picture`, `offload-chat-cpu-only` | reads the "offloaded N/M layers to GPU" lines the runtime logged during that step | more than 0 layers on the card for each model; 0 for the CPU chat |
-| `speed-card`, `speed-cpu` (`--speed`) | a prompt of about 1,200 tokens with a reply of up to 128, after one to warm up; three times on the card, once on the CPU | speeds came back; `offload-speed-card` and `offload-speed-cpu` check where the layers were |
-| `tune` (`--tune`) | `/api/tune` for the chat model | the tuning was saved, also when nothing was faster (not started with under two minutes left of `--max-minutes`); `offload-tune` wants layers on the card in every try |
+| `offload-chat`, `offload-embed`, `offload-picture`, `offload-chat-cpu-only` | reads the "offloaded N/M layers to GPU" lines the runtime logged during that step | every layer on the card for each model, 0 for the CPU chat; some layers give PARTLY, with the engine's reason when it logged one |
+| `speed-card`, `speed-cpu` (`--speed`) | a prompt of about 1,200 tokens with a reply of up to 128, after one to warm up; three times on the card, once on the CPU | speeds came back, and the line says how many layers ran on the card and on the CPU; `offload-speed-card` and `offload-speed-cpu` check where the layers were |
+| `tune` (`--tune`) | `/api/tune` for the chat model | the tuning was saved, also when nothing was faster (not started with under two minutes left of `--max-minutes`); `offload-tune` wants every layer on the card in every try |
 | `pull-big`, `big-model` (`--big-model`) | pulls the model and asks for the capital of France | it is bigger than the card's memory and the answer says Paris; `offload-big-model` wants some layers on the card and the rest in normal memory |
 | `loaded` | the engine's `/api/ps` | (information) |
 | `memory` | the free card memory the engine reads now | (information) |
 | `cleanup` | stops the engine and its runtimes, removes the temporary folder | |
 
-The variables `AMD_CHECK_DRM`, `AMD_CHECK_DEV`, `AMD_CHECK_KFD`, `AMD_CHECK_MINUTE_SECONDS` and `AMD_CHECK_RUNTIME_SHA256` exist for the kit's own
+The variables `AMD_CHECK_DRM`, `AMD_CHECK_DEV`, `AMD_CHECK_KFD`, `AMD_CHECK_MINUTE_SECONDS`, `AMD_CHECK_PROGRESS_SECONDS`, `AMD_CHECK_RETRY_SECONDS` and `AMD_CHECK_RUNTIME_SHA256` exist for the kit's own
 tests, which run it against fake folders and a fake runtime; leave them unset on a real run. `AMD_CHECK_RUNTIME_SHA256`
 replaces the pinned digest of the runtime, so with it set the `download` step no longer checks the real archive.
 

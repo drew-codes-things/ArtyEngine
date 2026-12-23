@@ -21,7 +21,7 @@ from fake_machines import BIG_CARD, INTEGRATED_CARD, WSL_LIBRARIES, amd_smi_usag
 
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "amd-check.sh"
-KIT_FILES = [SCRIPT, REPO / "tools" / "amd_check_steps.py", REPO / "docs" / "amd-check.md"]
+KIT_FILES = [SCRIPT, REPO / "tools" / "amd_check_steps.py", REPO / "docs" / "amd-check.md", REPO / "tools" / "amd-rented.md"]
 SCRIPT_TIMEOUT_SECONDS = 120
 EXIT_FAILED, EXIT_NO_AMD, EXIT_TIME_UP, EXIT_PARTLY, EXIT_USAGE = 1, 2, 3, 4, 64
 AMD_PCI = "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [1002:744c]"
@@ -1139,6 +1139,14 @@ def test_rocminfo_outside_the_path_is_found_and_named_in_the_report(rig):
     (rig.bin / "rocminfo").rename(folder / "rocminfo")
     assert rig.run("--stop-after", "detect").returncode == 0
     assert f"rocminfo: {folder}/rocminfo" in rig.report.read_text()
+
+
+def test_the_rented_guide_starts_the_check_detached_and_keeps_its_downloads():
+    guide = (REPO / "tools" / "amd-rented.md").read_text()
+    start = next(line for line in guide.splitlines() if "--max-minutes 30" in line)
+    for part in ("nohup setsid tools/amd-check.sh", "--downloads ../amd-downloads", ">>amd-check.log 2>&1 </dev/null &", "tail -f amd-check.log"):
+        assert part in start
+    assert "git clone --branch <branch>" in guide and "`--stop-after detect` is the cheapest first try" in guide
 
 
 def test_the_tuning_is_not_started_when_too_little_time_is_left(rig):
