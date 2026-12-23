@@ -1,4 +1,5 @@
 import socket
+import time
 
 import pytest
 
@@ -105,12 +106,13 @@ def test_fewer_slots_are_tried_when_the_fitted_ones_do_not_load(tmp_path, free_m
         assert note == f"{tried[-1]} slots of 8192 tokens loaded; {' and '.join(map(str, tried[:-1]))} did not load"
 
 
-def test_the_estimate_follows_the_slots_that_loaded(tmp_path):
+@pytest.mark.parametrize("loads", [2, 1])
+def test_the_estimate_follows_the_slots_that_loaded(tmp_path, loads):
     pool, launcher = auto_engine(tmp_path, 24000)
-    launcher.fail_when = lambda arguments: int(arguments[arguments.index("-np") + 1]) > 2
+    launcher.fail_when = lambda arguments: int(arguments[arguments.index("-np") + 1]) > loads
     runner, _ = pool.acquire(pool.store.get("auto:latest"), None)
     fixed, _ = auto_engine(tmp_path / "fixed", 24000)
-    fixed.config.parallel, fixed.config.default_ctx = 2, 2 * 8192
+    fixed.config.parallel, fixed.config.default_ctx = loads, loads * 8192
     assert runner.estimate_mb == fixed.estimate_mb(fixed.plan(fixed.store.get("auto:latest"), None))
     pool.shutdown()
 
@@ -138,3 +140,46 @@ def test_a_fixed_slot_count_is_never_lowered(tmp_path):
     with pytest.raises(LoadError):
         pool.acquire(pool.store.get("auto:latest"), None)
     assert [slots_asked(process) for process in launcher.launched] == [4]
+
+
+def test_auto_takes_one_slot_for_an_embedding_model(tmp_path):
+    pool, launcher = auto_engine(tmp_path, 24000)
+    runner_slots, argument_slots, _, _, note = loaded_with(pool, launcher, "nomic-embed-text:latest")
+    assert (runner_slots, argument_slots) == (1, 1) and "embedding model" in note
+
+
+def test_the_estimate_counts_the_context_of_every_slot(tmp_path):
+    pool, _ = auto_engine(tmp_path, 24000)
+    plan = pool.plan(pool.store.get("auto:latest"), None)
+    runner, _ = pool.acquire(plan.model, None)
+    cache_of_one_mb = pool.estimate_mb(plan) - pool.config.load_overhead_mb
+    cache_of_four_mb = runner.estimate_mb - pool.config.load_overhead_mb
+    pool.shutdown()
+    assert runner.slots == 4 and cache_of_four_mb >= 3.5 * cache_of_one_mb
+
+
+def expired_runner(pool):
+    runner, _ = pool.acquire(pool.store.get("auto:latest"), None)
+    pool.release(runner, 3600)
+    runner.expires_at = time.monotonic() - 1
+    return runner
+
+
+def test_a_model_requests_wait_for_does_not_expire(tmp_path):
+    pool, _ = auto_engine(tmp_path, 24000)
+    runner = expired_runner(pool)
+    pool.queued = lambda name: name == "auto:latest"
+    pool.reap_once()
+    assert pool.loaded() == [runner]
+    pool.queued = lambda name: False
+    pool.reap_once()
+    assert pool.loaded() == []
+
+
+def test_a_model_asked_to_unload_goes_though_requests_wait_for_it(tmp_path):
+    pool, _ = auto_engine(tmp_path, 24000)
+    runner = expired_runner(pool)
+    pool.queued = lambda name: True
+    runner.unload_requested = True
+    pool.reap_once()
+    assert pool.loaded() == []

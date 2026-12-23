@@ -34,7 +34,7 @@ class FakeRunnerServer:
                 self.wfile.flush()
                 self.close_connection = True
 
-            def _send_live_stream(self, events):
+            def _send_live_stream(self, events, ending: str):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
@@ -42,7 +42,7 @@ class FakeRunnerServer:
                 self.close_connection = True
                 try:
                     for event in events:
-                        self.wfile.write(f"{event}\n\n".encode())
+                        self.wfile.write(f"{event}{ending}".encode())
                         self.wfile.flush()
                 except OSError:
                     pass
@@ -85,7 +85,7 @@ class FakeRunnerServer:
                 elif "cut_sse" in reply:
                     self._send_cut_stream("".join(f"{event}\n\n" for event in reply["cut_sse"]).encode())
                 elif "live_sse" in reply:
-                    self._send_live_stream(reply["live_sse"])
+                    self._send_live_stream(reply["live_sse"], reply.get("ending", "\n\n"))
                 elif "raw_sse" in reply:
                     self._send_cut_stream(reply["raw_sse"].encode())
                 elif "error" in reply:

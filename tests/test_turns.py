@@ -6,13 +6,18 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import pytest
 
 from arty_engine.config import Config
+from arty_engine.runner import RunnerGone
+from arty_engine.store import parse_name
+from arty_engine.translate import StreamTranslator
 from arty_engine.turns import RETRY_AFTER_SECONDS, STARTS_AHEAD_OF_A_SWAP, Turn, TurnQueue, TurnRefused
 from engine_harness import RunningEngine, error_of, http_json
+from fake_store import EMBED, add_model
 
 MAIN = "qwen3:14b"
 OTHER = "untemplated:latest"
@@ -25,6 +30,7 @@ class Runtime:
     def __init__(self):
         self.order = []
         self.gates = {}
+        self.scripts = {}
         self.ending = threading.Event()
 
     def gate(self, text: str) -> threading.Event:
@@ -33,6 +39,8 @@ class Runtime:
     def chat(self, body: dict) -> dict:
         text = body["messages"][-1]["content"]
         self.order.append(text)
+        if text in self.scripts:
+            return {"live_sse": self.scripted(text)}
         if body.get("stream"):
             return {"live_sse": self.events(text)}
         if text.startswith(HELD):
@@ -49,8 +57,26 @@ class Runtime:
         yield data_line({"choices": [{"delta": {}, "finish_reason": "stop"}]})
         yield "data: [DONE]"
 
+    def scripted(self, text: str):
+        before, after = self.scripts[text]
+        yield from before
+        self.gate(text).wait(WAIT_SECONDS)
+        yield from after
+
+    def lines_as_written(self, body: dict) -> dict:
+        self.order.append(body["input"])
+        return {"live_sse": self.scripted(body["input"]), "ending": "\n"}
+
+    def embedding(self, body: dict) -> dict:
+        text = body.get("query") or "".join(body["input"])
+        self.order.append(text)
+        self.gate(text).wait(WAIT_SECONDS)
+        return {"json": {"data": [{"index": 0, "embedding": [0.5]}]}}
+
     def completion(self, body: dict) -> dict:
         self.order.append(body["prompt"])
+        if body["prompt"] in self.scripts:
+            return {"live_sse": self.scripted(body["prompt"])}
         if body.get("stream"):
             return {"live_sse": self.completion_events(body["prompt"])}
         self.gate(body["prompt"]).wait(WAIT_SECONDS)
@@ -70,7 +96,8 @@ class Runtime:
 
     @property
     def replies(self) -> dict:
-        return {"/v1/chat/completions": self.chat, "/completion": self.completion}
+        return {"/v1/chat/completions": self.chat, "/completion": self.completion, "/infill": self.completion,
+                "/v1/responses": self.lines_as_written, "/v1/embeddings": self.embedding, "/v1/rerank": self.embedding}
 
 
 def data_line(event: dict) -> str:
@@ -636,3 +663,165 @@ def kind_reads_of_one_pass(count: int) -> int:
 
 def test_the_work_of_one_pass_grows_in_step_with_the_requests_waiting():
     assert kind_reads_of_one_pass(160) <= 5 * kind_reads_of_one_pass(40)
+
+
+def test_a_waiting_request_starts_when_a_slot_appears_though_no_request_comes_or_goes():
+    pool = OneSlotPool()
+    queue = TurnQueue(pool, limit=10, promote_after=600, stop_background=False)
+    queue.enter(Turn(), MAIN)
+    order = []
+    thread = entering(queue, Turn(), order)
+    pool.slots = 2
+    thread.join(WAIT_SECONDS)
+    assert len(order) == 1
+
+
+def test_a_model_that_is_gone_when_the_turn_comes_is_not_answered(start):
+    engine, runtime = start()
+    first = hold(engine, runtime)
+    second = queue_up(engine, "second")
+    parse_name(MAIN).manifest_path(Path(engine.config.model_roots[0])).unlink()
+    runtime.gate("held first").set()
+    assert first.done().error is None
+    assert second.done().error[0] == 404
+    assert runtime.order == ["held first"]
+    assert_nothing_is_left(engine)
+
+
+def test_a_request_asked_again_on_a_fresh_runner_keeps_its_slot(start):
+    engine, _ = start()
+    turn, others, kept = Turn(), [], []
+
+    def work(runner, load_seconds):
+        kept.append(turn in engine.engine.turns.running)
+        if len(kept) == 1:
+            others.append(queue_up(engine, "other"))
+            runner.process.returncode = -6
+            raise RunnerGone("the runner died")
+        assert waiting(engine) == 1
+
+    engine.engine.with_runner(engine.engine.model(MAIN), {}, None, work, turn=turn)
+    assert kept == [True, True]
+    assert others[0].answer["message"]["content"] == "echo other"
+    assert_nothing_is_left(engine)
+
+
+def test_filling_in_the_middle_waits_for_a_slot(start):
+    engine, runtime = start()
+    first = hold(engine, runtime)
+    fill_in = queue_up(engine, "fill", path="/infill", prompt="fill")
+    runtime.gate("fill").set()
+    time.sleep(0.3)
+    assert runtime.order == ["held first"]
+    runtime.gate("held first").set()
+    first.done()
+    assert fill_in.answer["content"] == "done"
+
+
+def test_a_background_request_that_moved_up_is_not_stopped():
+    now = [0.0]
+    queue = full_queue(Turn(), 10, [], stop_background=True)
+    queue.clock = lambda: now[0]
+    promoted = background_turn()
+    queue.enter(promoted, MAIN)
+    now[0] = 600
+    queue.leave(queue.running[0])
+    assert queue.running == [promoted]
+    queue.enter(Turn("voice"), MAIN)
+    assert not promoted.stoppable and not promoted.stopped
+
+
+def test_each_urgent_request_stops_one_background_answer_the_newest_first():
+    background = [background_turn() for _ in range(3)]
+    queue = full_queue(background[0], 10, [], stop_background=True)
+    queue.pool.slots = 3
+    for turn in background[1:]:
+        queue.enter(turn, MAIN)
+    for stopped in ([False, False, True], [False, True, True]):
+        queue.enter(Turn("voice"), MAIN)
+        queue.review()
+        assert [turn.stopped for turn in background] == stopped
+
+
+def test_an_urgent_request_that_finds_a_slot_stops_nothing():
+    background = background_turn()
+    queue = full_queue(background, 10, [], stop_background=True)
+    queue.pool.slots = 2
+    queue.enter(Turn("voice"), MAIN)
+    assert not background.stopped
+
+
+def test_only_the_model_that_must_make_way_loses_its_background_answers():
+    here, elsewhere = background_turn(), background_turn()
+    queue = full_queue(here, 10, [], stop_background=True)
+    queue.enter(elsewhere, "a third model")
+    queue.enter(Turn("voice"), OTHER)
+    assert not here.stopped and not elsewhere.stopped
+    queue.pool.awaited = (MAIN,)
+    queue.review()
+    assert here.stopped and not elsewhere.stopped
+
+
+@pytest.mark.parametrize("path, fields", [("/api/embed", {"input": "held text"}), ("/api/embeddings", {"prompt": "held text"}),
+                                          ("/v1/embeddings", {"input": "held text"}),
+                                          ("/v1/rerank", {"query": "held text", "documents": ["a"]})])
+def test_embeddings_and_reranking_are_never_stopped(start, path, fields):
+    engine, runtime = start(stop_background_for_urgent=True)
+    add_model(Path(engine.config.model_roots[0]), "ranker", "latest", {**EMBED, "nomic-bert.pooling_type": 4}, {"blk.0.w": (10, 10)})
+    model = "ranker" if "rerank" in path else "nomic-embed-text"
+    background = hold(engine, runtime, "held text", "background", model=model, path=path, **fields)
+    voice = queue_up(engine, "voice", "voice", model=model, path=path, **{**fields, next(iter(fields)): "voice"})
+    time.sleep(0.3)
+    assert [turn.stopped for turn in engine.engine.turns.running] == [False]
+    runtime.release_all()
+    runtime.gate("voice").set()
+    assert background.done().error is None and voice.done().error is None
+
+
+CHAT_END = [data_line({"choices": [{"delta": {}, "finish_reason": "stop"}]}), data_line({"choices": [], "usage": {"completion_tokens": 1}}),
+            "data: [DONE]"]
+
+
+def stopped_after_its_last_piece(start, script: tuple, **asked) -> Call:
+    engine, runtime = start(stop_background_for_urgent=True)
+    runtime.scripts["scripted"] = script
+    background = hold(engine, runtime, "scripted", "background", stream=True, **asked)
+    voice = Call(engine, "voice", "voice")
+    until(lambda: any(turn.stopped for turn in engine.engine.turns.running), "the background answer was not stopped")
+    runtime.gate("scripted").set()
+    assert voice.done().error is None
+    assert_nothing_is_left(engine)
+    return background.done()
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/v1/chat/completions"])
+def test_an_answer_that_ends_as_it_is_stopped_keeps_its_own_ending(start, path):
+    background = stopped_after_its_last_piece(start, ([data_line({"choices": [{"delta": {"content": "all"}}]})], CHAT_END), path=path)
+    assert "preempted" not in background.result
+    if path == "/api/chat":
+        assert background.lines[-1]["done_reason"] == "stop"
+    else:
+        assert '"finish_reason": "stop"' in background.result and background.result.rstrip().endswith("data: [DONE]")
+
+
+def test_a_passed_through_answer_that_ends_as_it_is_stopped_keeps_its_own_ending(start):
+    script = ([data_line({"content": "all"})], [data_line({"content": "", "stop": True})])
+    background = stopped_after_its_last_piece(start, script, path="/completion", prompt="scripted")
+    assert "preempted" not in background.result and '"stop": true' in background.result
+
+
+def test_a_passed_through_answer_is_stopped_between_two_events_not_inside_one(start):
+    event = ["event: delta", data_line({"type": "delta", "text": "a"}), ""]
+    script = (event[:1], event[1:] + event * 3)
+    background = stopped_after_its_last_piece(start, script, path="/v1/responses", input="scripted")
+    delivered, _, rest = background.result.partition("event: error\n")
+    assert delivered == "\n".join(event) + "\n" and "preempted" in rest
+
+
+def test_a_tool_call_cut_short_by_a_stop_is_not_delivered():
+    translator = StreamTranslator(MAIN, 0.0, time.monotonic())
+    begun = {"index": 0, "id": "call_1", "function": {"name": "delete_file", "arguments": '{"path": "/a'}}
+    assert not [chunk for chunk in translator.feed({"choices": [{"delta": {"tool_calls": [begun]}}]}) if chunk["message"].get("tool_calls")]
+    translator.stop_early()
+    chunks = translator.finish_chunks()
+    assert "delete_file" not in json.dumps(chunks) and chunks[-1]["done_reason"] == "preempted"
