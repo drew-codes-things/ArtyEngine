@@ -302,3 +302,13 @@ def test_an_installed_mixture_of_experts_is_sized_from_its_file(tmp_path, monkey
     answer = ask(engine)
     assert names_in(answer) == ["scout"] and answer["suggested"]["parameters"] == 109_000_000_000
     assert answer["suggested"]["size_mb"] == 40000 and not answer["suggested"]["size_unknown"]
+
+
+def test_a_restricted_model_says_so_before_it_is_installed(tmp_path, monkeypatch, catalogue, ask):
+    sources = {"plain": "hf.co/acme/Qwen3-14B-GGUF:Q4_K_M", "marked": "hf.co/acme/Qwen3-8B-Wild-GGUF:Q4_K_M",
+               "wild-one": "hf.co/acme/Qwen3-4B-GGUF:Q4_K_M", "unsized": "hf.co/acme/Qwen3-Wild-A3B-GGUF:Q4_K_M",
+               "allowed": "hf.co/acme/Qwen3-1.7B-Wild-GGUF:Q4_K_M"}
+    engine = big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources), restricted_words=["wild"])
+    engine.names.record_restricted("allowed:latest", False)
+    shown = {entry["model"].removesuffix(":latest"): entry.get("restricted") for entry in ask(engine)["models"]}
+    assert shown == {"plain": None, "marked": True, "wild-one": True, "unsized": True, "allowed": None}

@@ -211,16 +211,18 @@ def listed_candidate(engine, name: str, source: str, asked: int | None) -> Candi
     if known is None or not (size or is_sparse):
         return None
     context = asked or int(engine.config.default_ctx)
+    naming = {"restricted": True} if engine.is_listed_name_restricted(name, source) else {}
     if is_sparse and not (size and active_billions):
         return Candidate(name=name, parameters=0, weights_mb=0, read_mb=0, beside_mb=0, context=context, sparse=True,
-                         installed=False, loss=ranked_loss(known), model_words=model_words(source, quant), size_unknown=True)
+                         installed=False, naming=naming, loss=ranked_loss(known), model_words=model_words(source, quant),
+                         size_unknown=True)
     parameters = int(float(size[:-1]) * UNIT[size[-1]])
     read_parameters = min(parameters, int(float(active_billions) * BILLION)) if active_billions else parameters
     read_mb = int(read_parameters * known.bits / 8) // gpu.MIB
     return Candidate(name=name, parameters=parameters, weights_mb=int(parameters * known.bits / 8) // gpu.MIB, read_mb=read_mb,
                      beside_mb=typical_cache_mb(engine, context), context=context, sparse=read_parameters < parameters,
-                     kept_on_card_mb=read_mb, installed=False, estimated=True, loss=ranked_loss(known),
-                     model_words=model_words(source, quant))
+                     kept_on_card_mb=read_mb, installed=False, estimated=True, naming=naming,
+                     loss=ranked_loss(known), model_words=model_words(source, quant))
 
 
 def installed_candidates(engine, asked: int | None, report: dict, kind: str) -> tuple[list, list]:

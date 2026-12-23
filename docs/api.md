@@ -211,7 +211,8 @@ loaded or changed.
 The answer holds `suggested` (`null` when nothing fits), `why`, `models` (all that fit, best first), `left_out` (the others,
 each with `why`), `usable_mb`, `weak_machine`, `device`, `device_kind`, `backend`, `advice` and `notes`. Each model has
 `installed`, `pull` (the name for `/api/pull`), `size_mb`, `read_per_token_mb`, `memory_needed_mb`, `fits`, `sparse`,
-`size_unknown`, `checks`, `measured_tokens_per_second`, `estimated` and `why`.
+`size_unknown`, `checks`, `measured_tokens_per_second`, `estimated` and `why`;
+a restricted one also has `"restricted": true`, installed or not.
 
 - A model must fit with its context, after the same safety margin and `load_overhead_mb` a load leaves. A sparse model (a
   mixture of experts) may keep its experts in RAM; a dense one must fit wholly. An integrated chip is given half of the
