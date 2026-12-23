@@ -7,6 +7,7 @@ import secrets
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from functools import cached_property
 from pathlib import Path
 from typing import BinaryIO
 
@@ -341,12 +342,7 @@ class ModelStore:
         return sorted(listed, key=lambda model: model.modified_at, reverse=True)
 
     def template_donor(self, model: Model) -> Model | None:
-        if model.gguf.chat_template or not model.template_digest:
-            return None
-        for other in self.models():
-            if other.template_digest == model.template_digest and other.gguf.chat_template:
-                return other
-        return None
+        return TemplateDonors(self).donor_for(model)
 
     def projector_info(self, model: Model) -> GgufInfo | None:
         if not model.projector_path:
@@ -401,6 +397,24 @@ class ModelStore:
         while folder != stop and folder.is_dir() and not any(folder.iterdir()):
             folder.rmdir()
             folder = folder.parent
+
+
+class TemplateDonors:
+    def __init__(self, store: ModelStore):
+        self.store = store
+
+    @cached_property
+    def _by_digest(self) -> dict[str, Model]:
+        donors = {}
+        for model in self.store.models():
+            if model.gguf.chat_template:
+                donors.setdefault(model.template_digest, model)
+        return donors
+
+    def donor_for(self, model: Model) -> Model | None:
+        if model.gguf.chat_template or not model.template_digest:
+            return None
+        return self._by_digest.get(model.template_digest)
 
 
 def named_digests(root: Path) -> set[str]:

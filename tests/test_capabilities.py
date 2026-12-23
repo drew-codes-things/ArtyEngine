@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from arty_engine import store as store_module
 from arty_engine.capabilities import capability_record
 from arty_engine.config import Config, load_config
 from arty_engine.store import ModelStore
@@ -9,6 +10,7 @@ from engine_harness import http_json
 from every_model_type import (EXPECTED_RECORDS, PICTURE_PROJECTOR, PLAIN, PLAIN_TEMPLATE, TENSORS, add_every_type,
                               engine_with_every_type)
 from fake_store import GO_TEMPLATE, QWEN3, add_model
+from gguf_writer import write_gguf
 
 
 @pytest.fixture(scope="module")
@@ -93,6 +95,29 @@ def test_the_lists_and_the_status_show_the_record(checking):
     for loaded in (http_json(f"{checking.url}/api/ps")["models"], http_json(f"{checking.url}/api/status")["loaded"]):
         assert {entry["name"]: entry["capability_record"] for entry in loaded}["thinker:1"] == expected
     assert http_json(f"{checking.url}/api/show", {"model": "thinker:1"})["capability_record"] == expected
+
+
+def test_a_listing_looks_for_lent_templates_once(tmp_path, monkeypatch):
+    own = tmp_path / "own"
+    for number in range(5):
+        add_model(own, f"borrower{number}", "1", {**QWEN3, "tokenizer.chat_template": ""}, TENSORS, template=GO_TEMPLATE)
+    add_model(own, "lender", "1", QWEN3, TENSORS, template=GO_TEMPLATE)
+    engine = engine_with_every_type(tmp_path, {}, capability_records=True)
+    listings = []
+    list_models = store_module.ModelStore.models
+    monkeypatch.setattr(store_module.ModelStore, "models", lambda self: listings.append(1) or list_models(self))
+    try:
+        for number in range(2):
+            http_json(f"{engine.url}/api/generate", {"model": f"borrower{number}:1"})
+        for path, field, most in (("/api/tags", "models", 2), ("/v1/models", "data", 2), ("/api/ps", "models", 1),
+                                  ("/api/status", "loaded", 1)):
+            listings.clear()
+            entries = http_json(f"{engine.url}{path}")[field]
+            borrowers = [entry for entry in entries if (entry.get("name") or entry["id"]).startswith("borrower")]
+            assert len(borrowers) >= 2 and all(entry["capability_record"]["tools"] for entry in borrowers)
+            assert len(listings) <= most, path
+    finally:
+        engine.close()
 
 
 def test_the_setting_is_off_by_default_and_must_be_a_truth_value(tmp_path):

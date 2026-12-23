@@ -14,6 +14,7 @@ import os
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,7 +35,7 @@ from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
 from .scrub import scrub
-from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
+from .store import ModelName, ModelNotFound, ModelStore, NotOwned, TemplateDonors, iso_time, parse_name, roots_in_older_layout
 from .warm import WarmKeeper
 
 log = logging.getLogger("arty-engine")
@@ -172,19 +173,22 @@ class Engine:
             return {}
         return {"label": self.label_for(model), **({"restricted": True} if self.is_restricted(model) else {})}
 
-    def list_entry(self, model) -> dict:
-        return {**model.describe(), **self.naming_of(model), **self.shown_record(model)}
+    def list_entry(self, model, donors: TemplateDonors) -> dict:
+        return {**model.describe(), **self.naming_of(model), **self.shown_record(model, donors)}
 
-    def loaded_entry(self, runner: Runner) -> dict:
-        return {**ps_entry(runner), **self.shown_record(runner.plan.model)}
+    def loaded_entry(self, runner: Runner, donors: TemplateDonors) -> dict:
+        return {**ps_entry(runner), **self.shown_record(runner.plan.model, donors)}
 
-    def record_of(self, model) -> CapabilityRecord | None:
+    def loaded_entries(self) -> list[dict]:
+        return loaded_list_entries(self.pool.loaded(), partial(self.loaded_entry, donors=TemplateDonors(self.store)))
+
+    def record_of(self, model, donors: TemplateDonors | None = None) -> CapabilityRecord | None:
         if not self.config.capability_records or remote.is_remote(model):
             return None
-        return capability_record(self.store, model)
+        return capability_record(self.store, model, donors)
 
-    def shown_record(self, model) -> dict:
-        record = self.record_of(model)
+    def shown_record(self, model, donors: TemplateDonors | None = None) -> dict:
+        record = self.record_of(model, donors)
         return {"capability_record": record.describe()} if record else {}
 
     def refuse_unserved_chat(self, model, request: dict) -> list[str] | None:
@@ -683,10 +687,11 @@ def make_handler(engine: Engine):
             self._send_json(200, {"version": VERSION})
 
         def tags(self):
-            self._send_json(200, {"models": model_list_entries(engine.listed_models() + engine.remotes.models(), engine.list_entry)})
+            entry_of = partial(engine.list_entry, donors=TemplateDonors(engine.store))
+            self._send_json(200, {"models": model_list_entries(engine.listed_models() + engine.remotes.models(), entry_of)})
 
         def ps(self):
-            self._send_json(200, {"models": loaded_list_entries(engine.pool.loaded(), engine.loaded_entry)})
+            self._send_json(200, {"models": engine.loaded_entries()})
 
         def workers(self):
             self._send_json(200, {"workers": engine.pool.workers_status()})
@@ -698,7 +703,7 @@ def make_handler(engine: Engine):
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
-                                  "loaded": loaded_list_entries(engine.pool.loaded(), engine.loaded_entry), "workers": engine.pool.workers_status(),
+                                  "loaded": engine.loaded_entries(), "workers": engine.pool.workers_status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe()})
 

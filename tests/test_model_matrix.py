@@ -8,8 +8,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import model_matrix
 from engine_harness import RunningEngine
-from every_model_type import EXPECTED_RECORDS, add_every_type
-from fake_store import INLINE_VISION, add_model
+from every_model_type import EXPECTED_RECORDS, PLAIN, PLAIN_TEMPLATE, TENSORS, add_every_type
+from fake_store import GO_TEMPLATE, INLINE_VISION, QWEN3, add_model
 
 GOOD_CALL = {"id": "c1", "type": "function", "function": {"name": "calculate", "arguments": "{\"expression\": \"12*15\"}"}}
 
@@ -45,11 +45,11 @@ class Bench:
         self.tmp_path = tmp_path
         self.engines = []
 
-    def run(self, replies: dict | None = None, only: str = "") -> tuple[int, dict]:
-        engine = RunningEngine(self.tmp_path, {**WORKING, **(replies or {})}, vram_budget_mb=100000, capability_records=True)
+    def run(self, replies: dict | None = None, only: str = "", records: bool = True) -> tuple[int, dict]:
+        engine = RunningEngine(self.tmp_path, {**WORKING, **(replies or {})}, vram_budget_mb=100000, capability_records=records)
         self.engines.append(engine)
         config, output = self.tmp_path / "engine.json", self.tmp_path / "matrix.json"
-        config.write_text(json.dumps({"store": str(self.tmp_path / "own")}))
+        config.write_text(json.dumps({"store": str(self.tmp_path / "own"), "capability_records": records}))
         status = model_matrix.main([str(output), "--config", str(config), "--engine-url", engine.url, "--only", only])
         return status, {entry["model"]: entry for entry in json.loads(output.read_text())["models"]}
 
@@ -136,6 +136,20 @@ def test_a_request_passed_on_to_a_model_that_cannot_serve_it_is_a_failure(bench)
     client = model_matrix.EngineClient(bench.engines[0].url, "sees:1", 30)
     outcome = model_matrix.run_check("pictures refused", model_matrix.check_pictures_refused, client)
     assert outcome["result"] == "failed" and "cannot serve" in outcome["why"]
+
+
+def test_the_lent_templates_are_looked_up_once_for_all_models(bench, monkeypatch):
+    own = bench.tmp_path / "own"
+    for number in range(3):
+        add_model(own, f"borrower{number}", "1", {**QWEN3, "tokenizer.chat_template": ""}, TENSORS, template=GO_TEMPLATE)
+    add_model(own, "lender", "1", QWEN3, TENSORS, template=GO_TEMPLATE)
+    store = model_matrix.ModelStore([own])
+    listings = []
+    list_models = store.models
+    monkeypatch.setattr(store, "models", lambda: listings.append(1) or list_models())
+    borrowers = [f"borrower{number}:1" for number in range(3)]
+    entries = model_matrix.run_matrix(store, borrowers, "http://127.0.0.1:1", show=lambda line: None)
+    assert all(entry["capability_record"]["tools"] for entry in entries) and len(listings) == 1
 
 
 def test_an_empty_store_checks_nothing_and_says_so(tmp_path, capsys):

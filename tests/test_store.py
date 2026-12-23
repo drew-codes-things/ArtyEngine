@@ -11,7 +11,7 @@ import pytest
 from arty_engine.store import (TEMPLATE_LAYER, ModelNotFound, ModelStore, blob_path, engine_manifest, parse_name,
                                write_manifest)
 from arty_engine.gguf import GgufError
-from fake_store import QWEN3, QWEN3_TEMPLATE, add_model, build_store
+from fake_store import GO_TEMPLATE, QWEN3, QWEN3_TEMPLATE, add_model, build_store
 from gguf_writer import LATER_CHANGE_TIME_NS, break_first_key_length, write_gguf
 
 
@@ -64,6 +64,12 @@ def test_template_donor_shares_the_stored_template(store):
     donor = store.template_donor(untemplated)
     assert donor is not None and donor.name == "qwen3:14b" and donor.gguf.chat_template == QWEN3_TEMPLATE
     assert store.template_donor(store.get("qwen3:14b")) is None
+
+
+def test_the_newest_model_with_the_stored_template_lends_its_own(store):
+    newest = add_model(store.own_root, "newest", "1", {**QWEN3, "general.name": "newest"}, {"blk.0.w": (10, 10)}, template=GO_TEMPLATE)
+    os.utime(newest, (time.time() + 60, time.time() + 60))
+    assert store.template_donor(store.get("untemplated")).name == "newest:1"
 
 
 def test_details_match_the_tags_shape(store):

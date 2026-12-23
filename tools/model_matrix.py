@@ -16,7 +16,7 @@ from arty_engine.capabilities import capability_record, is_speech_model
 from arty_engine.config import load_config
 from arty_engine.gguf import GgufError
 from arty_engine.scrub import scrub
-from arty_engine.store import ModelNotFound, ModelStore
+from arty_engine.store import ModelNotFound, ModelStore, TemplateDonors
 
 TIMEOUT_SECONDS = 900
 REFUSED = 400
@@ -193,10 +193,10 @@ def outcome_of(results: list[dict]) -> str:
     return PASSED if any(entry["result"] == PASSED for entry in results) else NOT_CHECKED
 
 
-def matrix_entry(store: ModelStore, name: str, base: str, timeout: float) -> dict:
+def matrix_entry(store: ModelStore, name: str, base: str, timeout: float, donors: TemplateDonors) -> dict:
     try:
         model = store.get(name)
-        record = capability_record(store, model)
+        record = capability_record(store, model, donors)
     except (ModelNotFound, GgufError, OSError, ValueError, RecursionError) as error:
         return {"model": name, "outcome": FAILED, "checks": [result("read", FAILED, f"its files can't be read: {error}")]}
     if model.runnable:
@@ -219,9 +219,10 @@ def summary_line(entry: dict) -> str:
 
 
 def run_matrix(store: ModelStore, names: list[str], base: str, timeout: float = TIMEOUT_SECONDS, show=print) -> list[dict]:
+    donors = TemplateDonors(store)
     entries = []
     for name in names:
-        entries.append(matrix_entry(store, name, base, timeout))
+        entries.append(matrix_entry(store, name, base, timeout, donors))
         show(summary_line(entries[-1]))
     return entries
 

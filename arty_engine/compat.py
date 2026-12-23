@@ -11,6 +11,7 @@ from . import remote, streamcalls, toolcalls, translate
 from .promptdisk import MARK_FIELD, is_fixed_prompt_file, marked_messages
 from .runner import RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
+from .store import TemplateDonors
 
 OPENAI_PREFIX = "/v1/"
 RUNNER_TIMEOUT_SECONDS = 3600
@@ -468,8 +469,9 @@ class CompatRoutes:
 
     def v1_models(self):
         models = self.engine.listed_models() + self.engine.remotes.models()
+        donors = TemplateDonors(self.engine.store)
         self._send_json(200, {"object": "list", "data": [{**model_entry(model), **self.engine.naming_of(model),
-                                                         **self.engine.shown_record(model)} for model in models]})
+                                                         **self.engine.shown_record(model, donors)} for model in models]})
 
     def v1_model(self):
         name = unquote(urlsplit(self.path).path[len(f"{OPENAI_PREFIX}models/"):])

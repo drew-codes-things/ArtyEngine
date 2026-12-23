@@ -2,7 +2,7 @@ from dataclasses import asdict, dataclass
 
 from .gguf import GgufInfo
 from .runner import is_reranker
-from .store import Model, ModelStore, quantization_name
+from .store import Model, ModelStore, TemplateDonors, quantization_name
 from .toolcalls import NO_CALLS_CHOICE
 
 DENSE, MIXTURE_OF_EXPERTS = "dense", "mixture-of-experts"
@@ -44,9 +44,9 @@ class CapabilityRecord:
                                 if getattr(self, name) or (name in self.unsettled and name in listed))]
 
 
-def capability_record(store: ModelStore, model: Model) -> CapabilityRecord:
+def capability_record(store: ModelStore, model: Model, donors: TemplateDonors | None = None) -> CapabilityRecord:
     facts = model.gguf
-    template, tool_template = usable_templates(store, model)
+    template, tool_template = usable_templates(model, (donors or TemplateDonors(store)).donor_for(model))
     reranker = is_reranker(model)
     writes_text = not model.is_embedding and not is_speech_model(model)
     projector = store.projector_info(model) if writes_text else None
@@ -75,8 +75,7 @@ def states_what_it_handles(projector: GgufInfo | None) -> bool:
     return projector is not None and any(isinstance(projector.metadata.get(key), bool) for key in (VISION_ENCODER_KEY, *SOUND_KEYS))
 
 
-def usable_templates(store: ModelStore, model: Model) -> tuple[str, str]:
-    donor = store.template_donor(model)
+def usable_templates(model: Model, donor: Model | None) -> tuple[str, str]:
     if donor:
         return donor.gguf.chat_template, ""
     tool_template = model.gguf.metadata.get(TOOL_TEMPLATE_KEY)
