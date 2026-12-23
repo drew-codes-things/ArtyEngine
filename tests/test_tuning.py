@@ -1,6 +1,7 @@
 import json
 import math
 import os
+import socket
 import threading
 import time
 import urllib.request
@@ -612,8 +613,8 @@ def test_a_request_stops_the_tuning_and_nothing_is_saved(tmp_path, stuck):
     pool.shutdown()
 
 
-def wait_until(condition):
-    deadline = time.monotonic() + WAIT_SECONDS
+def wait_until(condition, seconds=WAIT_SECONDS):
+    deadline = time.monotonic() + seconds
     while not condition():
         assert time.monotonic() < deadline
         time.sleep(0.02)
@@ -730,6 +731,25 @@ def test_the_route_refuses_what_it_cannot_tune(running, body, status):
 def test_the_route_says_the_longest_time_for_a_number_too_large_for_a_float(running, name, longest):
     status, answer = error_of(lambda: ask_for_a_tuning(running, **{name: 10 ** 400}))
     assert status == 400 and answer["error"] == f"{name} must be at most {longest}"
+
+
+@pytest.mark.parametrize("stuck", ["loading_when", "hangs"])
+def test_a_client_that_goes_away_stops_the_tuning_and_nothing_is_saved(running, stuck):
+    runtime = TimedRuntime(**{stuck: lambda arguments: value_of(arguments, "-ub") == "256"})
+    pool = running.engine.pool
+    pool.launcher = runtime
+    body = json.dumps({"model": OTHER}).encode()
+    with socket.create_connection(running.http.server_address) as client:
+        client.sendall(b"POST /api/tune HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                       + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+        wait_until(lambda: len(runtime.launched) == 2 and (stuck == "loading_when" or len(runtime.asked) == 2 + tuning.SAMPLES))
+        time.sleep(1)
+        assert runtime.launched[1].returncode is None
+    wait_until(lambda: runtime.launched[1].returncode == -15 and not pool.test_lock.locked(), WAIT_SECONDS / 2)
+    report, = (pool.state_dir / "tuning").iterdir()
+    assert "went away" in json.loads(report.read_text())["interrupted"]
+    assert len(runtime.launched) == 2 and not pool.tuning.has_winners
+    runtime.let_go.set()
 
 
 def test_only_the_engine_s_own_machine_starts_a_tuning(running, monkeypatch):

@@ -301,7 +301,8 @@ real chats can be smaller or larger than measured.
   is one that needs RAM on a system whose free RAM cannot be read (Windows and macOS).
 - When the current settings fit on the cards, a value that would move a part of the model to RAM is not tried.
 - When a value fails, the remaining values of that setting are left out.
-- It is refused while a model is answering or loading, and stops, saving nothing, as soon as a request needs the engine.
+- It is refused while a model is answering or loading, and stops, saving nothing, as soon as a request needs the engine
+  or the client that asked for it closes its connection.
 - Embedding models, models spread over RPC workers, contexts under 2,048 tokens per slot and runtimes this engine does
   not pin are refused.
 

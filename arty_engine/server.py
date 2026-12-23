@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import signal
+import socket
 import sys
 import threading
 import time
@@ -503,6 +504,19 @@ def refusal_for(config: Config, host: str | None, origin: str | None) -> str:
     return ""
 
 
+def has_hung_up(connection: socket.socket) -> bool:
+    timeout = connection.gettimeout()
+    connection.settimeout(0)
+    try:
+        return connection.recv(1, socket.MSG_PEEK) == b""
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+    finally:
+        connection.settimeout(timeout)
+
+
 def make_handler(engine: Engine):
     class Handler(CompatRoutes, BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -743,14 +757,14 @@ def make_handler(engine: Engine):
         def tune(self):
             self._run_test("tuning", self._tune_model)
 
-        @staticmethod
-        def _tune_model(model, request: dict) -> dict:
+        def _tune_model(self, model, request: dict) -> dict:
             try:
                 limits = Limits(request.get("try_seconds", DEFAULT_TRY_SECONDS), request.get("total_seconds", DEFAULT_TOTAL_SECONDS))
             except ValueError as error:
                 raise ApiError(400, str(error)) from error
             options = translate.merged_options(model.params, None)
-            return engine.pool.tune(model, limits, options.get("num_gpu") == 0, translate.load_settings(options))
+            return engine.pool.tune(model, limits, options.get("num_gpu") == 0, translate.load_settings(options),
+                                    lambda: has_hung_up(self.connection))
 
         def _run_test(self, test: str, run) -> None:
             if not is_this_machine(self.client_address[0]):

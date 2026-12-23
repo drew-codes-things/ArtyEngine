@@ -182,6 +182,7 @@ class LaunchPlan:
     purpose: str = ""
     tuned: TunedChoice = TunedChoice()
     ready_by: float | None = None
+    asker_left: Callable[[], bool] | None = None
 
     @property
     def key(self) -> tuple:
@@ -948,15 +949,17 @@ class RunnerPool:
             if runner.log_thread:
                 runner.log_thread.join(timeout=LOG_DRAIN_SECONDS)
 
-    def tune(self, model: Model, limits: Limits, cpu_only: bool = False, load_options: dict | None = None) -> dict:
+    def tune(self, model: Model, limits: Limits, cpu_only: bool = False, load_options: dict | None = None,
+             asker_left: Callable[[], bool] | None = None) -> dict:
         with self._test_turn(TUNING):
-            return self._tune(model, limits, cpu_only, load_options)
+            return self._tune(model, limits, cpu_only, load_options, asker_left)
 
-    def _tune(self, model: Model, limits: Limits, cpu_only: bool, load_options: dict | None) -> dict:
+    def _tune(self, model: Model, limits: Limits, cpu_only: bool, load_options: dict | None,
+              asker_left: Callable[[], bool] | None) -> dict:
         self._plan_for_tuning(model, cpu_only, load_options)
         self._unload_everything_idle(TUNING)
         plan = self._plan_for_tuning(model, cpu_only, load_options)
-        plan = replace(plan, load_choice=self._load_choice(plan))
+        plan = replace(plan, load_choice=self._load_choice(plan), asker_left=asker_left)
         if shortage := self._shortage(plan, {}):
             raise LoadTestRefused(f"{model.name} cannot be tuned: {shortage}")
         key = self._tuning_key(plan)
@@ -1585,6 +1588,8 @@ class RunnerPool:
             raise LoadAborted("the engine is stopping")
         if runner.abandoned:
             raise LoadAborted(f"{runner.name} was unloaded while it was loading")
+        if runner.plan.asker_left and runner.plan.asker_left():
+            raise LoadAborted(f"the client that asked for the {TUNING} went away")
         purpose = runner.plan.purpose
         if not purpose:
             return
