@@ -17,7 +17,12 @@
 | `kv_cache_type` | `q8_0` | KV cache type |
 | `flash_attn` | `auto` | Flash attention |
 | `batch`, `ubatch` | `1024`, `512` | Batch sizes |
-| `parallel` | `1` | Slots per model |
+| `parallel` | `1` | Slots per model, or `"auto"` ([below](#slots-the-queue-and-priority)) |
+| `queue_limit` | `256` | How many requests may wait for a slot, over all models; one more answers 429. Waiting background requests don't count against a voice or chat request |
+| `background_wait_seconds` | `600` | After waiting this long a request moves up one step (background to chat, chat to voice) |
+| `stop_background_for_urgent` | `false` | Stop a background answer when a voice or chat request needs its slot ([below](#slots-the-queue-and-priority)) |
+| `voice_callers` | `[]` | Addresses or networks (`"192.0.2.7"`, `"192.0.2.0/24"`) whose requests may claim `voice` ([below](#slots-the-queue-and-priority)) |
+| `owner_key_file` | empty | A file holding only the owner's key, readable by its owner alone (`chmod 600`); a request that carries the key may claim `voice` |
 | `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
 | `fit_target_mb` | `256` | Headroom the runtime leaves when it fits layers on the card |
 | `compact_tool_json` | `true` | Writes tool definitions into the prompt without spaces (fewer prompt tokens) |
@@ -38,7 +43,7 @@
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
-| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
+| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, `guess_ahead` ([guessing ahead](#guessing-ahead)), rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
 | `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
@@ -203,8 +208,8 @@ change, or the engine restarts; `problems` in the status says so.
 A saved state belongs to one launch: the model's digest and files (size and time of change), the runtime release, the GPU
 backend, the chat template, the runtime's environment variables, and every argument the runtime was started with, such as
 context size, cache type, threads, layers and `extra_args`. After any change it is ignored and a new one is written. With
-an automatic context size the context can differ from load to load, so set `ctx` for the model. The state used last is
-restored at every load of the model, whichever request causes it. The runtime itself compares the restored tokens with
+an automatic context size the context can differ from load to load, and with `parallel` at `auto` the slots can, so set `ctx`
+and a number of slots for the model. The state used last is restored at every load of the model, whichever request causes it. The runtime itself compares the restored tokens with
 each request and reuses only the start that is the same.
 
 A file is checked against its sha256 before each restore. A damaged, unfinished or unknown one is removed and never
@@ -221,6 +226,67 @@ a runtime that is not a release this engine pins, and a runner whose adapters we
 for), `problems` (the last reason nothing was saved or restored, per model) and `saved`, with for each state `model`,
 `tokens`, `size_bytes`, `saved_at`, `read_seconds` (how long reading the marked text took when it was saved),
 `save_seconds`, `restored_at` and `restore_seconds` (the last restore, with its check).
+
+## Guessing ahead
+
+The runtime can guess the next words by looking them up in the chat itself, which can help when an answer repeats text
+it was given, as a code edit or a rewrite does. No second model is involved. `guess_ahead` in `model_settings` says
+whether a model uses it:
+
+- `auto` (the default): off until the model has been measured on this machine, then on only when the measurement says so;
+- `on`: on, whatever a measurement says;
+- `off`: off.
+
+The engine does not assume what the runtime calls this. It reads the runtime's `--help` and takes the option whose list
+of values holds `ngram-` types, choosing `ngram-mod` when it is listed. With a runtime that lists none, nothing is added
+to its command line and the status says so.
+
+Whether a model guesses is decided when it starts, and nothing waits for the help. With `on` and a runtime whose help is
+not known yet, the model starts without guessing, the help is read beside it, and the next start uses it; a help that could
+not be read is tried again at the next start. What was read is kept in `state_dir/guess_lookups.json` until the runtime
+changes. A runtime that is replaced or moved never unloads a model that is running.
+
+### Measuring
+
+Nothing is measured until the owner asks:
+
+```bash
+python -m arty_engine guess-test <model>
+curl -s localhost:11438/api/guess-test -d '{"model": "<model>"}'
+```
+
+The test unloads every idle model, then loads this one twelve times, by turns without and with guessing, and asks at
+temperature 0 with the same seed: a code edit, a rewrite and a free question, in short answers. Each pair of loads gets
+prompts of its own, of the same length and kind, so no runtime is asked the same thing twice, and the first answer after
+each load is thrown away. The runs make two separate measurements of three runs each way, judged on their medians. It
+saves for each kind the tokens per second both ways and the share of guesses the runtime accepted, the extra card memory
+and the extra memory of the runtime process (read on Linux only; `null` where it cannot be read). Like the load test,
+it takes requests only from the engine's own machine, is refused while a model is answering or loading, and stops at once,
+recording nothing, when a request needs the engine.
+
+`auto` switches guessing on only when one kind gains at least 10% in both measurements and none loses more than 3% over all
+runs, and the answers were the same text with and without it. The same comparison is made for a structured answer, a grammar, and, where the model has
+them, a tool call and a thinking answer, and with `parallel` above 1 for requests running together (`auto` is
+measured with one slot, the number a model that guesses gets). A difference or a failure in any of these keeps `auto` off for the model, with the reason in the status. `on` is the owner's own choice
+and stays on; the status then says that the answers differed.
+
+A result belongs to the model file, the card, the runtime version and the settings the runtime was started with (such as
+`parallel`, `kv_cache_type`, `gpu_layers`, rope scaling, `extra_args`, the context settings and the runtime's own environment
+variables). When one of them changes it is void, guessing is off again from the next start and the status says which changed.
+A request's own options, such as `num_gpu`, count for the load they cause; its context length does not. Results are kept in
+`state_dir/guess_ahead.json`.
+
+### What wins, and where it is off
+
+- A model with an entry in `speculative`, a speculation argument in `extra_args`, or the runtime's own environment
+  variable for it, keeps exactly that; `guess_ahead` adds nothing.
+- Embedding models never guess.
+- A model that reads pictures would be measured without them, so `auto` leaves it off and it cannot be measured; `on` works.
+- A result measured with the card is not used by `auto` for a request that runs on the processor (`num_gpu: 0`).
+- A model that is spread over RPC workers cannot be measured.
+
+`/api/ps` and `/api/status` show `guess_ahead` for each loaded model: `setting`, `on` and `why` in words. `/api/status`
+also lists under `guess_ahead` every measured or started model with its `measurement`.
 
 ## Load modes and load times
 
@@ -370,6 +436,42 @@ container) that way.
 `draft_ctx` is accepted in `speculative` but not passed to the runtime yet. Pulls from Hugging Face send `HF_TOKEN`
 from the environment when it is set, for gated repositories. Without it, Hugging Face answers 401 for a repository
 that is missing, private or gated, and the engine passes that on as 404; a refused token is a 502.
+
+## Slots, the queue and priority
+
+Each loaded model answers as many requests at once as it has slots (`parallel`, for all models or per model in
+`model_settings`; `-np` or `--parallel` in `extra_args` wins). The engine holds the requests beyond that and starts
+them as slots come free: `voice` first, then `chat` (the default), then `background`, and by arrival inside each
+([the `priority` field](api.md#priority-and-waiting)). No background request starts while a voice or chat request
+waits, for any model. A request that has waited `background_wait_seconds` moves up one step, and another step after
+the same time again, so a stream of more urgent requests can't hold one back for ever. When `queue_limit` requests
+are waiting, the next one is told so at once (429) and changes nothing for the others. A voice or chat request counts
+only the voice and chat requests that wait, a background request counts all of them, so background work never gets a
+more urgent request refused and at most twice `queue_limit` requests wait.
+
+Only the owner and the callers in `voice_callers` may claim `voice`: a request sent with `Authorization: Bearer <key>`,
+where the key is the one in `owner_key_file`, or one that comes straight from a named address. A request with a header
+that proxies add doesn't count as coming from the address. The `voice` of anyone else counts as `background`, so with
+neither setting nobody has `voice`.
+
+A model change still waits until the running answers are done. While another model waits to be loaded, at most 4
+more waiting requests of the loaded model start ahead of it.
+
+With `stop_background_for_urgent`, a voice or chat request that finds the slots full, one of them held by a
+background answer, stops that answer ([what the caller sees](api.md#priority-and-waiting)). The newest background
+answer goes first. A background request that has moved up a step is not stopped. Embeddings and reranking are never
+stopped. An answer is stopped between two pieces of text, so while the runtime is still reading a long prompt of a
+streamed answer the stop takes effect at the first piece.
+
+`"parallel": "auto"` picks the slots when a model loads: as many as fit in the free memory with the engine's own
+memory estimate, at most 4, each with the context one slot would have had (the runtime is given that context times
+the slots). Loaded models are not unloaded to make room for extra slots. When the runtime exits while it loads with
+them, the engine tries 2 slots and then 1, and `slots_note` says which number loaded. It takes one slot when free memory can't be
+read, for embedding models, when the model guesses ahead (`speculative`, or [`guess_ahead`](#guessing-ahead) that is on),
+when the model is spread over `rpc_workers`,
+when the file doesn't give the attention shape, and when `extra_args` set the slots, the context or the guessing by
+hand. `/api/ps` and `/api/status` show `slots` and, for `auto`, `slots_note` with the reason. The automatic context
+size is worked out for one slot first, so with no context set it usually leaves room for only one.
 
 ## Automatic context size
 

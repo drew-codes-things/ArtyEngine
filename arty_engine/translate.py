@@ -15,7 +15,8 @@ LOAD_OPTIONS = {"num_ctx", "num_gpu", "num_thread", "num_batch", "main_gpu", "us
 FILL_CONTEXT = -2
 NO_LIMIT = -1
 THINK_LEVELS = {"low", "medium", "high"}
-FINISH_REASONS = {"stop": "stop", "length": "length", "tool_calls": "stop", "content_filter": "stop"}
+PREEMPTED = "preempted"
+FINISH_REASONS = {"stop": "stop", "length": "length", "tool_calls": "stop", "content_filter": "stop", PREEMPTED: PREEMPTED}
 NANOSECONDS_PER_MS = 1_000_000
 THINK_OPEN = "<think>"
 THINK_CLOSE = "</think>"
@@ -400,7 +401,7 @@ class LeakSplitter:
         return self._thinking(leaked) + self._answer(rest)
 
     def finish(self, finish_reason: str | None) -> list[tuple[str, str]]:
-        was_cut = finish_reason == CUT_FINISH
+        was_cut = finish_reason in (CUT_FINISH, PREEMPTED)
         phase, held, tail = self.phase, self.held, self.tail
         self.phase, self.held, self.tail = AS_WRITTEN, "", ""
         if phase == HOLDING:
@@ -586,6 +587,10 @@ class StreamTranslator:
             slot["function"]["name"] += function["name"]
         if function.get("arguments"):
             slot["function"]["arguments"] += function["arguments"]
+
+    def stop_early(self) -> None:
+        self.finish = PREEMPTED
+        self.calls.clear()
 
     def finish_chunks(self) -> list[dict]:
         out = self._chunks(self.splitter.finish(self.finish)) if self.splitter else []

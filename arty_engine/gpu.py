@@ -64,6 +64,10 @@ def nvidia_names() -> list[str]:
     return [row[0] for row in _query(["--query-gpu=name"]) if row]
 
 
+def amd_names(drm: Path | None = None) -> list[str]:
+    return [name for card in amd_cards(drm) if (name := _text(card / "device" / "device"))]
+
+
 def nvidia_compute_capabilities() -> list[tuple[int, int]]:
     capabilities = []
     for row in _query(["--query-gpu=compute_cap"]):

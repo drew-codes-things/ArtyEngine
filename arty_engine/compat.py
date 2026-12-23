@@ -12,8 +12,10 @@ from .promptdisk import MARK_FIELD, is_fixed_prompt_file, marked_messages
 from .runner import RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
 from .store import TemplateDonors
+from .turns import PRIORITY_FIELD, Preempted, open_stoppable
 
 OPENAI_PREFIX = "/v1/"
+ENGINE_FIELDS = ("keep_alive", "options", PRIORITY_FIELD)
 RUNNER_TIMEOUT_SECONDS = 3600
 SLOT_ACTIONS = ("save", "restore", "erase")
 SAMPLE_LINE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?(\s.*)$")
@@ -225,10 +227,21 @@ class ErrorLineHolder:
         return line
 
 
-def cut_stream_event(failure: str) -> bytes:
-    message = f"the model runner's answer stopped before its end{failure}"
-    payload = {"type": "error", **openai_error(500, message)}
+def error_event(status: int, message: str) -> bytes:
+    payload = {"type": "error", **openai_error(status, message)}
     return f"event: error\ndata: {json.dumps(payload)}\n\n".encode()
+
+
+def cut_stream_event(failure: str) -> bytes:
+    return error_event(500, f"the model runner's answer stopped before its end{failure}")
+
+
+def stopped_completion(model_name: str, path: str) -> dict:
+    if path == "/infill":
+        return {"content": "", "stop": True, "stop_type": translate.PREEMPTED}
+    chat = path == "/v1/chat/completions"
+    choice = {"index": 0, "finish_reason": translate.PREEMPTED, **({"delta": {}} if chat else {"text": ""})}
+    return {"object": "chat.completion.chunk" if chat else "text_completion", "model": model_name, "choices": [choice]}
 
 
 def openai_error(status: int, message: str) -> dict:
@@ -246,11 +259,13 @@ def runner_message(error: urllib.error.HTTPError) -> str:
     return str(detail or payload)
 
 
-def runner_call(runner, path: str, body=None, method: str | None = None):
+def runner_call(runner, path: str, body=None, method: str | None = None, turn=None):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(f"{runner.base_url}{path}", data=data, method=method or ("POST" if data is not None else "GET"),
                                      headers=runner.headers)
     try:
+        if turn is not None and turn.stoppable:
+            return open_stoppable(request.full_url, data, runner.headers, turn, RUNNER_TIMEOUT_SECONDS)
         return urllib.request.urlopen(request, timeout=RUNNER_TIMEOUT_SECONDS)
     except urllib.error.HTTPError as error:
         raise RelayError(error.code if error.code < 500 or error.code == HTTPStatus.NOT_IMPLEMENTED else 500,
@@ -259,8 +274,8 @@ def runner_call(runner, path: str, body=None, method: str | None = None):
         raise RelayUnreachable(500, f"the model runner stopped answering: {error}") from error
 
 
-def runner_json(runner, path: str, body=None, method: str | None = None):
-    with runner_call(runner, path, body, method) as response:
+def runner_json(runner, path: str, body=None, method: str | None = None, turn=None):
+    with runner_call(runner, path, body, method, turn) as response:
         raw = response.read()
     try:
         return json.loads(raw) if raw else {}
@@ -295,7 +310,7 @@ def model_entry(model) -> dict:
 
 
 def with_model_defaults(request: dict, model, prompt_field: str | None = None) -> dict:
-    body = {key: value for key, value in request.items() if key not in ("keep_alive", "options")}
+    body = {key: value for key, value in request.items() if key not in ENGINE_FIELDS}
     body["model"] = model.name
     for option_name, runner_name in translate.OPTION_FIELDS.items():
         if runner_name not in body and model.params.get(option_name) is not None:
@@ -398,11 +413,16 @@ class CompatRoutes:
         self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
         self.wfile.flush()
 
-    def _relay_events(self, events, rename: str = "") -> None:
-        first = next(events, None)
-        self._start_events()
-        for event in itertools.chain([first] if first is not None else [], events):
-            self._event(self._engine_shaped({**event, "model": rename} if rename and "model" in event else event))
+    def _relay_events(self, events, rename: str = "", stopped_event: dict | None = None) -> None:
+        try:
+            first = next(events, None)
+            self._start_events()
+            for event in itertools.chain([first] if first is not None else [], events):
+                self._event(self._engine_shaped({**event, "model": rename} if rename and "model" in event else event))
+        except Preempted:
+            if not self._streaming:
+                self._start_events()
+            self._event(stopped_event)
         self._event("[DONE]")
         self._end_stream()
 
@@ -411,14 +431,16 @@ class CompatRoutes:
             return {**payload, "system_fingerprint": self.server_version}
         return payload
 
-    def _runner_events(self, runner, path: str, body: dict):
-        with runner_call(runner, path, body) as response:
+    def _runner_events(self, runner, path: str, body: dict, turn=None):
+        with runner_call(runner, path, body, turn=turn) as response:
             events = remote.EventStream(response)
             try:
                 for event in events:
                     if event.get("error"):
                         detail = event["error"]
                         raise RelayError(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
+                    if turn is not None and turn.stopped and not events.ended:
+                        raise Preempted()
                     yield event
             except OSError as error:
                 raise relay_cut(events, f": {error}") from error
@@ -429,11 +451,11 @@ class CompatRoutes:
         model = self.engine.model(request.get("model"))
         return model, self.engine.keep_alive(request, model)
 
-    def _with_local(self, model, request: dict, keep_alive, work):
+    def _with_local(self, model, request: dict, keep_alive, work, turn=None):
         if not model.runnable:
             raise RelayError(501, model.unrunnable_reason)
         options = translate.merged_options(model.params, request.get("options"))
-        return self.engine.with_runner(model, options, keep_alive, work, prefer_loaded=request.get("options") is None)
+        return self.engine.with_runner(model, options, keep_alive, work, prefer_loaded=request.get("options") is None, turn=turn)
 
     def _with_loaded(self, model, work):
         runner = self.engine.pool.borrow(model.name)
@@ -444,26 +466,27 @@ class CompatRoutes:
         finally:
             self.engine.pool.give_back(runner)
 
-    def _relay(self, model, request: dict, keep_alive, path: str, body: dict, marked: list | None = None) -> None:
+    def _relay(self, model, request: dict, keep_alive, path: str, body: dict, turn=None, marked: list | None = None) -> None:
         def run(runner, load_seconds):
             if body.get("stream"):
-                self._relay_events(self._events_with_calls(runner, path, body))
+                self._relay_events(self._events_with_calls(runner, path, body, turn),
+                                   stopped_event=stopped_completion(model.name, path))
             else:
-                self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, body)))
+                self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, body, turn)))
             self.engine.pool.prompts.note_setup(runner, marked, body)
-        self._with_local(model, request, keep_alive, run)
+        self._with_local(model, request, keep_alive, run, turn)
 
-    def _events_with_calls(self, runner, path: str, body: dict):
+    def _events_with_calls(self, runner, path: str, body: dict, turn=None):
         if path != "/v1/chat/completions":
-            return self._runner_events(runner, path, body)
-        return streamcalls.guarded_stream(lambda sent: self._runner_events(runner, path, sent), body,
+            return self._runner_events(runner, path, body, turn)
+        return streamcalls.guarded_stream(lambda sent: self._runner_events(runner, path, sent, turn), body,
                                           lambda message: RelayError(502, message))
 
-    def _reply_with_calls(self, runner, path: str, body: dict):
+    def _reply_with_calls(self, runner, path: str, body: dict, turn=None):
         if path != "/v1/chat/completions":
-            return runner_json(runner, path, body)
+            return runner_json(runner, path, body, turn=turn)
         try:
-            return toolcalls.answer_with_calls(lambda sent: runner_json(runner, path, sent), body)
+            return toolcalls.answer_with_calls(lambda sent: runner_json(runner, path, sent, turn=turn), body)
         except toolcalls.ToolCallError as error:
             raise RelayError(502, str(error)) from error
 
@@ -494,7 +517,7 @@ class CompatRoutes:
         self.engine.refuse_unserved_chat(model, request)
         body = with_model_defaults(request, model)
         body["messages"] = chat_messages(request.get("messages"), model)
-        self._relay(model, request, keep_alive, "/v1/chat/completions", body, marked)
+        self._relay(model, request, keep_alive, "/v1/chat/completions", body, self._turn(request), marked)
 
     def v1_completions(self):
         request = self._body()
@@ -503,7 +526,8 @@ class CompatRoutes:
         if model.is_embedding:
             raise RelayError(400, f'"{model.name}" does not support completions')
         self.engine.refuse_unserved_chat(model, request)
-        self._relay(model, request, keep_alive, "/v1/completions", with_model_defaults(request, model, "prompt"))
+        self._relay(model, request, keep_alive, "/v1/completions", with_model_defaults(request, model, "prompt"),
+                    self._turn(request))
 
     def v1_embeddings(self):
         request = self._body()
@@ -512,8 +536,9 @@ class CompatRoutes:
         if not model.is_embedding:
             raise RelayError(400, f'"{model.name}" does not support embeddings')
         self.engine.refuse_unserved_embedding(model)
-        body = {key: value for key, value in request.items() if key not in ("keep_alive", "options")}
-        self._relay(model, request, keep_alive, "/v1/embeddings", {**body, "model": model.name})
+        body = {key: value for key, value in request.items() if key not in ENGINE_FIELDS}
+        self._relay(model, request, keep_alive, "/v1/embeddings", {**body, "model": model.name},
+                    self._turn(request, may_stop=False))
 
     def rerank(self):
         request = self._body()
@@ -521,51 +546,59 @@ class CompatRoutes:
         self._refuse_remote(model)
         if not is_reranker(model):
             raise RelayError(400, f'"{model.name}" is not a reranking model')
-        body = {key: value for key, value in request.items() if key not in ("keep_alive", "options")}
-        self._relay(model, request, keep_alive, "/v1/rerank", {**body, "model": model.name})
+        body = {key: value for key, value in request.items() if key not in ENGINE_FIELDS}
+        self._relay(model, request, keep_alive, "/v1/rerank", {**body, "model": model.name}, self._turn(request, may_stop=False))
 
     def _refuse_remote(self, model) -> None:
         if remote.is_remote(model):
             raise RelayError(501, f"{model.name}: a remote model only answers chats")
 
-    def _runner_post(self, path: str, writes_text: bool = False) -> None:
+    def _runner_post(self, path: str, writes_text: bool = False, takes_a_slot: bool = False) -> None:
         request = self._body()
         model, keep_alive = self._openai_model(request)
         self._refuse_remote(model)
         if writes_text:
             self.engine.refuse_unserved_chat(model, request)
-        body = {key: value for key, value in request.items() if key not in ("model", "keep_alive", "options")}
-        self._relay(model, request, keep_alive, path, body)
+        body = {key: value for key, value in request.items() if key not in ("model", *ENGINE_FIELDS)}
+        self._relay(model, request, keep_alive, path, body, self._turn(request) if takes_a_slot else None)
 
-    def _pass_through(self, path: str) -> None:
+    def _pass_through(self, path: str, takes_a_slot: bool = True) -> None:
         request = self._body()
         model, keep_alive = self._openai_model(request)
         self._refuse_remote(model)
         self.engine.refuse_unserved_chat(model, request)
-        body = {**{key: value for key, value in request.items() if key not in ("keep_alive", "options")}, "model": model.name}
+        body = {**{key: value for key, value in request.items() if key not in ENGINE_FIELDS}, "model": model.name}
+
+        turn = self._turn(request) if takes_a_slot else None
 
         def run(runner, load_seconds):
-            with runner_call(runner, path, body) as response:
+            with runner_call(runner, path, body, turn=turn) as response:
                 content_type = response.headers.get("Content-Type") or "application/json"
                 if not content_type.startswith(EVENT_STREAM):
                     self._send_text(200, errors_scrubbed(read_whole_answer(response).decode(errors="replace")), content_type)
                     return
-                self._pass_events_through(response)
-        self._with_local(model, request, keep_alive, run)
+                self._pass_events_through(response, turn)
+        self._with_local(model, request, keep_alive, run, turn)
 
-    def _pass_events_through(self, response) -> None:
+    def _pass_events_through(self, response, turn=None) -> None:
         line, failure = read_runner_line(response)
         if not line:
             raise RelayUnreachable(500, f"the model runner closed its answer before sending anything{failure}")
         self._start_events()
         watcher = StreamEndWatcher()
         holder = ErrorLineHolder()
+        stopped = False
         while line:
             watcher.feed(line)
             self._write_chunk(holder.forward(line))
+            if turn is not None and turn.stopped and not watcher.ended and not line.strip():
+                stopped = True
+                break
             line, failure = read_runner_line(response)
         self._write_chunk(holder.rest())
-        if not watcher.finished():
+        if stopped:
+            self._write_chunk(error_event(503, str(Preempted())))
+        elif not watcher.finished():
             self._write_chunk((b"" if watcher.at_line_start else EVENT_LINE_END) + cut_stream_event(failure))
         self._end_stream()
 
@@ -585,7 +618,7 @@ class CompatRoutes:
         self._pass_through("/v1/messages")
 
     def v1_count_tokens(self):
-        self._pass_through("/v1/messages/count_tokens")
+        self._pass_through("/v1/messages/count_tokens", takes_a_slot=False)
 
     def tokenize(self):
         self._runner_post("/tokenize")
@@ -604,7 +637,7 @@ class CompatRoutes:
         self._relay(model, request, keep_alive, "/apply-template", body)
 
     def infill(self):
-        self._runner_post("/infill", writes_text=True)
+        self._runner_post("/infill", writes_text=True, takes_a_slot=True)
 
     def _named_model(self, request: dict | None = None):
         name = (request or {}).get("model") or self._query().get("model")

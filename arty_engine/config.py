@@ -5,7 +5,8 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .aliases import alias_targets
-from .model_settings import RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
+from .callers import named_networks
+from .model_settings import AUTO_PARALLEL, RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
 from .remote import check_remote_models, is_remote_name
 from .rpc import RpcWorker, parse_workers
 from .store import parse_name
@@ -64,7 +65,12 @@ class Config:
     flash_attn: str = "auto"
     batch: int = 1024
     ubatch: int = 512
-    parallel: int = 1
+    parallel: int | str = 1
+    queue_limit: int = 256
+    background_wait_seconds: int = 600
+    stop_background_for_urgent: bool = False
+    voice_callers: list = field(default_factory=list)
+    owner_key_file: str = ""
     cache_ram_mb: int = 1024
     fit_target_mb: int = 256
     compact_tool_json: bool = True
@@ -100,6 +106,7 @@ class Config:
         whole(0)(self.prompt_disk_mb, "prompt_disk_mb")
         if not isinstance(self.capability_records, bool):
             raise ValueError("capability_records must be true or false")
+        check_queue_settings(self)
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)
@@ -198,6 +205,24 @@ SINGLE_WORD = re.compile(r"[a-z0-9][a-z0-9-]*", re.I)
 
 def is_single_word(word) -> bool:
     return isinstance(word, str) and bool(SINGLE_WORD.fullmatch(word))
+
+
+def is_whole_number(value) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def check_queue_settings(config) -> None:
+    if config.parallel != AUTO_PARALLEL and not is_whole_number(config.parallel):
+        raise ValueError(f"parallel must be a whole number or {AUTO_PARALLEL}")
+    if not is_whole_number(config.queue_limit) or config.queue_limit < 0:
+        raise ValueError("queue_limit must be a whole number of at least 0")
+    if not is_whole_number(config.background_wait_seconds) or config.background_wait_seconds < 1:
+        raise ValueError("background_wait_seconds must be a whole number of at least 1")
+    if not isinstance(config.stop_background_for_urgent, bool):
+        raise ValueError("stop_background_for_urgent must be true or false")
+    named_networks(config.voice_callers)
+    if not isinstance(config.owner_key_file, str):
+        raise ValueError("owner_key_file must be the path of a file holding the owner's key, or empty for none")
 
 
 def check_main_model(name) -> None:

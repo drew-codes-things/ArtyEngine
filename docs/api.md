@@ -5,7 +5,7 @@
 | `GET /`, `HEAD /` | Answers that the engine is running |
 | `GET /api/version` | The engine's own version |
 | `GET /api/tags` | Every model in the store and in `model_roots`, minus `internal_models`, then the `remote/` models of `remote_models` |
-| `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` was chosen ([configuration.md](configuration.md#automatic-context-size)); `processor` holds the thread counts, the processor library and why ([configuration.md](configuration.md#models-on-the-processor)) |
+| `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` (the context of one chat) was chosen; `slots` and `slots_note` say how many requests it answers at once ([configuration.md](configuration.md#automatic-context-size)); `processor` holds the thread counts, the processor library and why ([configuration.md](configuration.md#models-on-the-processor)) |
 | `POST /api/show` | Details, parameters, template, capabilities, model info, and `runnable` |
 | `POST /api/chat` | Streamed or not; tools; `think` (true, false, unset, a level); `format` (`"json"`, a schema); images; `keep_alive`; sampling; `num_ctx`; `num_gpu`; `truncate` ([below](#chats-longer-than-the-context)); `_debug_render_only` |
 | `POST /api/generate` | Prompts, streamed and not; an empty prompt loads a model, and with `keep_alive: 0` unloads it; `raw` prompts, with a `format` too; `suffix` fills in the middle |
@@ -17,8 +17,9 @@
 | `POST /api/copy` | A second name for a model |
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
-| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), and `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk) |
+| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), and `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
+| `POST /api/guess-test` | `{"model": "<model>"}`: measures whether guessing ahead helps the model ([how](configuration.md#guessing-ahead)). Served like the load test: only to the engine's own machine (403), and 409 when there is nothing to measure or a model is busy |
 | `GET /v1/models`, `GET /v1/models/<name>` | The models, the OpenAI way |
 | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` | Passed to the model's runtime with the model's own parameters as defaults; streamed as server-sent events; remote models answer chats |
 | `POST /v1/rerank`, `POST /rerank` | Reranking with a reranking model (pooling type rank) |
@@ -109,6 +110,32 @@ Marked messages must be the `system` or `developer` messages the chat starts wit
 any other role, or one that covers more than there is, answers 400. The answer to a request does not depend on the mark,
 and the mark is not passed on to the runtime or to a remote server. Other routes do not read it. What a caller promises
 with it is in [security.md](security.md#the-fixed-prompt-on-disk).
+
+## Priority and waiting
+
+Chat, generate, completion, infill, embedding, rerank, `/v1/responses` and `/v1/messages` requests may carry
+`"priority": "voice"`, `"chat"` or `"background"`; without it a request is `chat`. A `voice` from a caller that
+[may not claim it](configuration.md#slots-the-queue-and-priority) counts as `background`. Any other value answers 400.
+The engine takes the field out before the runtime sees the request. A request waits in the engine while the model's slots
+are busy ([order and limits](configuration.md#slots-the-queue-and-priority)); it answers 429 with a `Retry-After` header
+when too many are waiting and 503 when the engine stops while it waits. A client that closes its connection leaves the
+queue at once. One that only closes its sending side keeps its place; to tell the two apart, the engine sends an
+HTTP/1.1 client that did so one `100 Continue` while it waits, which HTTP clients skip, and an HTTP/1.0 client the
+first word of its answer, `HTTP/1.1`, ahead of the rest.
+Requests that take no slot (loading a model, `/tokenize`, `/detokenize`, `/apply-template`,
+`/v1/messages/count_tokens`, `/props`, `/slots`) don't wait here, and neither do chats to remote models.
+
+With `stop_background_for_urgent`, a stopped background answer says so, and the caller can ask again:
+
+- A streamed `/api/chat` or `/api/generate` answer ends with `"done": true` and `"done_reason": "preempted"`.
+- A streamed `/v1/chat/completions` or `/v1/completions` answer ends with `"finish_reason": "preempted"`, then
+  `[DONE]`. A streamed `/infill` ends with `"stop": true` and `"stop_type": "preempted"`.
+- A streamed `/completion`, `/v1/responses` or `/v1/messages` answer ends with an `event: error` whose message starts
+  with `preempted`.
+- An answer that is not streamed is a 503 whose error message starts with `preempted`; no part of it is delivered.
+
+`/api/status` has `queue`: `running` and `waiting` counted by kind, `longest_wait_seconds` and `queue_limit`, with
+nothing from the requests themselves.
 
 ## Models the engine cannot read
 

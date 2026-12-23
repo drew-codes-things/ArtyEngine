@@ -162,6 +162,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |
 | `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times |
 | `POST /api/load-test` | Times a model's load modes, from the engine's own machine only |
+| `POST /api/guess-test` | Measures whether [guessing ahead](docs/configuration.md#guessing-ahead) helps a model, from the engine's own machine only |
 | `POST /api/push` | **501** |
 
 Every answer carries `Server: arty-engine/<version>`. All endpoints, the cases that answer 501, 404 or 409, how leaked

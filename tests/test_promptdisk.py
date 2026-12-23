@@ -766,7 +766,7 @@ def test_the_settings_file_is_looked_at_while_the_engine_runs(machine, tmp_path,
             while machine.files() and time.monotonic() < deadline:
                 time.sleep(0.01)
             assert machine.files() == []
-    monkeypatch.setattr(server, "ThreadingHTTPServer", ServesUntilTheFilesAreGone)
+    monkeypatch.setattr(server, "EngineServer", ServesUntilTheFilesAreGone)
     monkeypatch.setattr(server, "make_handler", lambda engine: None)
     monkeypatch.setattr(server.signal, "signal", lambda *arguments: None)
     server.main(["--config", str(path)])

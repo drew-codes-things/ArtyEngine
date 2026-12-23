@@ -3,6 +3,8 @@ import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+STOP_POLL_SECONDS = 0.5
+
 
 class FakeRunnerServer:
     def __init__(self, port: int, replies: dict, loading: bool = False, api_key: str = ""):
@@ -33,6 +35,19 @@ class FakeRunnerServer:
                 self.wfile.write(data)
                 self.wfile.flush()
                 self.close_connection = True
+
+            def _send_live_stream(self, events, ending: str):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    for event in events:
+                        self.wfile.write(f"{event}{ending}".encode())
+                        self.wfile.flush()
+                except OSError:
+                    pass
 
             def _refused(self) -> bool:
                 if not server.api_key or self.path == "/health" or self.headers.get("Authorization") == f"Bearer {server.api_key}":
@@ -71,6 +86,8 @@ class FakeRunnerServer:
                     self._send(200, ("\n\n".join(reply["sse"]) + "\n\n").encode(), "text/event-stream")
                 elif "cut_sse" in reply:
                     self._send_cut_stream("".join(f"{event}\n\n" for event in reply["cut_sse"]).encode())
+                elif "live_sse" in reply:
+                    self._send_live_stream(reply["live_sse"], reply.get("ending", "\n\n"))
                 elif "raw_sse" in reply:
                     self._send_cut_stream(reply["raw_sse"].encode())
                 elif "error" in reply:
@@ -79,7 +96,7 @@ class FakeRunnerServer:
                     self._send(200, reply["json"])
 
         self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.http.serve_forever, args=(STOP_POLL_SECONDS,), daemon=True)
         self.thread.start()
 
     def close(self):
@@ -126,15 +143,15 @@ class FakeProcess:
 
 
 class FakeLauncher:
-    def __init__(self, replies: dict | None = None, fail: bool = False, loading_when=None):
+    def __init__(self, replies: dict | None = None, fail: bool = False, loading_when=None, fail_when=None):
         self.replies = replies or {}
-        self.fail = fail
+        self.fail_when = fail_when or (lambda arguments: fail)
         self.loading_when = loading_when or (lambda arguments: False)
         self.launched: list[FakeProcess] = []
         self.environments: list[dict] = []
 
     def __call__(self, arguments, **kwargs):
-        process = FakeProcess(arguments, self.replies, self.fail, self.loading_when(arguments))
+        process = FakeProcess(arguments, self.replies, self.fail_when(arguments), self.loading_when(arguments))
         self.launched.append(process)
         self.environments.append(kwargs.get("env") or {})
         return process
