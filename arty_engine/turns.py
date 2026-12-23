@@ -238,15 +238,15 @@ def readable(connection: socket.socket, timeout: float) -> bool:
 
 
 class ClientWatch:
-    def __init__(self, connection: socket.socket, takes_interim_answers: bool):
+    def __init__(self, connection: socket.socket, begin_answer):
         self.connection = connection
-        self.takes_interim_answers = takes_interim_answers
+        self.begin_answer = begin_answer
         self.probed = False
         self.left = False
 
     def gone(self) -> bool:
         try:
-            self.left = self.left or self._stopped_sending() and self.takes_interim_answers and self._refuses_an_answer()
+            self.left = self.left or self._stopped_sending() and self._refuses_an_answer()
         except (OSError, ValueError):
             self.left = True
         return self.left
@@ -257,7 +257,7 @@ class ClientWatch:
     def _refuses_an_answer(self) -> bool:
         if self.probed:
             return self._was_reset()
-        self.connection.sendall(INTERIM_ANSWER)
+        self.begin_answer()
         self.probed = True
         deadline = time.monotonic() + RESET_WAIT_SECONDS
         while not self._was_reset():

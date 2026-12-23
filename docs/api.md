@@ -61,7 +61,8 @@ The engine takes the field out before the runtime sees the request. A request wa
 are busy ([order and limits](configuration.md#slots-the-queue-and-priority)); it answers 429 with a `Retry-After` header
 when too many are waiting and 503 when the engine stops while it waits. A client that closes its connection leaves the
 queue at once. One that only closes its sending side keeps its place; to tell the two apart, the engine sends an
-HTTP/1.1 client that did so one `100 Continue` while it waits, which HTTP clients skip.
+HTTP/1.1 client that did so one `100 Continue` while it waits, which HTTP clients skip, and an HTTP/1.0 client the
+first word of its answer, `HTTP/1.1`, ahead of the rest.
 Requests that take no slot (loading a model, `/tokenize`, `/detokenize`, `/apply-template`,
 `/v1/messages/count_tokens`, `/props`, `/slots`) don't wait here, and neither do chats to remote models.
 

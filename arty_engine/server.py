@@ -35,7 +35,7 @@ from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, 
 from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
-from .turns import BACKGROUND, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
+from .turns import BACKGROUND, INTERIM_ANSWER, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
 from .warm import WarmKeeper
 
 log = logging.getLogger("arty-engine")
@@ -584,8 +584,15 @@ def make_handler(engine: Engine):
             self.wfile.flush()
 
         def _turn(self, request: dict, may_stop: bool = True) -> Turn:
-            client = ClientWatch(self.connection, takes_interim_answers=self.request_version != "HTTP/1.0")
+            client = ClientWatch(self.connection, self._begin_answer)
             return Turn(self._kind_allowed(kind_of(request)), client.gone, may_stop)
+
+        def _begin_answer(self) -> None:
+            if self.request_version != "HTTP/1.0":
+                self.connection.sendall(INTERIM_ANSWER)
+                return
+            self.connection.sendall(self.protocol_version.encode())
+            self.protocol_version = ""
 
         def _kind_allowed(self, asked: str) -> str:
             if asked != VOICE or engine.voice_callers.allow(self.client_address[0], came_through_a_proxy(self.headers),

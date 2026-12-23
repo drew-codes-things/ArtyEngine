@@ -271,13 +271,15 @@ def test_only_a_full_queue_says_when_to_ask_again(start):
         assert status == expected and "Retry-After" not in headers
 
 
-def test_a_client_that_goes_away_leaves_the_queue_at_once(start):
+@pytest.mark.parametrize("version", [b"1.1", b"1.0"])
+def test_a_client_that_goes_away_leaves_the_queue_at_once(start, version):
     engine, runtime = start()
     first = hold(engine, runtime)
     address = urlsplit(engine.url)
     body = json.dumps({"model": MAIN, "messages": [{"role": "user", "content": "leaver"}]}).encode()
     connection = socket.create_connection((address.hostname, address.port))
-    connection.sendall(b"POST /api/chat HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
+    connection.sendall(b"POST /api/chat HTTP/%s\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s"
+                       % (version, len(body), body))
     until(lambda: waiting(engine) == 1, "the request never queued")
     closed = time.monotonic()
     connection.close()
