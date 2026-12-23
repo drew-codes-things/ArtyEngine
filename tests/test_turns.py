@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from arty_engine.config import Config
-from arty_engine.turns import STARTS_AHEAD_OF_A_SWAP, Turn, TurnQueue
+from arty_engine.turns import STARTS_AHEAD_OF_A_SWAP, Turn, TurnQueue, TurnRefused
 from engine_harness import RunningEngine, error_of, http_json
 
 MAIN = "qwen3:14b"
@@ -393,12 +393,14 @@ def test_a_chat_is_never_stopped_for_a_voice_request(start):
 
 class OneSlotPool:
     closing = False
+    slots = 1
+    awaited = ()
 
     def slots_for(self, name):
-        return 1
+        return self.slots
 
     def is_awaited(self, name):
-        return False
+        return name in self.awaited
 
 
 def entering(queue: TurnQueue, turn: Turn, order: list) -> threading.Thread:
@@ -447,3 +449,85 @@ def test_a_chat_that_waited_long_enough_goes_before_newer_voice_requests():
 def test_wrong_queue_settings_are_refused(settings):
     with pytest.raises(ValueError):
         Config(**settings)
+
+
+def full_queue(holder: Turn, limit: int, waiting_kinds: list, stop_background: bool = False, promote_after: float = 600) -> TurnQueue:
+    queue = TurnQueue(OneSlotPool(), limit=limit, promote_after=promote_after, stop_background=stop_background)
+    queue._wait = lambda turn: None
+    queue.enter(holder, MAIN)
+    for kind in waiting_kinds:
+        queue.enter(Turn(kind), MAIN)
+    return queue
+
+
+def background_turn() -> Turn:
+    return Turn("background", may_stop=True)
+
+
+def test_a_refused_voice_request_stops_no_background_answer_without_a_queue():
+    background = background_turn()
+    queue = full_queue(background, 0, [], stop_background=True)
+    with pytest.raises(TurnRefused):
+        queue.enter(Turn("voice"), MAIN)
+    assert background.stoppable and not background.stopped
+    assert not queue.waiting and queue.running == [background]
+
+
+def test_a_refused_voice_request_stops_no_background_answer_beside_a_full_queue():
+    older, newer = background_turn(), background_turn()
+    queue = full_queue(older, 1, [], stop_background=True)
+    queue.pool.slots = 2
+    queue.enter(newer, MAIN)
+    queue.enter(Turn("voice"), MAIN)
+    before = list(queue.waiting)
+    assert (older.stopped, newer.stopped) == (False, True)
+    with pytest.raises(TurnRefused):
+        queue.enter(Turn("voice"), MAIN)
+    assert not older.stopped and list(queue.waiting) == before
+
+
+def test_a_voice_request_the_full_server_refuses_leaves_the_background_answer_running(start):
+    engine, runtime = start(stop_background_for_urgent=True, queue_limit=0)
+    background = hold(engine, runtime, priority="background", stream=True)
+    assert Call(engine, "voice", "voice").done().error[0] == 429
+    time.sleep(0.3)
+    runtime.gate("held first").set()
+    assert background.lines[-1]["done_reason"] == "stop"
+    assert_nothing_is_left(engine)
+
+
+@pytest.mark.parametrize("kind", ["voice", "chat"])
+def test_waiting_background_requests_never_get_a_more_urgent_one_refused(kind):
+    queue = full_queue(Turn(), 3, ["background"] * 3)
+    urgent = Turn(kind)
+    queue.enter(urgent, MAIN)
+    assert urgent in queue.waiting
+    with pytest.raises(TurnRefused):
+        queue.enter(Turn("background"), MAIN)
+
+
+def test_waiting_urgent_requests_count_against_a_background_one():
+    queue = full_queue(Turn(), 2, ["voice", "chat"])
+    with pytest.raises(TurnRefused):
+        queue.enter(Turn("background"), MAIN)
+
+
+class CountedKind(str):
+    reads = 0
+
+    def __eq__(self, other):
+        CountedKind.reads += 1
+        return str.__eq__(self, other)
+
+    __hash__ = str.__hash__
+
+
+def kind_reads_of_one_pass(count: int) -> int:
+    queue = full_queue(Turn(), count, [CountedKind("background")] * count, stop_background=True)
+    CountedKind.reads = 0
+    queue._pump()
+    return CountedKind.reads
+
+
+def test_the_work_of_one_pass_grows_in_step_with_the_requests_waiting():
+    assert kind_reads_of_one_pass(160) <= 5 * kind_reads_of_one_pass(40)

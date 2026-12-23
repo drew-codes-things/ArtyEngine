@@ -18,7 +18,7 @@
 | `flash_attn` | `auto` | Flash attention |
 | `batch`, `ubatch` | `1024`, `512` | Batch sizes |
 | `parallel` | `1` | Slots per model, or `"auto"` ([below](#slots-the-queue-and-priority)) |
-| `queue_limit` | `256` | How many requests may wait for a slot, over all models; one more answers 429 |
+| `queue_limit` | `256` | How many requests may wait for a slot, over all models; one more answers 429. Waiting background requests don't count against a voice or chat request |
 | `background_wait_seconds` | `600` | After waiting this long a request moves up one step (background to chat, chat to voice) |
 | `stop_background_for_urgent` | `false` | Stop a background answer when a voice or chat request needs its slot ([below](#slots-the-queue-and-priority)) |
 | `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
@@ -335,7 +335,9 @@ them as slots come free: `voice` first, then `chat` (the default), then `backgro
 ([the `priority` field](api.md#priority-and-waiting)). No background request starts while a voice or chat request
 waits, for any model. A request that has waited `background_wait_seconds` moves up one step, and another step after
 the same time again, so a stream of more urgent requests can't hold one back for ever. When `queue_limit` requests
-are waiting, the next one is told so at once (429).
+are waiting, the next one is told so at once (429) and changes nothing for the others. A voice or chat request counts
+only the voice and chat requests that wait, a background request counts all of them, so background work never gets a
+more urgent request refused and at most twice `queue_limit` requests wait.
 
 A model change still waits until the running answers are done. While another model waits to be loaded, at most 4
 more waiting requests of the loaded model start ahead of it.

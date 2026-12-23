@@ -14,7 +14,8 @@ from .translate import PREEMPTED, RequestError
 PRIORITY_FIELD = "priority"
 KINDS = ("voice", "chat", "background")
 DEFAULT_KIND = "chat"
-BACKGROUND_RANK = KINDS.index("background")
+BACKGROUND = "background"
+BACKGROUND_RANK = KINDS.index(BACKGROUND)
 POLL_SECONDS = 0.1
 HANDOVER_SECONDS = 2.0
 STARTS_AHEAD_OF_A_SWAP = 4
@@ -67,7 +68,7 @@ class TurnQueue:
         self.stop_background = stop_background
         self.clock = clock
         self.lock = threading.Lock()
-        self.waiting: list[Turn] = []
+        self.waiting: dict[Turn, None] = {}
         self.running: list[Turn] = []
         self.ahead: Counter[str] = Counter()
         self.arrivals = itertools.count()
@@ -76,13 +77,15 @@ class TurnQueue:
     def enter(self, turn: Turn, lane: str) -> None:
         with self.lock:
             turn.lane, turn.order, turn.arrived = lane, next(self.arrivals), self.clock()
-            self.waiting.append(turn)
-            self._pump()
+            self.waiting[turn] = None
+            now, busy, slots = self._grant_free_slots()
             turn.waited = not turn.granted.is_set()
-            if turn.waited and len(self.waiting) > self.limit:
-                self.waiting.remove(turn)
+            if turn.waited and self._others_that_count(turn) >= self.limit:
+                del self.waiting[turn]
+                self._pump()
                 raise TurnRefused(QUEUE_FULL_STATUS, f"{self.limit} requests are already waiting for a slot (queue_limit); "
                                                      "ask again later")
+            self._stop_background_in_the_way(now, busy, slots)
         try:
             self._wait(turn)
         except BaseException:
@@ -110,9 +113,9 @@ class TurnQueue:
 
     def leave(self, turn: Turn) -> None:
         with self.lock:
-            for turns in (self.waiting, self.running):
-                if turn in turns:
-                    turns.remove(turn)
+            self.waiting.pop(turn, None)
+            if turn in self.running:
+                self.running.remove(turn)
             self._pump()
 
     def queued(self, lane: str) -> bool:
@@ -130,7 +133,7 @@ class TurnQueue:
     def status(self) -> dict:
         with self.lock:
             now = self.clock()
-            pending = self.waiting + [turn for turn in self.running if not turn.started]
+            pending = [*self.waiting] + [turn for turn in self.running if not turn.started]
             started = [turn for turn in self.running if turn.started]
             longest = max((now - turn.arrived for turn in pending), default=0.0)
         return {"running": count_by_kind(started), "waiting": count_by_kind(pending),
@@ -140,22 +143,35 @@ class TurnQueue:
         return max(0, KINDS.index(turn.kind) - int((now - turn.arrived) // self.promote_after))
 
     def _urgent_pending(self, now: float) -> bool:
-        pending = self.waiting + [turn for turn in self.running if not turn.started]
+        pending = [*self.waiting] + [turn for turn in self.running if not turn.started]
         return any(self._rank(turn, now) < BACKGROUND_RANK for turn in pending)
 
     def _held_for_a_swap(self, lane: str) -> bool:
         return self.pool.is_awaited(lane) and self.ahead[lane] >= STARTS_AHEAD_OF_A_SWAP
 
+    def _others_that_count(self, turn: Turn) -> int:
+        if turn.kind == BACKGROUND:
+            return len(self.waiting) - 1
+        return sum(other.kind != BACKGROUND for other in self.waiting) - 1
+
     def _pump(self) -> None:
+        self._stop_background_in_the_way(*self._grant_free_slots())
+
+    def _ranked(self, now: float) -> list[tuple[int, Turn]]:
+        by_rank: list[list[Turn]] = [[] for _ in KINDS]
+        for turn in self.waiting:
+            by_rank[self._rank(turn, now)].append(turn)
+        if self._urgent_pending(now):
+            by_rank[BACKGROUND_RANK].clear()
+        return [(rank, turn) for rank, turns in enumerate(by_rank) for turn in turns]
+
+    def _grant_free_slots(self) -> tuple[float, Counter, dict[str, int]]:
         now = self.pumped_at = self.clock()
         for lane in [lane for lane in self.ahead if not self.pool.is_awaited(lane)]:
             del self.ahead[lane]
         busy = Counter(turn.lane for turn in self.running)
         slots: dict[str, int] = {}
-        for turn in sorted(self.waiting, key=lambda turn: (self._rank(turn, now), turn.order)):
-            rank = self._rank(turn, now)
-            if rank == BACKGROUND_RANK and self._urgent_pending(now):
-                continue
+        for rank, turn in self._ranked(now):
             if turn.lane not in slots:
                 slots[turn.lane] = self.pool.slots_for(turn.lane)
             if busy[turn.lane] >= slots[turn.lane] or self._held_for_a_swap(turn.lane):
@@ -164,17 +180,18 @@ class TurnQueue:
                 self.ahead[turn.lane] += 1
             busy[turn.lane] += 1
             self._grant(turn, rank, now)
-        if self.stop_background:
-            self._stop_background_in_the_way(now, busy, slots)
+        return now, busy, slots
 
     def _grant(self, turn: Turn, rank: int, now: float) -> None:
         turn.stoppable = self.stop_background and turn.may_stop and rank == BACKGROUND_RANK
         turn.granted_at = now
-        self.waiting.remove(turn)
+        del self.waiting[turn]
         self.running.append(turn)
         turn.granted.set()
 
     def _stop_background_in_the_way(self, now: float, busy: Counter, slots: dict) -> None:
+        if not self.stop_background:
+            return
         blocked = Counter(turn.lane for turn in self.waiting
                           if self._rank(turn, now) < BACKGROUND_RANK and busy[turn.lane] >= slots.get(turn.lane, 0))
         urgent = self._urgent_pending(now)
