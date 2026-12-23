@@ -1,0 +1,145 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
+
+import model_matrix
+from engine_harness import RunningEngine
+from every_model_type import EXPECTED_RECORDS, add_every_type
+from fake_store import INLINE_VISION, add_model
+
+GOOD_CALL = {"id": "c1", "type": "function", "function": {"name": "calculate", "arguments": "{\"expression\": \"12*15\"}"}}
+
+
+def message(**fields) -> dict:
+    return {"json": {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "", **fields}}]}}
+
+
+def working_chat(body: dict) -> dict:
+    if body.get("tools"):
+        return message(tool_calls=[GOOD_CALL])
+    if isinstance(body["messages"][-1]["content"], list):
+        return message(content="Red.")
+    if (body.get("chat_template_kwargs") or {}).get("enable_thinking"):
+        return message(content="42", reasoning_content="17 and 25 make 42")
+    return message(content="Hello to you")
+
+
+def working_embeddings(body: dict) -> dict:
+    return {"json": {"data": [{"index": index, "embedding": [0.1, 0.2 + index]} for index, _ in enumerate(body["input"])]}}
+
+
+def working_rerank(body: dict) -> dict:
+    return {"json": {"results": [{"index": index, "relevance_score": 0.9 if "Paris" in text else 0.1}
+                                 for index, text in enumerate(body["documents"])]}}
+
+
+WORKING = {"/v1/chat/completions": working_chat, "/v1/embeddings": working_embeddings, "/v1/rerank": working_rerank}
+
+
+class Bench:
+    def __init__(self, tmp_path):
+        self.tmp_path = tmp_path
+        self.engines = []
+
+    def run(self, replies: dict | None = None, only: str = "") -> tuple[int, dict]:
+        engine = RunningEngine(self.tmp_path, {**WORKING, **(replies or {})}, vram_budget_mb=100000, capability_records=True)
+        self.engines.append(engine)
+        config, output = self.tmp_path / "engine.json", self.tmp_path / "matrix.json"
+        config.write_text(json.dumps({"store": str(self.tmp_path / "own")}))
+        status = model_matrix.main([str(output), "--config", str(config), "--engine-url", engine.url, "--only", only])
+        return status, {entry["model"]: entry for entry in json.loads(output.read_text())["models"]}
+
+
+@pytest.fixture
+def bench(tmp_path):
+    add_every_type(tmp_path / "own")
+    made = Bench(tmp_path)
+    yield made
+    for engine in made.engines:
+        engine.close()
+
+
+def failures(entry: dict) -> dict:
+    return {check["check"]: check["why"] for check in entry["checks"] if check["result"] == "failed"}
+
+
+def test_every_type_is_checked_for_what_it_can_and_cannot_do(bench, capsys):
+    status, entries = bench.run()
+    assert status == 0, entries
+    assert {name: entry["capability_record"] for name, entry in entries.items()} == EXPECTED_RECORDS
+    checked = {name: [check["check"] for check in entry["checks"]] for name, entry in entries.items()}
+    assert checked == {
+        "plain:1": ["text", "tools refused", "pictures refused"],
+        "bare:1": ["text", "tools refused", "pictures refused"],
+        "experts:1": ["text", "tools", "pictures refused"],
+        "thinker:1": ["text", "tools", "pictures refused", "thinking"],
+        "sees:1": ["text", "tools refused", "vision"],
+        "hears:1": ["text", "tools refused", "pictures refused", "speech"],
+        "sees-and-hears:1": ["text", "tools refused", "vision", "speech"],
+        "embedder:1": ["embedding", "chat refused"],
+        "reranker:1": ["reranker", "chat refused"],
+        "speaker:1": ["speech"],
+    }
+    outcomes = {name: entry["outcome"] for name, entry in entries.items()}
+    assert outcomes == {**dict.fromkeys(EXPECTED_RECORDS, "passed"), "speaker:1": "not checked"}
+    assert "9 passed, 0 failed, 1 not checked" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("model, path, reply, check, why", [
+    ("plain:1", "/v1/chat/completions", message(content="  "), "text", "empty"),
+    ("experts:1", "/v1/chat/completions", message(content="180"), "tools", "no tool call"),
+    ("thinker:1", "/v1/chat/completions", message(content="42", tool_calls=[GOOD_CALL]), "thinking", "no thinking"),
+    ("sees:1", "/v1/chat/completions", message(content="Blue"), "vision", "red"),
+    ("embedder:1", "/v1/embeddings", {"json": {"data": [{"index": 0, "embedding": [0.0]}, {"index": 1, "embedding": [0.0]}]}},
+     "embedding", "all zero"),
+    ("embedder:1", "/v1/embeddings", {"json": {"data": [{"index": 0, "embedding": [0.1]}, {"index": 1, "embedding": [0.1]}]}},
+     "embedding", "same vector"),
+    ("reranker:1", "/v1/rerank", {"json": {"results": [{"index": 0, "relevance_score": 0.9}, {"index": 1, "relevance_score": 0.1}]}},
+     "reranker", "unrelated"),
+    ("reranker:1", "/v1/rerank", {"json": {"results": 3}}, "reranker", "wrong shape"),
+    ("plain:1", "/v1/chat/completions", {"error": "it fell over", "status": 500}, "text", "it fell over"),
+])
+def test_a_model_that_misbehaves_is_marked_failed(bench, capsys, model, path, reply, check, why):
+    status, entries = bench.run({path: reply}, only=model)
+    assert status == 1
+    assert why in failures(entries[model])[check]
+    assert f"FAILED       {model}" in capsys.readouterr().out
+
+
+def test_only_the_model_that_fails_is_marked(bench):
+    status, entries = bench.run({"/v1/embeddings": {"error": "no"}})
+    assert status == 1
+    assert [name for name, entry in entries.items() if entry["outcome"] == "failed"] == ["embedder:1"]
+
+
+def test_files_that_cannot_be_read_or_run_are_marked_failed(bench):
+    own = bench.tmp_path / "own"
+    add_model(own, "inline", "1", INLINE_VISION, {"v.blk.0.w": (10, 10)})
+    add_model(own, "broken", "1", {"general.architecture": "llama"}, {}).write_text("{")
+    status, entries = bench.run(only="inline:1,broken:1,absent:1")
+    assert status == 1
+    assert {name: list(failures(entry)) for name, entry in entries.items()} == {
+        "inline:1": ["runnable"], "broken:1": ["read"], "absent:1": ["read"]}
+
+
+def test_an_engine_that_does_not_answer_passes_no_refusal_check():
+    client = model_matrix.EngineClient("http://127.0.0.1:1", "plain:1", 5)
+    assert model_matrix.run_check("tools refused", model_matrix.check_tools_refused, client)["result"] == "failed"
+
+
+def test_a_request_passed_on_to_a_model_that_cannot_serve_it_is_a_failure(bench):
+    bench.run(only="sees:1")
+    client = model_matrix.EngineClient(bench.engines[0].url, "sees:1", 30)
+    outcome = model_matrix.run_check("pictures refused", model_matrix.check_pictures_refused, client)
+    assert outcome["result"] == "failed" and "cannot serve" in outcome["why"]
+
+
+def test_an_empty_store_checks_nothing_and_says_so(tmp_path, capsys):
+    config = tmp_path / "engine.json"
+    config.write_text(json.dumps({"store": str(tmp_path / "nothing")}))
+    assert model_matrix.main([str(tmp_path / "out.json"), "--config", str(config)]) == 1
+    assert "nothing was checked" in capsys.readouterr().err

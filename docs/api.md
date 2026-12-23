@@ -74,6 +74,16 @@ a model without them, text requests to an embedding, reranking or speech model, 
 This covers the `/api` and `/v1` routes, `/completion`, `/infill` and `/apply-template`. Remote models have no record and
 are not checked.
 
+`tools/model_matrix.py` is the check to run before a release. It asks a running engine for a short answer of every kind
+each installed model can give, checks that pictures and tools it cannot take are refused, prints one line per model and
+exits 1 when any model fails. It works with `capability_records` on or off, and loads every model in turn:
+
+```bash
+python3 tools/model_matrix.py matrix.json --config /srv/ai/arty-engine/engine.json
+```
+
+A speech model is marked `not checked`, because the engine has no speech route.
+
 ## Marking the fixed prompt
 
 `fixed_prompt` is an optional field of `POST /api/chat` and `POST /v1/chat/completions`. It says which part of the request
