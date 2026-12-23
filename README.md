@@ -82,6 +82,9 @@ is published as release `runtime-b12110`.
 - **Which file to pull.** `python3 -m arty_engine formats hf.co/<owner>/<repo>` (or `POST /api/formats`) names the
   quantisation that suits this machine's card or processor, its quality cost, and a smaller and a better one
   ([docs/api.md](docs/api.md#which-file-to-pull)).
+- **A card for each model.** With more than one card, a model can stay on one chosen card or be split over several, and
+  `python3 -m arty_engine gpu-layout` suggests a layout
+  ([docs/configuration.md](docs/configuration.md#choosing-a-card-for-each-model)).
 - **Speculative decoding.** Per model: a small draft model or n-gram speculation (`spec_type`, for example
   `ngram-mod`), which needs no draft model at all.
 - **Answers the way Arty expects.** Thinking comes back as `message.thinking`, tool call arguments come back as
@@ -161,6 +164,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank` | The OpenAI-style protocol, streamed as server-sent events |
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |
 | `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times |
+| `GET /api/gpu-layout` | The graphics cards and a suggested card for each model |
 | `POST /api/load-test` | Times a model's load modes, from the engine's own machine only |
 | `POST /api/push` | **501** |
 

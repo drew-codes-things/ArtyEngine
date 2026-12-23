@@ -37,7 +37,7 @@
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
-| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
+| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, [which card to use](#choosing-a-card-for-each-model), and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
 | `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
@@ -307,6 +307,44 @@ need it:
 Older engines do not know `named_runtimes` or the `runtime` setting and refuse to start with either in engine.json.
 To go back to an older engine, take both out of engine.json first, then put the older code back.
 
+## Choosing a card for each model
+
+On a machine with more than one graphics card, a model can be kept on one card or split over chosen ones with `gpu` in
+its `model_settings`:
+
+```json
+"model_settings": {
+  "example-model:8b": {"gpu": "GPU-11111111-aaaa-bbbb-cccc-222222222222"},
+  "example-model:70b": {"gpu": [
+    {"id": "GPU-11111111-aaaa-bbbb-cccc-222222222222", "weight": 22},
+    {"id": "GPU-33333333-dddd-eeee-ffff-444444444444", "weight": 10}
+  ]}
+}
+```
+
+- `auto`, the default, leaves the choice to the runtime, exactly as without the setting.
+- One card id keeps the whole model on that card. A list of two or more cards splits its layers over them by `weight`.
+- `/api/status` lists the cards under `cards`, each with `id`, `name`, `free_mb` and `total_mb`. The id belongs to the
+  card and stays the same when cards are added or numbered another way. A card whose driver gives no id has `id: null` and
+  can't be chosen.
+- `python3 -m arty_engine gpu-layout` (or `GET /api/gpu-layout`) lists the cards and suggests a layout. It works out what
+  each installed model needs at its own context size, else at `default_ctx`, and keeps a safety margin on each card's
+  total memory. The main model claims its place first, then models with settings, then the rest, largest first. Each goes
+  to the card with the least room left that still holds it, and a model too large for any one card is split. It prints the
+  settings and the `vram_budget_mb` to put in `engine.json`; it loads and changes nothing itself.
+- `vram_budget_mb` counts the models on all cards together, so raise it to what the cards hold together, or models on
+  different cards still unload each other.
+- When a chosen card is not there, loading the model fails with a message that names the missing id and the cards the
+  engine can use. The model never moves to another card by itself, and nothing is unloaded for it.
+- It works with the `cuda` and `rocm` backends; on another backend a model with a chosen card is refused when it loads. If
+  the engine itself runs with `CUDA_VISIBLE_DEVICES` (`cuda`) or `ROCR_VISIBLE_DEVICES` (`rocm`), that variable must list
+  card ids, not numbers, and only those cards can be chosen. On `rocm`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`
+  must not be set.
+- `devices`, `tensor_split`, `split_mode`, `main_gpu` and `rpc: always` can't stand beside a chosen card, and such a model
+  never uses RPC workers. A request's `main_gpu` is ignored for it. A split counts as a layout set by hand, so it gets no
+  [automatic context size](#automatic-context-size).
+- Older engines refuse to start with `gpu` in `model_settings`; take it out before going back to one.
+
 ## Remote models (outside OpenAI-compatible servers)
 
 `remote_models` names servers that speak the OpenAI chat API (`GET <url>/models`, `POST <url>/chat/completions`), such
@@ -381,7 +419,7 @@ Automatic sizing only fills a gap. It is not used, and the origin is `default` w
 - the config file names `default_ctx` and does not say `auto_ctx: true` (the shipped `deploy/engine.json` does, so it keeps its 24576);
 - `auto_ctx` is `false`;
 - the model's layout is set by hand: `gpu_layers`, `tensor_split`, `tensor_overrides`, `cpu_moe`, `cpu_moe_layers`,
-  `kv_offload`, `fit: false`, or a request that sets `num_gpu` above 0 (a fixed layout was tuned for one size);
+  `kv_offload`, `fit: false`, a `gpu` split over cards, or a request that sets `num_gpu` above 0 (a fixed layout was tuned for one size);
 - the free memory cannot be read, or the model file does not say what its attention looks like;
 - the model needs more than what is free even for `default_ctx` (the runtime then fits what it can, as it always did).
 
