@@ -19,9 +19,13 @@ def share_on(shares: tuple[CardShare, ...], ids: set[str]) -> float:
     return sum(share.weight for share in shares if share.id in ids) / sum(share.weight for share in shares)
 
 
-def last_value(arguments: list[str], flags: tuple[str, str]) -> str:
-    values = [value for flag, value in zip(arguments, arguments[1:]) if flag in flags]
-    return values[-1] if values else ""
+def last_value(arguments: list[str], flags: tuple[str, ...]) -> str:
+    last = ""
+    for argument, following in zip(arguments, [*arguments[1:], ""]):
+        flag, joined, value = argument.partition("=")
+        if flag in flags:
+            last = value if joined else following
+    return last
 
 
 def visible_in_order(cards: list[Card], backend: Backend, environment) -> tuple[list[Card], bool]:

@@ -295,6 +295,29 @@ def test_a_layout_the_runtime_cannot_change_needs_all_its_room(tmp_path, fixed):
     assert launcher.launched == []
 
 
+@pytest.mark.parametrize("extra_args", [["-ngl", 99], ["--gpu-layers", "all"], ["--n-gpu-layers", "99"], ["--fit", "off"], ["-fit", "0"],
+                                        ["-ngl", "auto", "-ngl=99"]])
+def test_layers_fixed_in_the_extra_arguments_need_all_their_room_and_unload_nothing_in_vain(tmp_path, extra_args):
+    pool, launcher = make_pool(tmp_path, ALL_ON_SMALL, extra_args={"first": extra_args})
+    needed = pool.estimate_mb(pool.plan(pool.store.get("first"), WIDE_CTX))
+    idle = load(pool, "second")
+    pool.cards = lambda: [a_card(SMALL, "Small", needed - 1, idle.estimate_mb)]
+    with pytest.raises(LoadError, match=f"at least {needed} MiB"):
+        load(pool, "first", ctx=WIDE_CTX)
+    assert idle.alive and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("settings, extra_args", [({}, ["-ngl", "0"]), ({}, ["-ngl", "auto"]), ({}, ["-ngl", "-1"]), ({}, ["--fit", "on"]),
+                                                  ({"gpu_layers": "all"}, ["-ngl", "auto"]), ({"fit": False}, ["--fit", "on"])])
+def test_layers_the_extra_arguments_leave_to_ram_or_to_the_runtime_still_load(tmp_path, settings, extra_args):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL, **settings}}, extra_args={"first": extra_args})
+    pool.cards = lambda: [a_card(SMALL, "Small", least_on_card_mb(pool))]
+    load(pool, "first", ctx=WIDE_CTX)
+    assert loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
 def test_gpu_layers_left_on_auto_still_lets_the_runtime_fit_the_model(tmp_path):
     pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL, "gpu_layers": "auto"}})
     pool.cards = lambda: [a_card(SMALL, "Small", least_on_card_mb(pool))]
@@ -515,6 +538,7 @@ ONE_BUSY = [a_card("GPU-a", "Twin", 24000), a_card("GPU-b", "Twin", 24000, 16000
     (UNLIKE, "cuda", "GPU-b", [], {"GPU-b": 1}),
     (TWINS, "cuda", None, ["--device", "CUDA1", "-dev", "CUDA0"], {"GPU-a": 1}),
     (TWINS, "cuda", None, ["-dev", "none"], {}),
+    (TWINS, "cuda", None, ["-dev=CUDA0"], {"GPU-a": 1}),
     (TWINS, "cuda", None, ["-sm", "none"], {"GPU-a": 1}),
     (TWINS, "cuda", None, ["--split-mode", "none", "--main-gpu", "1"], {"GPU-b": 1}),
     (TWINS, "cuda", None, ["-mg", "1"], {"GPU-a": 0.5, "GPU-b": 0.5}),

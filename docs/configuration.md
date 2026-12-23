@@ -342,7 +342,7 @@ its `model_settings`:
   and an image projector. When it would not even with the loaded models gone, the load fails with the room there is and
   nothing is unloaded. A split, or a layout set by hand, leaves the runtime nothing to fit, so it needs all its room.
 - When only busy models are in the way, the load waits for them and unloads nothing meanwhile. A model whose settings or automatic
-  context keep part of it in RAM (`gpu_layers`, `cpu_moe` and the like) is not held to this.
+  context keep part of it in RAM (`gpu_layers`, `cpu_moe` and the like, or `-ngl` in `extra_args`) is not held to this.
 - When a card is short of room, only models with memory on that card are unloaded for it. Where the driver does not tell
   how much each process uses (always on `rocm`), the engine goes by its estimates, by the cards a model was launched
   on and by the memory each had free then, and unloads a model only when the load then fits by those numbers. A model

@@ -115,6 +115,10 @@ UNQUANTIZED_CACHE_TYPES = ("f32", "f16", "bf16")
 CACHE_TYPE_FLAGS = {"-ctk": 0, "--cache-type-k": 0, "-ctv": 1, "--cache-type-v": 1}
 UNKNOWN_LIMIT_FOR_DEFAULT = 2 ** 31 - 1
 ON_THE_CPU = "=CPU"
+LAYERS_FLAGS = ("-ngl", "--gpu-layers", "--n-gpu-layers")
+FIT_FLAGS = ("-fit", "--fit")
+AUTO_LAYERS = ("auto", "-1")
+FIT_OFF = ("off", "disabled", "false", "0")
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
 
 
@@ -303,6 +307,21 @@ def is_reranker(model: Model) -> bool:
 def layout_of(plan: LaunchPlan) -> dict:
     asked = {key: plan.load_options[key] for key in ("gpu_layers", "main_gpu") if key in plan.load_options}
     return {**layout_for(plan.settings, with_workers=bool(plan.workers)), **split_layout(plan.card_shares), **asked}
+
+
+def passed_on_arguments(plan: LaunchPlan) -> list[str]:
+    return [] if plan.model.is_embedding else [str(item) for item in plan.extra_args]
+
+
+def with_passed_on_layout(plan: LaunchPlan) -> LaunchPlan:
+    arguments = passed_on_arguments(plan)
+    layers, fit = chosen_cards.last_value(arguments, LAYERS_FLAGS), chosen_cards.last_value(arguments, FIT_FLAGS)
+    asked = {}
+    if layers:
+        asked["gpu_layers"] = "auto" if layers in AUTO_LAYERS else int(layers) if layers.isdigit() else layers
+    if fit:
+        asked["fit"] = fit not in FIT_OFF
+    return replace(plan, settings={**plan.settings, **asked}, load_options={**plan.load_options, **asked})
 
 
 def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
@@ -713,7 +732,7 @@ class RunnerPool:
                            plan.run.get("parallel", self.config.parallel), plan.run.get("ubatch", self.config.ubatch))
 
     def _least_on_card_mb(self, plan: LaunchPlan, needed_mb: int) -> int:
-        if not runtime_fits_layers(plan):
+        if not runtime_fits_layers(with_passed_on_layout(plan)):
             return needed_mb
         weights = plan.model.model_path.stat().st_size - plan.model.gguf.per_layer_embedding_bytes
         movable_mb = int(weights / gpu.MIB) + self._cache_mb(plan, plan.model)
@@ -1261,8 +1280,8 @@ class RunnerPool:
         set_by_environment = any(name.startswith(RUNTIME_VARIABLE_PREFIX) for name in os.environ)
         if plan.workers or plan.model.projector_path or set_by_environment:
             return None
-        passed_on = [] if plan.model.is_embedding else [str(item) for item in plan.extra_args]
-        return chosen_cards.fractions_by_arguments(placement_arguments(plan) + passed_on, runner.cards_at_launch, self.backend, os.environ)
+        arguments = placement_arguments(plan) + passed_on_arguments(plan)
+        return chosen_cards.fractions_by_arguments(arguments, runner.cards_at_launch, self.backend, os.environ)
 
     def _is_counted_in_full(self, runner: Runner, readings: CardReadings) -> bool:
         return runner.process.pid not in readings.by_process and self._fractions_on_cards(runner) is None
@@ -1287,7 +1306,7 @@ class RunnerPool:
 
     @staticmethod
     def _is_held_to_its_cards(plan: LaunchPlan, needed_mb: int) -> bool:
-        return bool(plan.card_shares) and needed_mb > 0 and not keeps_part_in_ram(plan)
+        return bool(plan.card_shares) and needed_mb > 0 and not keeps_part_in_ram(with_passed_on_layout(plan))
 
     def _idle_models_can_make_room(self, plan: LaunchPlan, needed_mb: int) -> bool:
         if not self._is_held_to_its_cards(plan, needed_mb):
