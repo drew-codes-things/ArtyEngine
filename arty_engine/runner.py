@@ -1657,6 +1657,8 @@ class RunnerPool:
         with self.state:
             runner.latest_keep_alive = keep_alive
             runner.latest_holder = holder
+            if holder == UNRESTRICTED:
+                runner.held_until, runner.asked_by = {}, {}
             runner.asked_by[holder] = keep_alive
             runner.latest_keep_alive_noted = True
 

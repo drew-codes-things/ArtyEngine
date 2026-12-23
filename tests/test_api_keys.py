@@ -7,6 +7,7 @@ import urllib.request
 import pytest
 
 from arty_engine import callers, cli, keys, server
+from arty_engine import runner as runner_module
 from arty_engine.config import Config
 from arty_engine.keys import KeyLimitReached, KeyRing, hash_of, parse_api_keys
 from arty_engine.scrub import hide_secrets
@@ -451,6 +452,20 @@ def test_the_longest_hold_counts_when_two_keys_use_a_model_at_once(shared, done_
     for name in sorted(asked, key=lambda name: name != done_first):
         pool.release(runner, asked[name])
     assert seconds_held(shared) == [3600]
+
+
+@pytest.mark.parametrize("later,held", [(0, 300), (3600, 3600)])
+def test_a_managing_key_ends_an_earlier_hold_also_when_another_request_starts_after_it(shared, later, held):
+    pool, model = shared.engine.pool, shared.engine.store.get(CHAT)
+    ask(shared, "/api/generate", OTHER, {"model": CHAT, "keep_alive": -1})
+    shared.engine.open_answers.wait_until_sent(20)
+    asked = {runner_module.UNRESTRICTED: 300, "plain": later}
+    for name, keep_alive in asked.items():
+        runner, _ = pool.acquire(model, None)
+        pool.note_keep_alive(runner, keep_alive, name)
+    for keep_alive in asked.values():
+        pool.release(runner, keep_alive)
+    assert runner.expires_at is not None and seconds_held(shared) == [held]
 
 
 def test_a_hold_without_an_end_stays_without_one(shared):
