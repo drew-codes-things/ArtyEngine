@@ -228,6 +228,7 @@ def measure(pool: RunnerPool, model) -> dict:
 
 def _measure(pool: RunnerPool, model) -> dict:
     plan = pool.plan(model, None)
+    pool._check_chosen_cards(plan)
     if plan.uses_named_runtime:
         plan.runtime = pool._installed_runtime(plan)
     lookup, problem = pool.guesses.lookup_for(plan.runtime)
@@ -237,7 +238,7 @@ def _measure(pool: RunnerPool, model) -> dict:
         raise LoadTestRefused(f"there is nothing to measure for {model.name}: {problem or UNKNOWN_CARD}")
     if pool._would_use_workers(plan):
         raise LoadTestRefused(f"there is nothing to measure for {model.name}: it is spread over rpc workers")
-    pool._unload_everything_idle(GUESS_TEST)
+    pool._unload_everything_idle(GUESS_TEST, plan)
     estimate = pool.estimate_mb(plan)
     plan = replace(plan, thread_choice=pool._thread_choice(plan))
     slots = slots_of(pool.config, plan)

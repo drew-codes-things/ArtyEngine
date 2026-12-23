@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
+from . import cards as chosen_cards
 from . import gpu, loadmode, rpc, tuning
 from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING,
                       PLACEMENT_GPU_AND_RAM, UNKNOWN_CACHE_TYPE_BYTES, AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB,
@@ -31,8 +32,9 @@ from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
 from .guessahead import Guess, GuessAhead
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (AUTO_PARALLEL, FAIL, GUESS_AHEAD, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER,
-                             RUNTIME_CHOICE, layout_arguments, layout_for, run_arguments, run_settings, sizing_slots)
+from .model_settings import (AUTO_PARALLEL, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, LIST_SEPARATOR, NO_SPLIT, PROMPT_ON_DISK,
+                             RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, CardShare, card_shares, layout_arguments, layout_for,
+                             run_arguments, run_settings, sizing_slots, split_layout)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
@@ -124,12 +126,15 @@ UNREADABLE_NOTE = "free memory could not be read, so default_ctx is used"
 UNLOAD_NOTE = "default_ctx is used: it fits once an idle model is unloaded, which loading it does"
 LAYOUT_NOTE = "the layout is set by hand, so default_ctx is used"
 SHAPE_NOTE = "the model's attention shape is not in its file, so default_ctx is used"
-NO_SPLIT = "none"
 SIZED_BY_THE_ENGINE = (ORIGIN_AUTO, ORIGIN_DEFAULT)
 UNQUANTIZED_CACHE_TYPES = ("f32", "f16", "bf16")
 CACHE_TYPE_FLAGS = {"-ctk": 0, "--cache-type-k": 0, "-ctv": 1, "--cache-type-v": 1}
 UNKNOWN_LIMIT_FOR_DEFAULT = 2 ** 31 - 1
 ON_THE_CPU = "=CPU"
+LAYERS_FLAGS = ("-ngl", "--gpu-layers", "--n-gpu-layers")
+FIT_FLAGS = ("-fit", "--fit")
+AUTO_LAYERS = ("auto", "-1")
+FIT_OFF = ("off", "disabled", "false", "0")
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
 MOST_AUTO_SLOTS = 4
 FEWER_AUTO_SLOTS = (2, 1)
@@ -201,7 +206,7 @@ def gate_slots(asked) -> int:
 
 def lays_out_by_hand(settings: dict, load_options: dict) -> bool:
     return (any(key in settings for key in BY_HAND_SETTINGS) or settings.get("fit") is False
-            or "gpu_layers" in load_options)
+            or "gpu_layers" in load_options or len(card_shares(settings)) > 1)
 
 
 @dataclass
@@ -258,8 +263,12 @@ class LaunchPlan:
         return self.runtime_name != DEFAULT_RUNTIME_NAME
 
     @property
+    def card_shares(self) -> tuple[CardShare, ...]:
+        return () if self.cpu_only else card_shares(self.settings)
+
+    @property
     def rpc_mode(self) -> str:
-        if self.cpu_only or self.uses_named_runtime:
+        if self.cpu_only or self.uses_named_runtime or self.card_shares:
             return RPC_NEVER
         return self.settings.get("rpc", RPC_AUTO)
 
@@ -316,6 +325,12 @@ def may_leak_thinking(model: Model, template_source: Model, leaker_names: set[st
     return model.name in leaker_names or THINKING_SWITCH not in template_source.gguf.chat_template
 
 
+@dataclass(frozen=True)
+class CardReadings:
+    cards: list[gpu.Card]
+    by_process: dict[int, dict[str, int]]
+
+
 @dataclass
 class Runner:
     plan: LaunchPlan
@@ -332,6 +347,7 @@ class Runner:
     latest_keep_alive: float | None = None
     latest_keep_alive_noted: bool = False
     process_memory: Callable[[], dict[int, int]] = gpu.memory_by_process
+    cards_at_launch: list[gpu.Card] = field(default_factory=list)
     api_key: str = ""
     log_thread: threading.Thread | None = None
     key_file: Path | None = None
@@ -371,8 +387,23 @@ def is_reranker(model: Model) -> bool:
 
 def layout_of(plan: LaunchPlan) -> dict:
     asked = {key: plan.load_options[key] for key in ("gpu_layers", "main_gpu") if key in plan.load_options}
-    by_hand = {**layout_for(plan.settings, with_workers=bool(plan.workers)), **asked}
+    by_hand = {**layout_for(plan.settings, with_workers=bool(plan.workers)), **split_layout(plan.card_shares), **asked}
     return {**layout_for(plan.tuned.settings, with_workers=False), **by_hand}
+
+
+def passed_on_arguments(plan: LaunchPlan) -> list[str]:
+    return [] if plan.model.is_embedding else [str(item) for item in plan.extra_args]
+
+
+def with_passed_on_layout(plan: LaunchPlan) -> LaunchPlan:
+    arguments = passed_on_arguments(plan)
+    layers, fit = chosen_cards.last_value(arguments, LAYERS_FLAGS), chosen_cards.last_value(arguments, FIT_FLAGS)
+    asked = {}
+    if layers:
+        asked["gpu_layers"] = "auto" if layers in AUTO_LAYERS else int(layers) if layers.isdigit() else layers
+    if fit:
+        asked["fit"] = fit not in FIT_OFF
+    return replace(plan, settings={**plan.settings, **asked}, load_options={**plan.load_options, **asked})
 
 
 def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
@@ -382,6 +413,16 @@ def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
     keeps_experts = bool(plan.model.gguf.expert_bytes) and bool(layout.get("cpu_moe") or layout.get("cpu_moe_layers"))
     keeps_tensors = any(item.endswith(ON_THE_CPU) for item in layout.get("tensor_overrides", []))
     return keeps_layers or keeps_experts or keeps_tensors or plan.run.get("kv_offload") is False
+
+
+def keeps_part_in_ram(plan: LaunchPlan) -> bool:
+    return plan.ctx_placement == PLACEMENT_GPU_AND_RAM or is_laid_out_on_the_cpu(plan)
+
+
+def runtime_fits_layers(plan: LaunchPlan) -> bool:
+    layout = layout_of(plan)
+    by_hand = any(layout.get(key) for key in ("tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers"))
+    return layout.get("fit", True) and layout.get("gpu_layers", "auto") == "auto" and not by_hand
 
 
 def placement_arguments(plan: LaunchPlan) -> list[str]:
@@ -463,7 +504,7 @@ def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) 
 class RunnerPool:
     def __init__(self, config: Config, store: ModelStore, launcher=subprocess.Popen, memory=None, backend: Backend | None = None,
                  prober=rpc.probe, memories=None, ram=None, processor: Processor | None = None, disks=loadmode.disk_of,
-                 lock_limit=loadmode.lock_limit_bytes, drop_cache=None):
+                 lock_limit=loadmode.lock_limit_bytes, drop_cache=None, cards=None):
         self.backend = backend or resolve_backend(config)
         self.runtime_folder = config.runtime_folder
         self.config = replace(config, runner_binary=locate_binary(self.backend.runner_binary, SERVER),
@@ -479,9 +520,11 @@ class RunnerPool:
         self.launcher = launcher
         self.memory = memory or partial(gpu.card_memory, self.backend.memory_backend)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.memory_backend))
+        self.cards = cards or partial(gpu.listed_cards, self.backend.memory_backend)
         self.ram = ram or gpu.host_memory_available_mb
         self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
+        self.process_memory_by_card = partial(gpu.memory_by_process_and_card, self.backend.name)
         self.runners: dict[str, Runner] = {}
         self.loading: dict[int, Runner] = {}
         self.state = threading.Condition()
@@ -525,6 +568,8 @@ class RunnerPool:
         chosen = self._choose_context(model, ctx, settings, speculative, cpu_only, dict(load_options or {}))
         ctx = chosen.ctx
         load_options = dict(load_options or {})
+        if card_shares(settings):
+            load_options.pop("main_gpu", None)
         if load_options.get("batch", 0) > ctx:
             load_options["batch"] = ctx
         runtime_name = settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
@@ -684,7 +729,8 @@ class RunnerPool:
         ram = self.ram()
         if cpu_only:
             return MemoryReading(ram_free_mb=ram)
-        cards = self._cards_the_runner_can_use(settings)
+        shares = card_shares(settings)
+        cards = chosen_cards.chosen_memories(shares, self.cards()) if shares else self._cards_the_runner_can_use(settings)
         if not cards:
             return None
         with self.state:
@@ -692,13 +738,30 @@ class RunnerPool:
             alive = [runner for runner in self.runners.values() if runner.alive]
         leaving = [runner for runner in alive if runner is own or (credit_idle and runner.in_flight == 0)]
         staying = [runner for runner in alive if runner not in leaving]
-        measured = self.process_memory() if leaving else {}
-        returned = sum(measured.get(runner.process.pid) or runner.estimate_mb for runner in leaving)
+        if shares:
+            readings = self._read_cards()
+            returned = int(sum(runner.estimate_mb if self._is_counted_in_full(runner, readings)
+                               else sum(self._mb_on_card(runner, share.id, readings) for share in shares) for runner in leaving))
+        else:
+            measured = self.process_memory() if leaving else {}
+            returned = sum(measured.get(runner.process.pid) or runner.estimate_mb for runner in leaving)
         free = [card.free_mb for card in cards]
         free[0] += returned
         others = sum(runner.estimate_mb for runner in staying)
         return MemoryReading(gpu_free_mb=tuple(sorted(free, reverse=True)), ram_free_mb=ram,
                              gpu_cap_mb=max(0, self.config.vram_budget_mb - others))
+
+    def _reading_for_launch(self, plan: LaunchPlan) -> MemoryReading | None:
+        reading = self._memory_reading(plan.model.name, plan.settings, plan.cpu_only)
+        shares = plan.card_shares
+        if reading is None or len(shares) < 2:
+            return reading
+        with self.state:
+            leaving = [runner for runner in self.runners.values() if runner.name == plan.model.name]
+            room = self._room_without(leaving, shares, self._read_cards())
+        if room is None:
+            return None
+        return replace(reading, gpu_free_mb=tuple(int(room * chosen_cards.share_on(shares, {share.id})) for share in shares))
 
     def free_memory_for(self, name: str, settings: dict, cpu_only: bool) -> MemoryReading | None:
         return self._memory_reading(name, settings, cpu_only, credit_idle=True)
@@ -754,6 +817,18 @@ class RunnerPool:
             return "its runtime server is not executable"
         return ""
 
+    def _check_chosen_cards(self, plan: LaunchPlan, cpu_only: bool = False) -> None:
+        shares = () if cpu_only else card_shares(plan.settings)
+        problem = chosen_cards.problem_with(shares, self.cards(), self.backend, os.environ) if shares else ""
+        if problem:
+            raise LoadError(f"{plan.model.name} is set to run on chosen cards ({GPU_CHOICE} in model_settings), but {problem}")
+
+    def _room_mb(self, shares: tuple[CardShare, ...]) -> int | None:
+        if shares:
+            return chosen_cards.room_mb(shares, self.cards())
+        card = self.memory()
+        return card.free_mb if card else None
+
     def _launch_template(self, model: Model, donor: Model | None) -> Path | None:
         source = donor or model
         template = source.gguf.chat_template
@@ -771,19 +846,28 @@ class RunnerPool:
             path.write_text(template)
         return path
 
+    def _cache_mb(self, plan: LaunchPlan, model: Model) -> int:
+        if plan.model.is_embedding:
+            return 0
+        return kv_cache_mb(model, total_context(self.config, plan), plan.run.get("kv_cache_type", self.config.kv_cache_type),
+                           slots_of(self.config, plan), plan.run.get("ubatch", self.config.ubatch))
+
+    def _least_on_card_mb(self, plan: LaunchPlan, needed_mb: int) -> int:
+        if not runtime_fits_layers(with_passed_on_layout(plan)):
+            return needed_mb
+        weights = plan.model.model_path.stat().st_size - plan.model.gguf.per_layer_embedding_bytes
+        movable_mb = int(weights / gpu.MIB) + self._cache_mb(plan, plan.model)
+        return min(needed_mb, needed_mb - movable_mb + self.config.fit_target_mb)
+
     def full_estimate_mb(self, plan: LaunchPlan) -> int:
         files = plan.model.model_path.stat().st_size - plan.model.gguf.per_layer_embedding_bytes
         if plan.model.projector_path:
             files += plan.model.projector_path.stat().st_size
         if plan.draft_path:
             files += plan.draft_path.stat().st_size
-        cache_type = plan.run.get("kv_cache_type", self.config.kv_cache_type)
-        ctx, slots = total_context(self.config, plan), slots_of(self.config, plan)
-        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, ctx, cache_type, slots,
-                                                           plan.run.get("ubatch", self.config.ubatch))
-        if plan.draft_path and not plan.model.is_embedding:
-            draft = self.store.get(self.resolve_name(plan.speculative.draft))
-            kv += kv_cache_mb(draft, ctx, cache_type, slots, plan.run.get("ubatch", self.config.ubatch))
+        kv = self._cache_mb(plan, plan.model)
+        if plan.draft_path:
+            kv += self._cache_mb(plan, self.store.get(self.resolve_name(plan.speculative.draft)))
         return int(files / gpu.MIB) + kv + self.config.load_overhead_mb
 
     def estimate_mb(self, plan: LaunchPlan) -> int:
@@ -808,8 +892,11 @@ class RunnerPool:
                     return runner, 0.0
                 if plan.ctx_held and not self._is_loaded(model.name):
                     continue
+                self._check_chosen_cards(plan, cpu_only)
                 if plan.uses_named_runtime:
                     plan.runtime = self._installed_runtime(plan)
+                with self._swap_wait() as marked:
+                    self._wait_for_chosen_cards(plan, self.estimate_mb(plan), marked)
                 self._retire(model.name)
                 runner = self._load_and_record(plan, self._load)
                 with self.state:
@@ -905,6 +992,7 @@ class RunnerPool:
             if not model.runnable:
                 raise LoadError(model.unrunnable_reason)
             plan = self.plan(model, None)
+            self._check_chosen_cards(plan)
             if plan.uses_named_runtime:
                 plan.runtime = self._installed_runtime(plan)
             self._retire(model.name)
@@ -932,8 +1020,8 @@ class RunnerPool:
             return ram is None or self.full_estimate_mb(plan) <= ram
         with self.state:
             loaded_mb = sum(runner.estimate_mb for runner in self.runners.values())
-        card = self.memory()
-        return loaded_mb + estimate <= self.config.vram_budget_mb and (card is None or card.free_mb >= estimate)
+        room = self._room_mb(plan.card_shares)
+        return loaded_mb + estimate <= self.config.vram_budget_mb and (room is None or room >= estimate)
 
     def time_load_modes(self, model: Model) -> dict:
         with self._test_turn(LOAD_TEST):
@@ -962,6 +1050,7 @@ class RunnerPool:
 
     def _time_load_modes(self, model: Model) -> dict:
         plan = self.plan(model, None)
+        self._check_chosen_cards(plan)
         if plan.uses_named_runtime:
             plan.runtime = self._installed_runtime(plan)
         obstacle = loadmode.hand_set_or_unknown(plan.run, plan.extra_args, plan.runtime.runner_binary, self._would_use_workers(plan))
@@ -972,7 +1061,7 @@ class RunnerPool:
         facts = self._load_facts(plan)
         if facts is None:
             raise LoadTestRefused(f"there is nothing to time for {model.name}: {loadmode.UNKNOWN_DISK}")
-        self._unload_everything_idle(LOAD_TEST)
+        self._unload_everything_idle(LOAD_TEST, plan)
         estimate = self.estimate_mb(plan)
         plan = replace(plan, thread_choice=self._thread_choice(plan))
         modes = loadmode.allowed_modes(self._load_facts(plan) or facts)
@@ -997,7 +1086,8 @@ class RunnerPool:
         return bool(self.health.workers) and plan.rpc_mode != RPC_NEVER and (
             plan.rpc_mode == RPC_ALWAYS or self.full_estimate_mb(plan) > self.config.vram_budget_mb)
 
-    def _unload_everything_idle(self, test: str) -> None:
+    def _unload_everything_idle(self, test: str, plan: LaunchPlan) -> None:
+        self._check_room_on_chosen_cards(plan)
         with self.state:
             if any(runner.in_flight or self.queued(runner.name) for runner in self.runners.values()):
                 raise LoadTestRefused(f"a model is answering a request; start the {test} when it is done")
@@ -1046,8 +1136,7 @@ class RunnerPool:
 
     def _tune(self, model: Model, limits: Limits, cpu_only: bool, load_options: dict | None,
               asker_left: Callable[[], bool] | None) -> dict:
-        self._plan_for_tuning(model, cpu_only, load_options)
-        self._unload_everything_idle(TUNING)
+        self._unload_everything_idle(TUNING, self._plan_for_tuning(model, cpu_only, load_options))
         plan = self._with_guess_and_slots(self._plan_for_tuning(model, cpu_only, load_options))
         plan = replace(plan, load_choice=self._load_choice(plan), asker_left=asker_left)
         if shortage := self._shortage(plan, {}):
@@ -1075,6 +1164,7 @@ class RunnerPool:
 
     def _plan_for_tuning(self, model: Model, cpu_only: bool, load_options: dict | None) -> LaunchPlan:
         plan = self.plan(model, None, cpu_only, load_options)
+        self._check_chosen_cards(plan, cpu_only)
         if plan.uses_named_runtime:
             plan.runtime = self._installed_runtime(plan)
         obstacle = self._tuning_obstacle(plan)
@@ -1130,6 +1220,8 @@ class RunnerPool:
         given |= {name for name in ("batch", "ubatch", "kv_cache_type") if self.config.is_given(name)}
         if configured_for(self.config.speculative, plan.model.name, self.resolve_name) is not None:
             given.add("speculative")
+        if len(plan.card_shares) > 1:
+            given.add("tensor_split")
         return tuning.tuned_by_hand(given, plan.extra_args)
 
     def _guessing_is_settled(self, plan: LaunchPlan) -> str:
@@ -1139,7 +1231,7 @@ class RunnerPool:
 
     def _inputs_with(self, plan: LaunchPlan, settings: dict) -> SizingInputs | None:
         try:
-            reading = self._memory_reading(plan.model.name, plan.settings, plan.cpu_only)
+            reading = self._reading_for_launch(plan)
         except (OSError, ValueError) as error:
             log.warning("could not read the memory %s can use (%s)", plan.model.name, error)
             return None
@@ -1249,7 +1341,8 @@ class RunnerPool:
         files = [(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in plan.weight_files]
         return json.dumps([self._machine(), files, loadmode.runtime_identity(plan.runtime_name, plan.runtime.runner_binary),
                            plan.cpu_only, plan.guess.arguments, plan.run.get("parallel", self.config.parallel),
-                           slots_the_runtime_gets(self.config, plan)], sort_keys=True)
+                           slots_the_runtime_gets(self.config, plan),
+                           [(share.id, share.weight) for share in plan.card_shares]], sort_keys=True)
 
     def _tuned_choice(self, plan: LaunchPlan) -> TunedChoice:
         try:
@@ -1335,7 +1428,7 @@ class RunnerPool:
 
     def _load_as_planned(self, plan: LaunchPlan, purpose: str = "") -> Runner:
         if not purpose:
-            self._make_room(self.estimate_mb(plan), plan.model.name)
+            self._make_room(self.estimate_mb(plan), plan)
         plan = self._with_guess_and_slots(plan)
         failed: list[str] = []
         for fewer in fewer_slots(plan):
@@ -1408,7 +1501,7 @@ class RunnerPool:
         return UNKNOWN_SHAPE_SLOTS if kv_shape(plan.model.gguf).is_unknown else ""
 
     def _usable_for_slots(self, plan: LaunchPlan) -> int | None:
-        reading = self._memory_reading(plan.model.name, plan.settings, plan.cpu_only)
+        reading = self._reading_for_launch(plan)
         if reading is None:
             return None
         if plan.cpu_only:
@@ -1435,12 +1528,12 @@ class RunnerPool:
         return replace(choice, threads=threads, why=tuning.WINNER_USED) if threads and choice.threads else choice
 
     def _runs_on_the_processor(self, plan: LaunchPlan) -> bool:
-        if plan.cpu_only or plan.ctx_placement == PLACEMENT_GPU_AND_RAM or is_laid_out_on_the_cpu(plan):
+        if plan.cpu_only or keeps_part_in_ram(plan):
             return True
         return not plan.workers and self._cannot_fit_on_the_cards(plan)
 
     def _cannot_fit_on_the_cards(self, plan: LaunchPlan) -> bool:
-        cards = self.memories()
+        cards = chosen_cards.chosen_memories(plan.card_shares, self.cards()) if plan.card_shares else self.memories()
         if not cards:
             return False
         cache_types = cache_types_in(plan.extra_args, plan.run.get("kv_cache_type", self.config.kv_cache_type))
@@ -1664,40 +1757,150 @@ class RunnerPool:
                 del self.runners[name]
         self._stop(runner)
 
-    def _make_room(self, needed_mb: int, for_name: str) -> None:
-        if needed_mb == 0:
-            return
+    def _read_cards(self) -> CardReadings:
+        return CardReadings(self.cards(), self.process_memory_by_card() if self.runners else {})
+
+    def _mb_on_card(self, runner: Runner, card_id: str, readings: CardReadings) -> float:
+        if not runner.alive:
+            return 0
+        by_card = readings.by_process.get(runner.process.pid)
+        if by_card:
+            return by_card.get(card_id, 0)
+        fractions = self._fractions_on_cards(runner)
+        return runner.estimate_mb * (1 if fractions is None else fractions.get(card_id, 0))
+
+    def _fractions_on_cards(self, runner: Runner) -> dict[str, float] | None:
+        plan = runner.plan
+        if plan.card_shares:
+            return {share.id: chosen_cards.share_on(plan.card_shares, {share.id}) for share in plan.card_shares}
+        set_by_environment = any(name.startswith(RUNTIME_VARIABLE_PREFIX) for name in os.environ)
+        if plan.workers or plan.model.projector_path or set_by_environment:
+            return None
+        arguments = placement_arguments(plan) + passed_on_arguments(plan)
+        return chosen_cards.fractions_by_arguments(arguments, runner.cards_at_launch, self.backend, os.environ)
+
+    def _is_counted_in_full(self, runner: Runner, readings: CardReadings) -> bool:
+        return runner.process.pid not in readings.by_process and self._fractions_on_cards(runner) is None
+
+    def _room_without(self, leaving: list[Runner], shares: tuple[CardShare, ...], readings: CardReadings) -> int | None:
+        returned = {share.id: sum(self._mb_on_card(runner, share.id, readings) for runner in leaving) for share in shares}
+        return chosen_cards.room_mb(shares, readings.cards, returned)
+
+    def _room_to_make(self, plan: LaunchPlan, needed_mb: int, readings: CardReadings) -> int:
+        most_room = self._room_without(list(self.runners.values()), plan.card_shares, readings)
+        if most_room is None or most_room >= needed_mb:
+            return needed_mb
+        least_mb = self._least_on_card_mb(plan, needed_mb)
+        if most_room < least_mb:
+            raise LoadError(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, at least {least_mb} MiB "
+                            f"of it on them, and even with every loaded model unloaded there is room for only {most_room} MiB "
+                            "(other programs may use the rest)")
+        unloaded_first = [runner for runner in self.runners.values()
+                          if (runner.process.pid in readings.by_process or self._is_counted_in_full(runner, readings))
+                          and any(self._mb_on_card(runner, share.id, readings) for share in plan.card_shares)]
+        return max(least_mb, self._room_without(unloaded_first, plan.card_shares, readings)) if unloaded_first else least_mb
+
+    @staticmethod
+    def _is_held_to_its_cards(plan: LaunchPlan, needed_mb: int) -> bool:
+        return bool(plan.card_shares) and needed_mb > 0 and not keeps_part_in_ram(with_passed_on_layout(plan))
+
+    def _check_room_on_chosen_cards(self, plan: LaunchPlan) -> None:
+        needed_mb = self.estimate_mb(plan)
+        if self._is_held_to_its_cards(plan, needed_mb):
+            self._room_to_make(plan, needed_mb, self._read_cards())
+
+    def _busy_in_the_way(self, plan: LaunchPlan, needed_mb: int) -> list[Runner]:
+        if not self._is_held_to_its_cards(plan, needed_mb):
+            return []
+        readings = self._read_cards()
+        aim_mb = self._room_to_make(plan, needed_mb, readings)
+        everything = list(self.runners.values())
+        busy = [runner for runner in everything if self._is_busy_beside(plan, runner)]
+        busy_mb = sum(runner.estimate_mb for runner in busy)
+        if busy_mb and busy_mb + aim_mb > self.config.vram_budget_mb:
+            return busy
+        room = self._room_without([runner for runner in everything if runner not in busy], plan.card_shares, readings)
+        if room is None or room >= aim_mb:
+            return []
+        return self._holders_on(self._cards_needed_by(plan.card_shares), busy)
+
+    def _is_busy_beside(self, plan: LaunchPlan, runner: Runner) -> bool:
+        return runner.name != plan.model.name and (runner.in_flight > 0 or self.queued(runner.name))
+
+    def _wait_for_chosen_cards(self, plan: LaunchPlan, needed_mb: int, marked: set[str]) -> None:
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
+        with self.state:
+            while busy := self._busy_in_the_way(plan, needed_mb):
+                if time.monotonic() > deadline:
+                    raise LoadError(f"no room on the GPU for {plan.model.name}: the models in its way are busy")
+                self._mark_awaited(busy, marked)
+                self.state.wait(timeout=1)
+
+    @contextmanager
+    def _swap_wait(self):
         marked: set[str] = set()
         try:
-            self._evict_until_it_fits(needed_mb, for_name, deadline, marked)
+            yield marked
         finally:
             with self.state:
                 self.awaited.subtract(marked)
 
-    def _evict_until_it_fits(self, needed_mb: int, for_name: str, deadline: float, marked: set[str]) -> None:
+    def _mark_awaited(self, runners: list[Runner], marked: set[str]) -> None:
+        newly_awaited = {runner.name for runner in runners} - marked
+        marked.update(newly_awaited)
+        self.awaited.update(newly_awaited)
+        if newly_awaited:
+            self.swap_began()
+
+    def _cards_needed_by(self, shares: tuple[CardShare, ...]) -> set[str]:
+        if shares:
+            return {share.id for share in shares}
+        if not any(runner.plan.card_shares for runner in self.runners.values()):
+            return set()
+        card = gpu.measured_card(self.cards(), self.backend.memory_backend)
+        return {card.id} if card and card.id else set()
+
+    def _holders_on(self, wanted: set[str], holders: list[Runner]) -> list[Runner]:
+        if not wanted:
+            return holders
+        readings = self._read_cards()
+        return [runner for runner in holders if any(self._mb_on_card(runner, card_id, readings) for card_id in wanted)]
+
+    def _make_room(self, needed_mb: int, plan: LaunchPlan) -> None:
+        if needed_mb == 0:
+            return
+        deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
+        with self._swap_wait() as marked:
+            self._evict_until_it_fits(needed_mb, plan, deadline, marked)
+
+    def _evict_until_it_fits(self, needed_mb: int, plan: LaunchPlan, deadline: float, marked: set[str]) -> None:
+        for_name = plan.model.name
         while True:
             with self.state:
+                self._wait_for_chosen_cards(plan, needed_mb, marked)
+                held = self._is_held_to_its_cards(plan, needed_mb)
+                aim_mb = self._room_to_make(plan, needed_mb, self._read_cards()) if held else needed_mb
                 ours = sum(runner.estimate_mb for runner in self.runners.values())
-                within_budget = ours + needed_mb <= self.config.vram_budget_mb
-                card = self.memory()
-                fits_card = card is None or card.free_mb >= needed_mb
+                within_budget = ours + aim_mb <= self.config.vram_budget_mb
+                room = self._room_mb(plan.card_shares)
+                fits_card = room is None or room >= aim_mb
                 if within_budget and fits_card:
+                    if aim_mb < needed_mb:
+                        log.warning("%s needs ~%d MiB but its chosen card has room for only %s MiB; the model runner will fit what "
+                                    "it can and keep the rest in RAM", for_name, needed_mb, room)
                     return
-                on_card = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
-                idle = sorted((runner for runner in on_card if runner.in_flight == 0 and not self.queued(runner.name)),
+                holders = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
+                on_card = [] if fits_card else self._holders_on(self._cards_needed_by(plan.card_shares), holders)
+                in_the_way = on_card or ([] if within_budget else holders)
+                idle = sorted((runner for runner in in_the_way if runner.in_flight == 0 and not self.queued(runner.name)),
                               key=lambda runner: runner.last_used)
-                if not idle and not on_card:
+                if not in_the_way:
                     if not fits_card:
                         log.warning("%s needs ~%d MiB but only %d MiB is free on the card (used by other programs); "
-                                    "the model runner will fit what it can", for_name, needed_mb, card.free_mb)
+                                    "the model runner will fit what it can", for_name, needed_mb, room)
                     return
                 if not idle:
-                    newly_awaited = {runner.name for runner in on_card} - marked
-                    marked.update(newly_awaited)
-                    self.awaited.update(newly_awaited)
-                    if newly_awaited:
-                        self.swap_began()
+                    self._mark_awaited(in_the_way, marked)
                     if time.monotonic() > deadline:
                         raise LoadError(f"no room on the GPU for {for_name}: every loaded model is busy")
                     self.state.wait(timeout=1)
@@ -1712,6 +1915,10 @@ class RunnerPool:
     def _log_path(self, name: str) -> Path:
         return self.state_dir / "logs" / f"{safe_file_name(name)}.log"
 
+    def _cards_to_split_over(self, plan: LaunchPlan) -> list[gpu.Card]:
+        is_beside_chosen_cards = any(card_shares(settings) for settings in self.config.model_settings.values())
+        return self.cards() if is_beside_chosen_cards and not plan.card_shares and not plan.cpu_only else []
+
     def _launch(self, plan: LaunchPlan, estimate: int, restores_prompt: bool = True) -> Runner:
         if self.closing:
             raise LoadAborted("the engine is stopping")
@@ -1725,6 +1932,8 @@ class RunnerPool:
         environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
+        if plan.card_shares:
+            environment[self.backend.card_list_variable] = LIST_SEPARATOR.join(share.id for share in plan.card_shares)
         if plan.capped_from:
             log.info("%s was asked for a context of %d; its max_ctx caps it at %d", plan.model.name, plan.capped_from,
                      plan.settings["max_ctx"])
@@ -1736,10 +1945,12 @@ class RunnerPool:
         log.info("loading %s (ctx %d, ~%d MiB here%s): %s", plan.model.name, plan.ctx, estimate, on_workers, " ".join(arguments[1:]))
         runner = None
         try:
+            cards_at_launch = self._cards_to_split_over(plan)
             process = self.launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
                                     start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
-                            api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan))
+                            api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan),
+                            cards_at_launch=cards_at_launch)
             with self.state:
                 self.loading[id(runner)] = runner
             try:

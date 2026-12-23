@@ -93,6 +93,15 @@ curl -s localhost:11438/api/version
 curl -s localhost:11438/api/tags
 ```
 
+With more than one graphics card, ask the running engine to find the cards and suggest which one each model should use,
+then add the settings it prints to `engine.json` and restart the service
+([how it chooses](configuration.md#choosing-a-card-for-each-model)):
+
+```bash
+cd /srv/ai/arty-engine/src
+python3 -m arty_engine gpu-layout --engine http://127.0.0.1:11438
+```
+
 To run it in a terminal instead:
 
 ```bash

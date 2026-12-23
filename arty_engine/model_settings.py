@@ -1,5 +1,7 @@
 import math
+import re
 import sys
+from dataclasses import dataclass
 
 from .durations import parse_keep_alive
 from .store import ModelNotFound, parse_name
@@ -8,7 +10,8 @@ RPC_AUTO, RPC_ALWAYS, RPC_NEVER = "auto", "always", "never"
 RPC_MODES = (RPC_AUTO, RPC_ALWAYS, RPC_NEVER)
 LOAD_LOCALLY, FAIL = "local", "fail"
 WHEN_WORKERS_DOWN = (LOAD_LOCALLY, FAIL)
-SPLIT_MODES = ("none", "layer", "row", "tensor")
+NO_SPLIT = "none"
+SPLIT_MODES = (NO_SPLIT, "layer", "row", "tensor")
 SWITCH_WORDS = ("on", "off", "auto")
 LOAD_MODES = ("auto", "none", "mmap", "mlock", "mmap+mlock", "dio")
 ROPE_SCALING = ("none", "linear", "yarn")
@@ -22,6 +25,17 @@ PROMPT_ON_DISK = "prompt_on_disk"
 GUESS_AHEAD = "guess_ahead"
 LIST_SEPARATOR = ","
 AUTO_PARALLEL = "auto"
+GPU_CHOICE, ANY_CARD = "gpu", "auto"
+CARD_ID = re.compile(r"GPU-[0-9A-Za-z-]+")
+SHARE_KEYS = {"id", "weight"}
+SMALLEST_WEIGHT, LARGEST_WEIGHT = 0.001, 1_000_000_000
+SET_BY_POSITION = ("devices", "tensor_split", "split_mode", "main_gpu")
+
+
+@dataclass(frozen=True)
+class CardShare:
+    id: str
+    weight: float = 1
 
 
 def whole(lowest: int = 0):
@@ -105,6 +119,35 @@ def adapters(value, name: str) -> list[dict]:
     return value
 
 
+def card_id(value, name: str) -> str:
+    if not isinstance(value, str) or not CARD_ID.fullmatch(value):
+        raise ValueError(f"{name} must be a card id starting with GPU-, as /api/status lists them, not {value!r}")
+    return value
+
+
+def card_weight(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not SMALLEST_WEIGHT <= value <= LARGEST_WEIGHT:
+        raise ValueError(f"{name} must be a number above 0, from {SMALLEST_WEIGHT} to {LARGEST_WEIGHT}")
+    return value
+
+
+def gpu_choice(value, name: str):
+    if value == ANY_CARD:
+        return value
+    if isinstance(value, str):
+        return card_id(value, name)
+    if not isinstance(value, list) or len(value) < 2 or not all(isinstance(share, dict) and set(share) == SHARE_KEYS
+                                                                for share in value):
+        raise ValueError(f"{name} must be {ANY_CARD}, one card id, or a list of two or more "
+                         "{\"id\": ..., \"weight\": ...} objects")
+    for share in value:
+        card_id(share["id"], f"{name} id")
+        card_weight(share["weight"], f"{name} weight")
+    if len({share["id"] for share in value}) != len(value):
+        raise ValueError(f"{name} names the same card twice")
+    return value
+
+
 LAYOUT_CHECKS = {
     "gpu_layers": gpu_layers, "devices": plain_texts, "tensor_split": split_shares, "split_mode": one_of(SPLIT_MODES),
     "main_gpu": whole(0), "tensor_overrides": tensor_overrides, "cpu_moe": switch, "cpu_moe_layers": whole(0),
@@ -138,7 +181,7 @@ def idle_time(value, name: str):
 
 
 CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name, IDLE_SETTING: idle_time, PROMPT_ON_DISK: switch,
-                 GUESS_AHEAD: one_of(SWITCH_WORDS)}
+                 GUESS_AHEAD: one_of(SWITCH_WORDS), GPU_CHOICE: gpu_choice}
 LARGEST_CONTEXT = 2 ** 31 - 1
 
 
@@ -178,6 +221,17 @@ def check_one_model(model: str, settings, worker_names: set[str]) -> None:
         raise ValueError(f"{prefix}.rpc_workers names {', '.join(unknown_workers)}, which rpc_workers does not list")
     if settings.get("rpc") == RPC_ALWAYS and not worker_names:
         raise ValueError(f"{prefix}.rpc is always, but rpc_workers lists no workers")
+    check_beside_card_choice(prefix, settings)
+
+
+def check_beside_card_choice(prefix: str, settings: dict) -> None:
+    if not card_shares(settings):
+        return
+    by_position = [key for key in SET_BY_POSITION if key in settings]
+    if by_position:
+        raise ValueError(f"{prefix}: {GPU_CHOICE} names the cards itself, so {', '.join(by_position)} cannot be set beside it")
+    if settings.get("rpc") == RPC_ALWAYS:
+        raise ValueError(f"{prefix}: rpc always cannot be used with {GPU_CHOICE}, which keeps the model on cards of this machine")
 
 
 def check_model_settings(value, worker_names: set[str]) -> None:
@@ -248,6 +302,19 @@ def run_arguments(settings: dict) -> list[str]:
         arguments += ["--lora-scaled", LIST_SEPARATOR.join(f"{adapter['path']}:{number_text(adapter.get('scale', 1))}"
                                                            for adapter in settings["lora"])]
     return arguments
+
+
+def card_shares(settings: dict) -> tuple[CardShare, ...]:
+    choice = settings.get(GPU_CHOICE, ANY_CARD)
+    if choice == ANY_CARD:
+        return ()
+    if isinstance(choice, str):
+        return (CardShare(choice),)
+    return tuple(CardShare(share["id"], share["weight"]) for share in choice)
+
+
+def split_layout(shares: tuple[CardShare, ...]) -> dict:
+    return {"split_mode": "layer", "tensor_split": [share.weight for share in shares]} if len(shares) > 1 else {}
 
 
 def layout_for(settings: dict, with_workers: bool) -> dict:

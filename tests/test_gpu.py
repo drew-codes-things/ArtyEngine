@@ -51,6 +51,25 @@ def test_the_nvidia_reading_runs_the_same_query_as_before(tools):
     assert settings["timeout"] == gpu.SMI_TIMEOUT_SECONDS == 10 and settings["check"] is True
 
 
+def test_a_process_is_measured_on_each_card_it_uses(tools):
+    tools({"nvidia-smi": "41, 700, GPU-a\n41, 300, GPU-b\n42, [N/A], GPU-b\n43, 5\n"})
+    assert gpu.memory_by_process_and_card("cuda") == {41: {"GPU-a": 700, "GPU-b": 300}}
+    assert gpu.memory_by_process_and_card("rocm") == {}
+
+
+@pytest.mark.parametrize("unreadable", ["[N/A]", "", "[Not Supported]"])
+def test_a_process_row_without_a_card_id_is_not_counted_as_a_card(tools, unreadable):
+    tools({"nvidia-smi": f"41, 700, {unreadable}\n42, 500, GPU-b\n42, 100, {unreadable}\n"})
+    assert gpu.memory_by_process_and_card("cuda") == {42: {"GPU-b": 500}}
+
+
+def test_the_measured_card_is_the_one_card_memory_reads():
+    small, large = gpu.Card("GPU-a", "Small", GpuMemory(8, 0)), gpu.Card("GPU-b", "Large", GpuMemory(16, 0))
+    cards = [small, gpu.Card("GPU-c", "Unreadable", None), large]
+    assert gpu.measured_card(cards, "cuda") is small and gpu.measured_card(cards, "rocm") is large
+    assert gpu.measured_card([], "cuda") is None and gpu.measured_card([], "rocm") is None
+
+
 def test_no_nvidia_tool_reads_as_unknown(tools):
     tools({})
     assert gpu.card_memory("cuda") is None and gpu.memory_by_process("cuda") == {}
@@ -113,3 +132,38 @@ def test_any_card_memory_tries_nvidia_then_amd(tools):
     usage = {"total_vram": "2048 MB", "used_vram": "48 MB"}
     tools({"amd-smi": json.dumps([{"mem_usage": usage}])})
     assert gpu.any_card_memory() == GpuMemory(total_mb=2048, used_mb=48, source="amd-smi")
+
+
+def test_the_nvidia_listing_gives_each_card_its_id_name_and_memory(tools):
+    fake = tools({"nvidia-smi": "GPU-aa11-22, 24576, 1000, Test Card 24\nGPU-bb33-44, 12288, 300, Test Card, 12\n"})
+    assert gpu.listed_cards("cuda") == [gpu.Card("GPU-aa11-22", "Test Card 24", GpuMemory(24576, 1000, "nvidia-smi")),
+                                        gpu.Card("GPU-bb33-44", "Test Card, 12", GpuMemory(12288, 300, "nvidia-smi"))]
+    assert len(fake.calls) == 1
+
+
+def test_a_card_whose_memory_or_id_cannot_be_read_is_still_listed(tools):
+    tools({"nvidia-smi": "GPU-aa11, [N/A], [N/A], Shared Memory Card\n[N/A], 8192, 0, No Id Card\nbroken\n"})
+    assert gpu.listed_cards("cuda") == [gpu.Card("GPU-aa11", "Shared Memory Card", None),
+                                        gpu.Card("", "No Id Card", GpuMemory(8192, 0, "nvidia-smi"))]
+
+
+def test_the_amd_listing_builds_ids_from_the_unique_id_in_sysfs(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu, "driver_name", lambda device: gpu.AMD_DRIVER)
+    monkeypatch.setattr(gpu, "DRM_FOLDER", tmp_path)
+    described = {"card0": {"unique_id": "AB12CD34EF56AB12", "product_name": "Test Radeon", "mem_info_vram_total": 16 * GIB,
+                           "mem_info_vram_used": GIB},
+                 "card1": {"unique_id": "0000000000000000", "device": "0x744c"}, "card2": {}}
+    for card, files in described.items():
+        (tmp_path / card / "device").mkdir(parents=True)
+        for name, value in files.items():
+            (tmp_path / card / "device" / name).write_text(f"{value}\n")
+    listed = [gpu.Card("GPU-ab12cd34ef56ab12", "Test Radeon", GpuMemory(16384, 1024, "sysfs card0")),
+              gpu.Card("", "AMD card 0x744c", None), gpu.Card("", "AMD card", None)]
+    assert gpu.listed_cards("rocm") == gpu.listed_cards("vulkan") == listed
+
+
+def test_a_machine_without_a_readable_card_lists_none(tools):
+    fake = tools({})
+    assert gpu.listed_cards("cuda") == []
+    calls = len(fake.calls)
+    assert gpu.listed_cards("cpu") == [] and len(fake.calls) == calls

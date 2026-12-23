@@ -66,5 +66,6 @@ why. [api.md](api.md) has the details of each route.
 | Reranking | Models with rank pooling load in rerank mode |
 | Spreading a model over other machines' GPUs | `rpc_workers` ([rpc.md](rpc.md)) |
 | Layer placement: `gpu_layers`, `devices`, `tensor_split`, `split_mode`, `main_gpu`, `tensor_overrides`, `cpu_moe`, `cpu_moe_layers`, `fit` | `model_settings` |
+| One card, or a weighted split, per model by card id | `gpu` in `model_settings` ([how](configuration.md#choosing-a-card-for-each-model)) |
 | Memory mapping, locking, KV offload, NUMA, threads | `load_mode`, `kv_offload`, `numa`, `threads`, `prompt_threads` in `model_settings`; thread counts are [chosen from the processor](configuration.md#models-on-the-processor) when none are set |
 | Anything else | `extra_args` per model |

@@ -275,7 +275,8 @@ class GuessAhead:
         binary, stamped = found
         try:
             return {"model": plan.model.load_digest, "model_file": stamp(plan.model.model_path),
-                    "card": [*card, plan.settings.get("devices"), plan.settings.get("main_gpu")], "backend": self.backend.name,
+                    "card": [*card, plan.settings.get("devices"), plan.settings.get("main_gpu"),
+                             *([share.id, share.weight] for share in plan.card_shares)], "backend": self.backend.name,
                     "runtime": [loadmode.runtime_identity(plan.runtime_name, str(binary)), *stamped],
                     "start": self.start_settings(plan)}
         except (OSError, ValueError):

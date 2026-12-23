@@ -21,11 +21,12 @@ from functools import cached_property, partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import advisor, gpu, guesstest, recipes, remote, streamcalls, suggest, toolcalls, translate
+from . import advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .callers import VoiceCallers
 from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
+from .cards import listed_card_status
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
@@ -722,7 +723,8 @@ def make_handler(engine: Engine):
 
         def do_GET(self):
             self._dispatch({"/": self.root, "/api/tags": self.tags, "/api/ps": self.ps, "/api/version": self.version,
-                            "/api/workers": self.workers, "/api/status": self.status, "/v1/models": self.v1_models,
+                            "/api/workers": self.workers, "/api/status": self.status, "/api/gpu-layout": self.gpu_layout,
+                            "/v1/models": self.v1_models,
                             "/v1/models/": self.v1_model, "/props": self.props, "/slots": self.slots, "/metrics": self.metrics,
                             "/lora-adapters": self.lora_adapters, "/health": self.health})
 
@@ -786,6 +788,7 @@ def make_handler(engine: Engine):
                                   "hardware": engine.hardware.describe(backend, card, engine.pool.ram()),
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(card),
+                                  "cards": [listed_card_status(listed) for listed in engine.pool.cards()],
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": engine.loaded_entries(), "workers": engine.pool.workers_status(),
@@ -793,6 +796,9 @@ def make_handler(engine: Engine):
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe(),
                                   "tuning": engine.pool.tuning.describe()})
+
+        def gpu_layout(self):
+            self._send_json(200, layout.suggest(engine))
 
         def show(self):
             request = self._body()
@@ -1424,7 +1430,7 @@ def exit_on_terminate(*_) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
-                                            "arty-engine formats --help, arty-engine tune --help")
+                                            "arty-engine formats --help, arty-engine tune --help, arty-engine gpu-layout --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")
