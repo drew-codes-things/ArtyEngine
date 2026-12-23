@@ -294,6 +294,7 @@ def pool_with_two_models_of_which_only_the_second_is_measured(tmp_path, monkeypa
 def test_a_model_larger_than_its_card_leaves_an_unmeasured_model_there_beside_a_measured_one(tmp_path, monkeypatch):
     pool, measured, unmeasured = pool_with_two_models_of_which_only_the_second_is_measured(tmp_path, monkeypatch)
     pool.release(measured, FOREVER)
+    unmeasured.last_used = measured.last_used + 1
     monkeypatch.setattr(pool.config, "load_overhead_mb", 100)
     monkeypatch.setattr(pool, "_cache_mb", lambda plan, model: 100_000)
     load(pool, "first")
