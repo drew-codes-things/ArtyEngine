@@ -211,7 +211,7 @@ loaded or changed.
 The answer holds `suggested` (`null` when nothing fits), `why`, `models` (all that fit, best first), `left_out` (the others,
 each with `why`), `usable_mb`, `weak_machine`, `device`, `device_kind`, `backend`, `advice` and `notes`. Each model has
 `installed`, `pull` (the name for `/api/pull`), `size_mb`, `read_per_token_mb`, `memory_needed_mb`, `fits`, `sparse`,
-`checks`, `measured_tokens_per_second`, `estimated` and `why`.
+`size_unknown`, `checks`, `measured_tokens_per_second`, `estimated` and `why`.
 
 - A model must fit with its context, after the same safety margin and `load_overhead_mb` a load leaves. A sparse model (a
   mixture of experts) may keep its experts in RAM; a dense one must fit wholly. An integrated chip is given half of the
@@ -229,6 +229,8 @@ each with `why`), `usable_mb`, `weak_machine`, `device`, `device_kind`, `backend
   left out; one that was never checked comes after those that passed.
 - A model that is not installed is sized from its name (`3B`, `30B-A3B`, the quant) with a typical context cache, and says
   `estimated`. A vision projector it would bring is not counted. One whose name gives no size is left out.
+  A name that marks a mixture of experts without its total size (`17B-16E`, `8x7B`, `A3B` alone) says `size_unknown`, has
+  `null` sizes and `fits: "unknown"`, comes last and is never `suggested`; once installed it is sized from its file.
 
 ## Model names
 

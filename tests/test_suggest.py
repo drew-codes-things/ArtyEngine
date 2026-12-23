@@ -270,3 +270,35 @@ def test_speed_decides_between_models_of_equal_quality():
     models = [candidate("dense", 30, 300), candidate("sparse", 30, 30, weights_mb=300, sparse=True), candidate("better", 31, 310)]
     assert [model.name for model in ranked(models, False)] == ["better", "sparse", "dense"]
     assert [model.name for model in ranked(models, True)] == ["sparse", "dense", "better"]
+
+
+@pytest.mark.parametrize("name, repo", [
+    ("scout", "Llama-4-Scout-17B-16E"), ("llama-4-scout-17b-16e", "Scout-17B"), ("eight", "Mixed-8x7B"),
+    ("nine", "Mixed-8x22B-9B"), ("active", "Sparse-A3B"), ("worded", "SparseMoE-1B-7B"),
+])
+def test_experts_without_a_total_size_come_last_and_are_never_suggested(tmp_path, monkeypatch, catalogue, ask, name, repo):
+    unsized = f"hf.co/acme/{repo}-GGUF:Q4_K_M"
+    sources = {name: unsized, "tiny": SOURCES["tiny"]}
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)))
+    assert names_in(answer) == ["tiny", name] and answer["suggested"]["model"] == "tiny:latest"
+    entry = answer["models"][-1]
+    assert entry["size_unknown"] and entry["fits"] == "unknown" and entry["why"].startswith("size unknown")
+    assert {entry[key] for key in ("parameters", "size_mb", "read_per_token_mb", "memory_needed_mb")} == {None}
+    alone = ask(big_desktop(tmp_path / "alone", monkeypatch, short_names_file=catalogue({name: unsized})))
+    assert names_in(alone) == [name] and alone["suggested"] is None and "knows the size of" in alone["why"]
+
+
+@pytest.mark.parametrize("repo", ["Sparse-30B-A3B", "Sparse-30B-A3B-128E", "Dense-14B", "Small-E4B-8B"])
+def test_a_name_that_gives_the_total_size_is_sized(tmp_path, monkeypatch, catalogue, ask, repo):
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue({"model": f"hf.co/acme/{repo}-GGUF:Q4_K_M"})))
+    assert answer["suggested"]["size_unknown"] is False and answer["suggested"]["size_mb"] > 0
+
+
+def test_an_installed_mixture_of_experts_is_sized_from_its_file(tmp_path, monkeypatch, catalogue, ask):
+    scout = "hf.co/acme/Llama-4-Scout-17B-16E-GGUF:Q4_K_M"
+    engine = with_installed(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue({"scout": scout})),
+                            installed("scout", MOE, 40000, 109_000_000_000, expert_mb=36000, source=scout))
+    engine.is_installed = lambda name: name == "scout:latest"
+    answer = ask(engine)
+    assert names_in(answer) == ["scout"] and answer["suggested"]["parameters"] == 109_000_000_000
+    assert answer["suggested"]["size_mb"] == 40000 and not answer["suggested"]["size_unknown"]

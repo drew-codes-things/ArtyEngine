@@ -1,10 +1,11 @@
+import re
 from dataclasses import dataclass, field
 
 from . import gpu
 from .advisor import asked_context, bench_rate, bench_report, context_cost, name_words
 from .autoctx import VISION_BUFFER_MB, KvShape, gpu_usable_mb, usable_ram_mb
 from .backend import CPU
-from .formats import CARD, FITS, FORMATS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, Format, ranked_loss
+from .formats import CARD, FITS, FORMATS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT, Format, ranked_loss
 from .hardware import INTEGRATED
 from .naming import BILLION, MILLION, WORD, active_size_of, quant_of, quant_short, repo_name, size_of, text_of
 from .pull import installed_source_of
@@ -18,6 +19,7 @@ MOST_BITS_JUDGED = FORMATS["Q8_0"].bits
 TYPICAL_SHAPE = KvShape(full_elements=81920, window_elements=0, window_cells=0)
 NOT_A_CHAT_MODEL_WORDS = frozenset({"embed", "embedding", "embeddings", "rerank", "reranker"})
 UNIT = {"b": BILLION, "m": MILLION}
+EXPERTS = re.compile(r"(?<![a-z0-9])(?:\d+x\d+(?:\.\d+)?b|\d+e)(?![a-z0-9])|moe(?![a-z])", re.I)
 SPEED_NOTE = "speed is ranked by how much of a model is read for each token, not measured"
 
 
@@ -46,6 +48,7 @@ class Candidate:
     naming: dict = field(default_factory=dict)
     loss: float = 0.0
     model_words: frozenset = frozenset()
+    size_unknown: bool = False
 
     @property
     def needed_mb(self) -> int:
@@ -65,6 +68,8 @@ class Candidate:
 
 
 def fit_of(candidate: Candidate, room: Room) -> str:
+    if candidate.size_unknown:
+        return UNKNOWN_FIT
     if candidate.needed_mb <= room.usable_mb:
         return FITS
     keeps_the_rest_on_the_card = candidate.kept_on_card_mb + candidate.beside_mb <= room.usable_mb
@@ -94,12 +99,14 @@ def ranked(candidates: list[Candidate], is_weak: bool) -> list[Candidate]:
         large_enough = candidate.expected_quality >= LARGE_ENOUGH_SHARE * best
         proven_on_a_weak_machine = is_weak and candidate.passes_checks
         quality = 0.0 if is_weak else candidate.expected_quality
-        return (not (large_enough or proven_on_a_weak_machine), not candidate.passes_checks, -quality,
-                candidate.read_mb, not candidate.installed, candidate.name)
+        return (candidate.size_unknown, not (large_enough or proven_on_a_weak_machine), not candidate.passes_checks,
+                -quality, candidate.read_mb, not candidate.installed, candidate.name)
     return sorted(candidates, key=order)
 
 
 def reason_for(candidate: Candidate, room: Room) -> str:
+    if candidate.size_unknown:
+        return "size unknown: its name marks a mixture of experts without its total size, so whether it fits is unknown"
     parts = [f"it needs {candidate.needed_mb} MiB of the {room.usable_mb} MiB usable {room.place}"]
     if fit_of(candidate, room) == PARTLY:
         parts = [f"its experts can sit in processor memory and the rest fits in the {room.usable_mb} MiB usable {room.place}"]
@@ -116,10 +123,12 @@ def reason_for(candidate: Candidate, room: Room) -> str:
 
 def described(candidate: Candidate, room: Room) -> dict:
     checks = {"passed": candidate.checks[0], "cases": candidate.checks[1]} if candidate.checks else None
+    sizes = {"parameters": candidate.parameters, "size_mb": candidate.weights_mb, "read_per_token_mb": candidate.read_mb,
+             "memory_needed_mb": candidate.needed_mb}
     return {"model": candidate.name, **candidate.naming, "installed": candidate.installed,
-            "pull": None if candidate.installed else candidate.name, "parameters": candidate.parameters,
-            "sparse": candidate.sparse, "size_mb": candidate.weights_mb, "read_per_token_mb": candidate.read_mb,
-            "memory_needed_mb": candidate.needed_mb, "context_length": candidate.context, "fits": fit_of(candidate, room),
+            "pull": None if candidate.installed else candidate.name, "sparse": candidate.sparse,
+            **(dict.fromkeys(sizes) if candidate.size_unknown else sizes), "size_unknown": candidate.size_unknown,
+            "context_length": candidate.context, "fits": fit_of(candidate, room),
             "estimated": candidate.estimated, "checks": checks, "measured_tokens_per_second": candidate.speed,
             "why": reason_for(candidate, room)}
 
@@ -136,13 +145,14 @@ def answer_for(candidates: list[Candidate], left_out: list[dict], room: Room) ->
                 for candidate, better in better_quants if better]
     entries = [described(candidate, room)
                for candidate in ranked([candidate for candidate, better in better_quants if not better], room.is_weak)]
-    if not entries:
-        why = f"no model the engine knows fits in the {room.usable_mb} MiB usable {room.place}"
+    suggested = next((entry for entry in entries if not entry["size_unknown"]), None)
+    if suggested is None:
+        why = f"no model the engine knows the size of fits in the {room.usable_mb} MiB usable {room.place}"
     else:
         aim = ("the fastest that passes the checks, or else the fastest of the larger ones that fit" if room.is_weak
                else "the best expected quality among the models that fit, those that pass the checks first")
-        why = f"{entries[0]['model']} comes first as {aim}: {entries[0]['why']}"
-    return {"suggested": entries[0] if entries else None, "why": why, "models": entries, "left_out": left_out + refused}
+        why = f"{suggested['model']} comes first as {aim}: {suggested['why']}"
+    return {"suggested": suggested, "why": why, "models": entries, "left_out": left_out + refused}
 
 
 def code_checks(engine, report: dict, model_name: str) -> tuple | None:
@@ -196,12 +206,16 @@ def listed_candidate(engine, name: str, source: str, asked: int | None) -> Candi
     size, active = size_of("", [repo, tag], 0)
     quant = quant_of([tag, repo], None) or DEFAULT_QUANT
     known = FORMATS.get(quant)
-    if not size or known is None:
-        return None
-    parameters = int(float(size[:-1]) * UNIT[size[-1]])
     active_billions = active_size_of(active, [repo])
-    read_parameters = min(parameters, int(float(active_billions) * BILLION)) if active_billions else parameters
+    is_sparse = bool(active_billions) or any(EXPERTS.search(text) for text in (name, repo, tag))
+    if known is None or not (size or is_sparse):
+        return None
     context = asked or int(engine.config.default_ctx)
+    if is_sparse and not (size and active_billions):
+        return Candidate(name=name, parameters=0, weights_mb=0, read_mb=0, beside_mb=0, context=context, sparse=True,
+                         installed=False, loss=ranked_loss(known), model_words=model_words(source, quant), size_unknown=True)
+    parameters = int(float(size[:-1]) * UNIT[size[-1]])
+    read_parameters = min(parameters, int(float(active_billions) * BILLION)) if active_billions else parameters
     read_mb = int(read_parameters * known.bits / 8) // gpu.MIB
     return Candidate(name=name, parameters=parameters, weights_mb=int(parameters * known.bits / 8) // gpu.MIB, read_mb=read_mb,
                      beside_mb=typical_cache_mb(engine, context), context=context, sparse=read_parameters < parameters,
