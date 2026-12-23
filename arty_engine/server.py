@@ -117,6 +117,7 @@ class Engine:
         self.pool.resolve_name = self.resolved_name
         self.turns = TurnQueue(self.pool, config.queue_limit, config.background_wait_seconds, config.stop_background_for_urgent)
         self.pool.queued = self.turns.queued
+        self.pool.swap_began = self.turns.review
         self.pull_lock = threading.Lock()
         self.listing_lock = threading.Lock()
         self.leak_lock = threading.Lock()

@@ -428,6 +428,7 @@ class RunnerPool:
         self.waiting: Counter[str] = Counter()
         self.awaited: Counter[str] = Counter()
         self.queued = lambda name: False
+        self.swap_began = lambda: None
         self.crashes: Counter[str] = Counter()
         self.rested: set[str] = set()
         self.evictions = 0
@@ -1206,6 +1207,7 @@ class RunnerPool:
             deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
             self.awaited[name] += 1
             try:
+                self.swap_began()
                 while runner.in_flight and runner.alive and time.monotonic() < deadline:
                     self.state.wait(timeout=1)
             finally:
@@ -1251,6 +1253,8 @@ class RunnerPool:
                     newly_awaited = {runner.name for runner in on_card} - marked
                     marked.update(newly_awaited)
                     self.awaited.update(newly_awaited)
+                    if newly_awaited:
+                        self.swap_began()
                     if time.monotonic() > deadline:
                         raise LoadError(f"no room on the GPU for {for_name}: every loaded model is busy")
                     self.state.wait(timeout=1)

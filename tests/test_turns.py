@@ -436,6 +436,27 @@ def test_a_background_answer_that_is_not_streamed_is_stopped_with_a_503(start, p
     assert_nothing_is_left(engine)
 
 
+@pytest.mark.parametrize("slots", [1, 2])
+def test_a_voice_request_for_another_model_stops_every_background_answer_in_its_way(start, slots):
+    engine, runtime = start(stop_background_for_urgent=True, vram_budget_mb=1600, parallel=slots)
+    OneModelAtATime(engine)
+    background = [hold(engine, runtime, f"held {number}", "background", stream=True) for number in range(slots)]
+    voice = Call(engine, "voice", "voice", model=OTHER)
+    until(lambda: voice.result, "the voice request waited for the background answers")
+    assert [call.lines[-1]["done_reason"] for call in background] == ["preempted"] * slots
+    assert voice.answer["message"]["content"] == "echo voice"
+    assert_nothing_is_left(engine)
+
+
+def test_a_voice_request_with_another_context_stops_the_background_answer_in_its_way(start):
+    engine, runtime = start(stop_background_for_urgent=True, parallel=2)
+    background = hold(engine, runtime, priority="background", stream=True)
+    voice = Call(engine, "voice", "voice", options={"num_ctx": 2048})
+    until(lambda: voice.result, "the voice request waited for the background answer")
+    assert background.lines[-1]["done_reason"] == "preempted"
+    assert_nothing_is_left(engine)
+
+
 def test_a_chat_is_never_stopped_for_a_voice_request(start):
     engine, runtime = start(stop_background_for_urgent=True)
     chat = hold(engine, runtime, stream=True)

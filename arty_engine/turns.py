@@ -114,6 +114,10 @@ class TurnQueue:
             turn.started = True
             self._pump()
 
+    def review(self) -> None:
+        with self.lock:
+            self._pump()
+
     def leave(self, turn: Turn) -> None:
         with self.lock:
             self.waiting.pop(turn, None)
