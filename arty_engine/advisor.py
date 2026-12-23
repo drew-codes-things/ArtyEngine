@@ -1,6 +1,7 @@
 import json
 import logging
 import re
+import sys
 from dataclasses import replace
 from http import HTTPStatus
 from pathlib import Path
@@ -313,7 +314,7 @@ def bench_report(path: str) -> dict:
 def rate_of(value) -> float | None:
     if isinstance(value, dict):
         value = value.get("value")
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value <= sys.float_info.max:
         return None
     return float(value)
 

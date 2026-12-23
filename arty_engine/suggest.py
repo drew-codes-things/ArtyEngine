@@ -7,6 +7,7 @@ from .autoctx import VISION_BUFFER_MB, KvShape, gpu_usable_mb, usable_ram_mb
 from .backend import CPU
 from .formats import (CARD, FITS, FORMAT_TOKEN, FORMATS, NOTICEABLE_LOSS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT,
                       Format, ranked_loss)
+from .gguf import whole_number
 from .hardware import INTEGRATED
 from .naming import (ACTIVE, BILLION, MILLION, ROLE_WORDS, SIZE, WORD, active_size_of, family_in, quant_of, quant_short,
                      repo_name, size_of, text_of)
@@ -27,6 +28,7 @@ EXPERTS = re.compile(r"(?<![a-z0-9])(?:\d+x\d+(?:\.\d+)?b|\d+e)(?![a-z0-9])"
 OWNER_PREFIX = re.compile(r"([a-z0-9.-]+)_(?=[a-z]{2}[^_]*$)")
 FAMILY_OWNER_PREFIX = "meta-"
 SAME_SIZE_MARGIN = 0.1
+BETWEEN_NUMBERS = re.compile(r"(?<=\d)-(?=\d)")
 SPEED_NOTE = "speed is ranked by how much of a model is read for each token, not measured"
 
 
@@ -228,7 +230,7 @@ def expert_share_read(info) -> float:
 
 
 def parameters_named(size: str) -> int:
-    return int(float(size[:-1]) * UNIT[size[-1]]) if size else 0
+    return whole_number(float(size[:-1]) * UNIT[size[-1]]) if size else 0
 
 
 def without_owner(name: str) -> str:
@@ -246,7 +248,8 @@ def identity_of(name: str, quant: str, architecture: str = "") -> Identity:
     size, active = size_of("", [model_name], 0)
     left_out = {"latest", quant_short(quant)}
     parts = [part for part in name_parts(ACTIVE.sub("", SIZE.sub("", model_name, count=1))) if part not in left_out]
-    return Identity("".join(parts), parameters_named(size), active_size_of(active, [model_name]), architecture)
+    words = BETWEEN_NUMBERS.sub(".", "-".join(parts)).replace("-", "")
+    return Identity(words, parameters_named(size), active_size_of(active, [model_name]), architecture)
 
 
 def name_in_file(metadata: dict) -> str:
@@ -303,6 +306,8 @@ def listed_candidate(engine, name: str, source: str, asked: int | None) -> Candi
                          installed=False, naming=naming, loss=ranked_loss(known), identity=identity_of(source, quant),
                          size_unknown=True)
     parameters = parameters_named(size)
+    if not parameters:
+        return None
     read_parameters = min(parameters, int(float(active_billions) * BILLION)) if active_billions else parameters
     read_mb = int(read_parameters * known.bits / 8) // gpu.MIB
     return Candidate(name=name, parameters=parameters, weights_mb=int(parameters * known.bits / 8) // gpu.MIB, read_mb=read_mb,

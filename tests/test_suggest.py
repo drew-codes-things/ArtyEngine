@@ -271,6 +271,35 @@ def test_different_models_with_different_quants_are_both_kept(tmp_path, monkeypa
     assert names_in(answer) == ["middle-14b-q6_k", "middle-14b-coder-q4_k_m"]
 
 
+def test_versions_written_with_dashes_are_not_joined_into_another_number(tmp_path, monkeypatch, catalogue, ask):
+    sources = {**quants_of("Middle-1-2-14B", "Q6_K"), **quants_of("Middle-12-14B", "Q4_K_M"), **quants_of("Middle-1.2-14B", "IQ2_M")}
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)), num_ctx=8192)
+    assert names_in(answer) == ["middle-1-2-14b-q6_k", "middle-12-14b-q4_k_m"]
+    assert "is the same model" in why_left_out(answer)["middle-1.2-14b-iq2_m"]
+
+
+@pytest.mark.parametrize("digits", [300, 400])
+def test_a_size_in_a_file_too_large_to_be_one_is_no_size(tmp_path, monkeypatch, ask, digits):
+    named = {**QWEN3, "general.name": f"Middle-{'9' * digits}B"}
+    engine = with_installed(big_desktop(tmp_path, monkeypatch), installed("middle", named, 8000, 14_000_000_000))
+    assert names_in(ask(engine, num_ctx=8192)) == ["middle"]
+
+
+@pytest.mark.parametrize("size", ["0", "9" * 230])
+def test_a_listed_size_that_can_be_none_is_not_suggested(tmp_path, monkeypatch, catalogue, ask, size):
+    sources = {**quants_of("Middle-14B", "Q4_K_M"), "odd": f"hf.co/acme/Odd-{size}B-GGUF:Q4_K_M"}
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)), num_ctx=8192)
+    assert names_in(answer) == ["middle-14b-q4_k_m"] and "odd" in why_left_out(answer)
+
+
+@pytest.mark.parametrize("rate", ["1e999", "NaN", "-1", "9" * 400])
+def test_a_bench_rate_that_is_no_number_is_not_shown(tmp_path, monkeypatch, ask, rate):
+    report = tmp_path / "bench.json"
+    report.write_text(f'{{"speed:tiny": {{"generate_tokens_per_second": {rate}}}}}')
+    engine = with_installed(small_laptop(tmp_path, monkeypatch, bench_report=str(report)), installed("tiny", QWEN3, 350, 6))
+    assert ask(engine)["suggested"]["measured_tokens_per_second"] is None
+
+
 def test_speed_decides_between_models_of_equal_quality():
     models = [candidate("dense", 30, 300), candidate("sparse", 30, 30, weights_mb=300, sparse=True), candidate("better", 31, 310)]
     assert [model.name for model in ranked(models, ROOMY)] == ["better", "sparse", "dense"]
