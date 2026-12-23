@@ -121,6 +121,14 @@ reason, and still reads the card's memory with `nvidia-smi`. The CUDA version is
 the capability from `nvidia-smi`; when either cannot be read, or one card is new enough, `cuda` stays. This has been
 tested against fakes only, not on a real card.
 
+`/api/status` shows all of this under `hardware`: `ram` (`total_mb`, `available_mb`) and `vram` (`total_mb`, `free_mb`, the
+card the engine reads; on an integrated chip only the part set aside for it), `null` where it cannot be read; `device` (the
+one models run on) and `devices` (every one found), each with `name`, `vendor` and `kind`; `device_kind` (`discrete`,
+`integrated`, `unknown`, or `none` when models run on the processor); `backend`, `backend_reason`, and `advice`, one
+sentence that says what is used and, when a fitted device is not used or a card is too old for the CUDA build, which setting
+changes that. An AMD device is told apart by the revision of its `gpu_metrics` file, an Intel one by its place on the PCI
+bus. The devices are read once, the memory at each request. RAM and render devices are read on Linux only.
+
 ## Models on the processor
 
 When a model, or some of its layers, runs on the processor, the engine picks the thread counts itself. It reads the

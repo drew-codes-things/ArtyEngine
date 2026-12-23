@@ -14,6 +14,7 @@ import os
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
+from functools import cached_property
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +26,7 @@ from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
+from .hardware import FittedHardware, read_hardware
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
 from .processor import cpu_load_choice, read_processor, summary
@@ -117,6 +119,10 @@ class Engine:
         self.internal_names = {parse_name(name).display for name in config.internal_models}
         self.remotes = remote.Remotes(config.remote_models)
         self.warm = WarmKeeper(self.pool, self.store)
+
+    @cached_property
+    def hardware(self) -> FittedHardware:
+        return read_hardware(self.config, self.pool.backend)
 
     def report_leak_signs(self, model_name: str, splitter: translate.LeakSplitter | None) -> None:
         if splitter is None:
@@ -664,10 +670,11 @@ def make_handler(engine: Engine):
             self._send_json(200, {"workers": engine.pool.workers_status()})
 
         def status(self):
-            backend = engine.pool.backend
+            backend, card = engine.pool.backend, engine.pool.memory()
             self._send_json(200, {"version": VERSION, "gpu_backend": backend.name,
+                                  "hardware": engine.hardware.describe(backend, card, engine.pool.ram()),
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
-                                  "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
+                                  "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(card),
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
