@@ -506,6 +506,21 @@ def test_a_voice_request_for_another_model_stops_every_background_answer_in_its_
     assert_nothing_is_left(engine)
 
 
+def test_only_an_urgent_request_that_waits_for_the_swap_stops_a_background_answer(start):
+    engine, runtime = start(stop_background_for_urgent=True, vram_budget_mb=1600, parallel=2)
+    OneModelAtATime(engine)
+    background = hold(engine, runtime, priority="background", stream=True)
+    swap = Call(engine, "other model", "background", model=OTHER)
+    until(lambda: engine.engine.pool.is_awaited(MAIN), "the swap never waited")
+    assert Call(engine, "chat").answer["message"]["content"] == "echo chat"
+    assert [turn.stopped for turn in engine.engine.turns.running] == [False, False]
+    voice = Call(engine, "voice", "voice", model=OTHER)
+    until(lambda: voice.result, "the voice request waited for the background answer")
+    assert background.lines[-1]["done_reason"] == "preempted"
+    assert swap.done().error is None
+    assert_nothing_is_left(engine)
+
+
 def test_a_voice_request_with_another_context_stops_the_background_answer_in_its_way(start):
     engine, runtime = start(stop_background_for_urgent=True, parallel=2)
     background = hold(engine, runtime, priority="background", stream=True)
@@ -759,6 +774,7 @@ def test_only_the_model_that_must_make_way_loses_its_background_answers():
     queue = full_queue(here, 10, [], stop_background=True)
     queue.enter(elsewhere, "a third model")
     queue.enter(Turn("voice"), OTHER)
+    queue.load_needed()
     assert not here.stopped and not elsewhere.stopped
     queue.pool.awaited = (MAIN,)
     queue.review()

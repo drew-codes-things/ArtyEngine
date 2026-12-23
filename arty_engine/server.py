@@ -120,6 +120,7 @@ class Engine:
         self.turns = TurnQueue(self.pool, config.queue_limit, config.background_wait_seconds, config.stop_background_for_urgent)
         self.pool.queued = self.turns.queued
         self.pool.swap_began = self.turns.review
+        self.pool.load_needed = self.turns.load_needed
         self.voice_callers = VoiceCallers(config.voice_callers, config.owner_key_file)
         self.pull_lock = threading.Lock()
         self.listing_lock = threading.Lock()

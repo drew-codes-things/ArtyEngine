@@ -61,6 +61,8 @@ class Turn:
         self.granted = threading.Event()
         self.granted_at = 0.0
         self.started = False
+        self.thread = 0
+        self.needs_load = False
         self.waited = False
         self.stoppable = False
         self.stopped = False
@@ -83,6 +85,7 @@ class TurnQueue:
     def enter(self, turn: Turn, lane: str) -> None:
         with self.lock:
             turn.lane, turn.order, turn.arrived = lane, next(self.arrivals), self.clock()
+            turn.thread = threading.get_ident()
             self.waiting[turn] = None
             now, busy, slots = self._grant_free_slots()
             turn.waited = not turn.granted.is_set()
@@ -114,6 +117,13 @@ class TurnQueue:
     def start(self, turn: Turn) -> None:
         with self.lock:
             turn.started = True
+            self._pump()
+
+    def load_needed(self) -> None:
+        with self.lock:
+            for turn in self.running:
+                if turn.thread == threading.get_ident():
+                    turn.needs_load = True
             self._pump()
 
     def review(self) -> None:
@@ -154,6 +164,10 @@ class TurnQueue:
     def _urgent_pending(self, now: float) -> bool:
         pending = [*self.waiting] + [turn for turn in self.running if not turn.started]
         return any(self._rank(turn, now) < BACKGROUND_RANK for turn in pending)
+
+    def _urgent_held_up(self, now: float) -> bool:
+        held_up = [*self.waiting] + [turn for turn in self.running if turn.needs_load and not turn.started]
+        return any(self._rank(turn, now) < BACKGROUND_RANK for turn in held_up)
 
     def _held_for_a_swap(self, lane: str) -> bool:
         return self.pool.is_awaited(lane) and self.ahead[lane] >= STARTS_AHEAD_OF_A_SWAP
@@ -203,7 +217,7 @@ class TurnQueue:
             return
         blocked = Counter(turn.lane for turn in self.waiting
                           if self._rank(turn, now) < BACKGROUND_RANK and busy[turn.lane] >= slots.get(turn.lane, 0))
-        urgent = self._urgent_pending(now)
+        urgent = self._urgent_held_up(now)
         for lane in {turn.lane for turn in self.running}:
             here = [turn for turn in self.running if turn.lane == lane]
             swap_blocked = urgent and self.pool.is_awaited(lane)

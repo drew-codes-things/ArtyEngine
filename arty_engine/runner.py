@@ -434,6 +434,7 @@ class RunnerPool:
         self.awaited: Counter[str] = Counter()
         self.queued = lambda name: False
         self.swap_began = lambda: None
+        self.load_needed = lambda: None
         self.crashes: Counter[str] = Counter()
         self.rested: set[str] = set()
         self.evictions = 0
@@ -527,6 +528,7 @@ class RunnerPool:
 
     @contextmanager
     def _wanted_lock(self, name: str):
+        self.load_needed()
         with self.state:
             self.waiting[name] += 1
         try:
