@@ -2,6 +2,8 @@ import http.client
 import json
 import logging
 import socket
+import subprocess
+import sys
 import threading
 import time
 import urllib.request
@@ -19,7 +21,7 @@ WAIT_SECONDS = 20
 MEGABYTE = 1024 * 1024
 SHORT, LONG = "m4deUpX", "m4deUp" * 7
 MOST_SCRUB_SECONDS = 10
-RUNTIME_WORD = "ll" + "ama"
+RUNTIME_WORD, CORE_WORD = "ll" + "ama", "gg" + "ml"
 
 
 @pytest.fixture
@@ -102,6 +104,40 @@ def test_the_later_lines_of_a_prompt_in_the_engine_log_are_hidden_until_the_next
                                   "srv    operator(): done", TAGGED])
 def test_a_line_of_the_runtime_ends_a_prompt(line):
     assert LaterPromptLines().hide(["prompt: dear", "diary", line, "more"]) == ["prompt: dear", "(hidden)", line, "more"]
+
+
+LOADER = f"{RUNTIME_WORD}_model_loader"
+TEMPLATE_LINE = LOADER + ": - kv  22: tokenizer.chat_template str = {%- if tools %}\\n {{- '<|im_start|>..."
+LOAD_LINES = [f"{LOADER}: - type  f32:  113 tensors", "print_info: file format = GGUF V3 (latest)",
+              "load: control token: 151644 '<|im_start|>' is not marked as EOG", "load_tensors: offloading 28 layers to GPU"]
+FAILURE_TEXTS = [": failed to allocate a buffer of size 9", ": error loading model: unable to allocate the buffer"]
+FAILURE_LINES = [f"{CORE_WORD}_backend_buffer_type_alloc_buffer{FAILURE_TEXTS[0]}", f"{RUNTIME_WORD}_model_load{FAILURE_TEXTS[1]}"]
+FAILED_LOAD = ["srv    load_model: loading model", TEMPLATE_LINE, *LOAD_LINES, *FAILURE_LINES]
+
+
+@pytest.mark.parametrize("before", ["", "0.00.123.456 I "])
+def test_the_loader_s_lines_after_a_template_are_shown_down_to_the_failure(running, before):
+    model_log(running, "".join(scrub(f"{before}{line}\n") for line in FAILED_LOAD))
+    lines = http_json(f"{running.url}/api/logs?model={MODEL}")["lines"]
+    assert lines[1].endswith("str = {%- if tools %}\\n {{- '<|im_start|>(hidden)")
+    assert lines == [line_to_show(scrub(before + line)) for line in FAILED_LOAD]
+    assert lines[3] == before + LOAD_LINES[1] and lines[5] == before + LOAD_LINES[3]
+    assert lines[-2].endswith(FAILURE_TEXTS[0]) and lines[-1].endswith(FAILURE_TEXTS[1])
+
+
+def test_the_engine_log_says_why_a_model_with_a_template_did_not_load(running):
+    script = f"import sys\nfor line in {FAILED_LOAD!r}:\n    print(line)\nsys.exit(1)"
+    running.engine.pool.launcher = lambda arguments, **settings: subprocess.Popen([sys.executable, "-c", script], **settings)
+    assert error_of(lambda: http_json(f"{running.url}/api/generate", {"model": MODEL}))[0] == 500
+    shown = next(line for line in http_json(f"{running.url}/api/logs")["lines"] if "its last lines" in line)
+    assert "<|im_start|>" not in shown and FAILURE_TEXTS[0] in shown and shown.endswith(FAILURE_TEXTS[1])
+
+
+def test_a_prompt_stays_hidden_after_a_load_and_when_it_quotes_the_loader(running):
+    prompt = ["prompt: '<|im_start|>user", "dear diary", scrub(TEMPLATE_LINE), "print_info: my name", "load: more diary"]
+    model_log(running, "".join(f"{line}\n" for line in [*map(scrub, FAILED_LOAD), *prompt, TAGGED]))
+    lines = http_json(f"{running.url}/api/logs?model={MODEL}")["lines"]
+    assert lines[-len(prompt) - 1:] == ["prompt: (hidden)", *["(hidden)"] * (len(prompt) - 1), TAGGED]
 
 
 def test_a_prompt_that_began_before_the_part_that_is_read_stays_hidden(tmp_path, monkeypatch):

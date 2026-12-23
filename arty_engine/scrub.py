@@ -48,6 +48,7 @@ PROMPT_TEXT = re.compile(r"((?:(?:prompt|messages|content|(?<!con)text|input|ins
                          r"|<\|(?:im_start|start_header_id|system|user|assistant)\|>|<start_of_turn>|\[INST\])\s*).*", re.IGNORECASE)
 PRIVATE_KEY = re.compile(r"(-----BEGIN ).*")
 RUNTIME_LINE_START = re.compile(r"(?:\d[\d.]* )?(?:[DIWE] )?\w{2}[\w ]{2} (?=[\w() ]{12,}:) *[\w()]+: ")
+ONE_LINE_OF_THE_LOADER = re.compile(rf"(?:\d[\d.]* )?(?:[DIWE] )?(?:{NEUTRAL_WORD}_model_loader|print_info|load): ")
 QUERY_STRING = re.compile(r"(\?)\S+")
 LINK_LOGIN = re.compile(r"(://)[^/\s@]+(?=@)")
 LINK_SECRET = re.compile(r"([?&](?:token|key|sig|signature|policy|x-amz-[a-z-]+)=)[^&\s\"']+", re.IGNORECASE)
@@ -92,6 +93,12 @@ def capped(line: str) -> str:
     return line[:MOST_LINE_CHARS - len(CUT)].rpartition(" ")[0] + CUT
 
 
+def without_private_end(line: str) -> str:
+    for private in (HEADER_VALUE, PROMPT_TEXT, PRIVATE_KEY):
+        line = private.sub(HIDDEN, line)
+    return line
+
+
 def line_to_show(line: str, known: set[str] = frozenset()) -> str:
     text = scrub(capped(line))
     for private in (HEADER_VALUE, PROMPT_TEXT, PRIVATE_KEY, QUERY_STRING):
@@ -111,7 +118,7 @@ class LaterPromptLines:
             self.inside = False
         if self.inside:
             return HIDDEN
-        self.inside = bool(PROMPT_TEXT.search(line) or PRIVATE_KEY.search(line))
+        self.inside = not ONE_LINE_OF_THE_LOADER.match(line) and bool(PROMPT_TEXT.search(line) or PRIVATE_KEY.search(line))
         return line
 
 

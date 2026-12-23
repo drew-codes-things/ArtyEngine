@@ -23,7 +23,7 @@ from . import gpu, loadmode, rpc, tuning
 from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING,
                       PLACEMENT_GPU_AND_RAM, UNKNOWN_CACHE_TYPE_BYTES, AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB,
                       choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
-from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, scrub, start_scrubbed_log
+from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, scrub, start_scrubbed_log, without_private_end
 from .backend import Backend, resolve_backend
 from .config import (DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, configured_for,
                      depth_below)
@@ -2291,4 +2291,4 @@ def safe_file_name(name: str) -> str:
 
 
 def last_lines(path: Path, count: int = 8) -> str:
-    return " | ".join(LogFileReader(path).last(count, with_unfinished=True)) or "(no log)"
+    return " | ".join(map(without_private_end, LogFileReader(path).last(count, with_unfinished=True))) or "(no log)"
