@@ -6,9 +6,10 @@ import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
-from . import gpu, loadmode
+from . import gpu, loadmode, wsl
 from .config import Runtime
 from .model_settings import GUESS_AHEAD
 from .runtime import SERVER, binary_in
@@ -81,8 +82,8 @@ def lookup_in_help(help_text: str) -> Lookup | None:
     return None
 
 
-def read_runtime_help(binary: str, library_path: list) -> str:
-    environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_path)}
+def read_runtime_help(binary: str, library_path: list, backend: str = "") -> str:
+    environment = wsl.runtime_environment(library_path, backend)
     finished = subprocess.run([binary, "--help"], capture_output=True, text=True, errors="replace", env=environment,
                               timeout=HELP_TIMEOUT_SECONDS, check=True)
     return finished.stdout + finished.stderr
@@ -92,7 +93,7 @@ def read_card_names(backend: str) -> list[str]:
     if backend in gpu.NVIDIA_BACKENDS:
         return gpu.nvidia_names()
     if backend in gpu.AMD_BACKENDS:
-        return gpu.amd_names()
+        return gpu.amd_names() or [card.name for card in gpu.listed_cards(backend) if gpu.reads_through_wsl(backend)]
     return []
 
 
@@ -179,7 +180,7 @@ class GuessAhead:
         self.records = GuessRecords(path)
         self.lookups = GuessRecords(path.with_name(LOOKUP_FILE), is_read_help)
         self.start_settings = start_settings
-        self.read_help: Callable[[str, list], str] = read_runtime_help
+        self.read_help: Callable[[str, list], str] = partial(read_runtime_help, backend=backend.name)
         self.read_cards: Callable[[str], list] = read_card_names
         self.reading_help = threading.Lock()
         self.cards: list = []

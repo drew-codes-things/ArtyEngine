@@ -5,7 +5,7 @@ from dataclasses import replace
 from http import HTTPStatus
 from pathlib import Path
 
-from . import gpu, pull, remote
+from . import gpu, pull, remote, wsl
 from .autoctx import VISION_BUFFER_MB, gpu_usable_mb, kv_shape, usable_ram_mb
 from .backend import CPU, CUDA, CUDA_BUILD, Machine
 from .formats import (CARD, FITS, FORMAT_TOKEN, PROCESSOR, Hardware, Offer, alternatives, described, format_token,
@@ -258,6 +258,9 @@ def card_label(engine) -> str:
         found = gpu.nvidia_compute_capabilities()
         listed = ", ".join(f"{name} (compute capability {major}.{minor})" for name, (major, minor) in zip(names, found))
         return listed or ", ".join(names) or "a graphics card whose name could not be read"
+    if gpu.reads_through_wsl(backend):
+        listed = ", ".join(f"{card.name}, {card.target}" for card in wsl.cards())
+        return f"an {wsl.LABEL} on the {backend} runtime{f' ({listed})' if listed else ''}"
     targets = ", ".join(Machine().gfx_targets())
     return f"a graphics card on the {backend} runtime{f' ({targets})' if targets else ''}"
 

@@ -2,8 +2,8 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import gpu
-from .backend import CPU, CUDA, DRM_SYSFS, VULKAN, Machine, too_old_for_cuda
+from . import gpu, wsl
+from .backend import CPU, CUDA, DRM_SYSFS, ROCM, VULKAN, Machine, too_old_for_cuda
 from .config import AUTO_BACKEND
 
 INTEGRATED, DISCRETE, UNKNOWN_KIND, NO_DEVICE = "integrated", "discrete", "unknown", "none"
@@ -21,6 +21,7 @@ class Device:
     name: str
     vendor: str
     kind: str
+    is_through_wsl: bool = False
 
     def describe(self) -> dict:
         return {"name": self.name, "vendor": self.vendor, "kind": self.kind}
@@ -72,9 +73,17 @@ def render_devices(machine: Machine) -> list[Device]:
     return found
 
 
+def wsl_devices(machine: Machine, memory_backend: str) -> list[Device]:
+    cards = machine.wsl_cards()
+    if cards:
+        return [Device(card.label, AMD, INTEGRATED if card.is_integrated else DISCRETE, True) for card in cards]
+    is_chosen_by_hand = memory_backend == ROCM and wsl.is_wsl(machine.root)
+    return [Device(wsl.LABEL, AMD, UNKNOWN_KIND, True)] if is_chosen_by_hand else []
+
+
 def fitted_devices(machine: Machine, memory_backend: str) -> list[Device]:
     if not machine.has_nvidia() and memory_backend != CUDA:
-        return render_devices(machine)
+        return wsl_devices(machine, memory_backend) + render_devices(machine)
     names = gpu.nvidia_names() or ["NVIDIA graphics"]
     return [Device(name, NVIDIA, DISCRETE) for name in names] + render_devices(machine)
 
@@ -91,8 +100,9 @@ def device_in_use(devices: list[Device], backend) -> Device | None:
 
 def advice_for(devices: list[Device], device: Device | None, backend, config, capabilities) -> str:
     if backend.name == CPU and devices and config.gpu_backend == AUTO_BACKEND:
-        return (f"{devices[0].name} is fitted but not used, so models run on the processor; install the Vulkan runtime build "
-                "and list it under runtimes.vulkan to use it")
+        build, setting = ("ROCm", ROCM) if devices[0].is_through_wsl else ("Vulkan", VULKAN)
+        return (f"{devices[0].name} is fitted but not used, so models run on the processor; install the {build} runtime build "
+                f"and list it under runtimes.{setting} to use it")
     if backend.name == CPU:
         return "models run on the processor"
     if backend.name == CUDA:
@@ -103,6 +113,8 @@ def advice_for(devices: list[Device], device: Device | None, backend, config, ca
                     f"{needs_auto} to run on the card with Vulkan")
     if device is not None and device.kind == INTEGRATED:
         return f"models run on the integrated graphics with {backend.name}, which share the computer's memory"
+    if device is not None and device.is_through_wsl:
+        return f"models run on the {wsl.LABEL} with {backend.name}"
     if backend.memory_backend != backend.name:
         return f"models run on this older NVIDIA card with {backend.name}"
     return f"models run on the graphics card with {backend.name}"

@@ -4,6 +4,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import wsl
+
 SMI_TIMEOUT_SECONDS = 10
 MIB = 1024 * 1024
 DRM_FOLDER = Path("/sys/class/drm")
@@ -21,6 +23,8 @@ AMD_SMI_UNITS = ("MB", "MiB")
 NVIDIA_BACKENDS = ("cuda",)
 AMD_BACKENDS = ("rocm", "vulkan")
 AMD_UNIQUE_ID = re.compile(r"[0-9a-f]{16}")
+WSL_SAME_CARD_SHARE = 0.1
+WSL_TOTAL_ONLY = "rocminfo, which does not show what other programs use"
 
 
 @dataclass
@@ -103,8 +107,8 @@ def nvidia_card_memory() -> GpuMemory | None:
     return cards[0] if cards else None
 
 
-def _json_output(command: list[str]):
-    output = _output(command)
+def _json_output(command: list[str], read=_output):
+    output = read(command)
     if output is None:
         return None
     try:
@@ -145,9 +149,9 @@ def _largest(cards: list[GpuMemory]) -> GpuMemory | None:
     return max(cards, key=lambda card: card.total_mb, default=None)
 
 
-def amd_smi_cards() -> list[GpuMemory]:
+def amd_smi_cards(read=_output) -> list[GpuMemory]:
     cards = []
-    for usage in _memory_usages(_json_output(AMD_SMI_MEMORY)):
+    for usage in _memory_usages(_json_output(AMD_SMI_MEMORY, read)):
         total, used = _mebibytes(usage.get("total_vram")), _mebibytes(usage.get("used_vram"))
         if total and used is not None:
             cards.append(GpuMemory(total_mb=total, used_mb=used, source="amd-smi"))
@@ -229,9 +233,36 @@ def amd_listed_cards(drm: Path | None = None) -> list[Card]:
                  _sysfs_card_memory(card)) for card in amd_cards(drm)]
 
 
+def reads_through_wsl(backend: str) -> bool:
+    return backend == wsl.ROCM and wsl.is_wsl()
+
+
+def _taken_reading(card: wsl.WslCard, readings: list[GpuMemory], is_only_card: bool) -> GpuMemory | None:
+    nearest = min(readings, key=lambda reading: abs(reading.total_mb - card.total_mb), default=None)
+    if nearest is not None:
+        is_same_size = abs(nearest.total_mb - card.total_mb) <= WSL_SAME_CARD_SHARE * card.total_mb
+        if is_same_size or (is_only_card and len(readings) == 1):
+            readings.remove(nearest)
+            return nearest
+    return GpuMemory(card.total_mb, 0, WSL_TOTAL_ONLY) if card.total_mb else None
+
+
+def wsl_listed_cards() -> list[Card]:
+    cards, readings = wsl.cards(), amd_smi_cards(wsl.output_of)
+    is_only_card = len(wsl.fitted_cards()) == 1
+    return [Card(card.id, card.label, _taken_reading(card, readings, is_only_card)) for card in cards]
+
+
+def wsl_cards_memory() -> list[GpuMemory]:
+    listed = wsl_listed_cards()
+    return [card.memory for card in listed if card.memory] if listed else amd_smi_cards(wsl.output_of)
+
+
 def listed_cards(backend: str = "cuda") -> list[Card]:
     if backend in NVIDIA_BACKENDS:
         return nvidia_listed_cards()
+    if reads_through_wsl(backend):
+        return wsl_listed_cards()
     if backend in AMD_BACKENDS:
         return amd_listed_cards()
     return []
@@ -252,6 +283,8 @@ def amd_cards_memory(drm: Path | None = None) -> list[GpuMemory]:
 def card_memories(backend: str = "cuda") -> list[GpuMemory]:
     if backend in NVIDIA_BACKENDS:
         return nvidia_cards()
+    if reads_through_wsl(backend):
+        return wsl_cards_memory()
     if backend in AMD_BACKENDS:
         return amd_cards_memory()
     return []
@@ -434,6 +467,8 @@ def named_devices(cards: list[GpuMemory], names: list[str]) -> list[GpuMemory] |
 def card_memory(backend: str = "cuda") -> GpuMemory | None:
     if backend in NVIDIA_BACKENDS:
         return nvidia_card_memory()
+    if reads_through_wsl(backend):
+        return _largest(wsl_cards_memory())
     if backend in AMD_BACKENDS:
         return amd_card_memory()
     return None

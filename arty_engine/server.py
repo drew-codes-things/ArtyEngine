@@ -21,7 +21,7 @@ from functools import cached_property, partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate
+from . import advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate, wsl
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .callers import VoiceCallers
@@ -1384,7 +1384,10 @@ def check_config(path: str | None) -> int:
         return 1
     print(f"config is good: {path or 'built-in defaults'}; {len(short_names)} short names to pull by, "
           f"{len(names.aliases())} old names, store {config.store}")
-    processor, runner_binary = read_processor(), locate_binary(resolve_backend(config).runner_binary, SERVER)
+    backend = resolve_backend(config)
+    if wsl.reaches_the_card(backend.name):
+        print(f"card: {read_hardware(config, backend).advice} ({backend.reason})")
+    processor, runner_binary = read_processor(), locate_binary(backend.runner_binary, SERVER)
     print(f"processor: {summary(processor, cpu_load_choice(processor, runner_binary))}")
     return 0
 

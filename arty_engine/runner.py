@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 
 from . import cards as chosen_cards
-from . import gpu, loadmode, rpc, tuning
+from . import gpu, loadmode, rpc, tuning, wsl
 from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING,
                       PLACEMENT_GPU_AND_RAM, UNKNOWN_CACHE_TYPE_BYTES, AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB,
                       choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
@@ -1929,7 +1929,7 @@ class RunnerPool:
         logs.mkdir(parents=True, exist_ok=True)
         log_path = self._log_path(plan.model.name)
         log_offset = size_of(log_path)
-        environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
+        environment = wsl.runtime_environment(library_folders(plan), self.backend.name)
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
         if plan.card_shares:

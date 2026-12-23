@@ -55,6 +55,15 @@ so an RX 570 lands on Vulkan), or set `gpu_backend` to `rocm` or `vulkan`. A car
 }
 ```
 
+## Inside Windows (WSL2)
+
+There the card is `/dev/dxg`, without `/dev/kfd` or a render node. Since every WSL machine has `/dev/dxg`, `auto` takes
+ROCm only when `rocminfo` shows an AMD gfx target the ROCm build carries code for; the status, the suggestions and the
+card list then say "AMD card through WSL". `rocminfo` is asked once per start and given up after 20 seconds; without its
+answer set `gpu_backend` to `rocm`. The machine needs ROCm 7.1 or newer and `HSA_ENABLE_DXG_DETECTION=1`. What the engine
+starts keeps the machine's `LD_LIBRARY_PATH` and gets the engine's folders behind it. Integrated graphics beside a
+separate card are left out ([details](amd-check.md#inside-windows-wsl2)).
+
 ## Container devices
 
 ROCm needs `/dev/kfd` and the card's render node `/dev/dri/renderD*`; Vulkan needs only the
