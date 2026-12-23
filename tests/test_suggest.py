@@ -149,9 +149,10 @@ def sized_file(mebibytes):
     return SimpleNamespace(stat=lambda: SimpleNamespace(st_size=mebibytes * MIB))
 
 
-def installed(name, metadata, weights_mb, parameters, expert_mb=0):
+def installed(name, metadata, weights_mb, parameters, expert_mb=0, source=""):
     info = GgufInfo(3, metadata, parameter_count=parameters, expert_bytes=expert_mb * MIB)
-    return Model(name=f"{name}:latest", root=Path("."), digest="", manifest={}, modified_at=datetime.now(timezone.utc),
+    return Model(name=f"{name}:latest", root=Path("."), digest="", manifest={"source": {"name": source}},
+                 modified_at=datetime.now(timezone.utc),
                  size=weights_mb * MIB, model_path=sized_file(weights_mb), projector_path=None, gguf=info)
 
 
@@ -218,3 +219,54 @@ def test_a_tiny_model_that_passes_the_checks_does_not_win_on_a_roomy_machine():
 def test_every_model_left_out_says_why():
     answer = answer_for([candidate("big", 1, 5000)], [{"model": "odd", "why": "unread"}], Room("on the card", 1000))
     assert [entry["model"] for entry in answer["left_out"]] == ["odd", "big"] and all(entry["why"] for entry in answer["left_out"])
+
+
+def quants_of(repo, *quants):
+    return {f"{repo.lower()}-{quant.lower()}": f"hf.co/acme/{repo}-GGUF:{quant}" for quant in quants}
+
+
+def test_the_best_quant_that_fits_is_the_only_one_of_its_model(tmp_path, monkeypatch, catalogue, ask):
+    sources = {**quants_of("Middle-14B", "IQ1_S", "IQ2_M", "Q4_K_M", "Q6_K"), "huge-q6": "hf.co/acme/Huge-70B-GGUF:Q6_K"}
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)), num_ctx=8192)
+    assert names_in(answer) == ["middle-14b-q6_k"]
+    assert "middle-14b-q6_k:latest is the same model" in why_left_out(answer)["middle-14b-iq1_s"]
+    assert "it needs" in why_left_out(answer)["huge-q6"]
+
+
+def test_a_better_quant_that_does_not_fit_leaves_the_lower_one_in(tmp_path, monkeypatch, catalogue, ask):
+    engine = small_laptop(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Small-3B", "Q4_K_M", "F16")))
+    assert names_in(ask(engine, num_ctx=8192)) == ["small-3b-q4_k_m"]
+
+
+@pytest.mark.parametrize("quant", ["IQ1_S", "IQ1_M", "IQ2_XXS", "IQ2_M"])
+def test_a_very_low_bit_file_ranks_below_a_smaller_model_with_enough_bits(tmp_path, monkeypatch, catalogue, ask, quant):
+    sources = {**quants_of("Large-32B", quant), **quants_of("Middle-14B", "Q4_K_M"), **quants_of("Small-8B", "Q4_K_M")}
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)), num_ctx=8192)
+    assert names_in(answer) == ["middle-14b-q4_k_m", "small-8b-q4_k_m", f"large-32b-{quant.lower()}"]
+    assert "the best expected quality" in answer["why"]
+
+
+def test_an_installed_file_is_the_same_model_as_the_listed_quants_of_its_repository(tmp_path, monkeypatch, catalogue, ask):
+    engine = with_installed(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Middle-14B", "IQ1_S"))),
+                            installed("own", QWEN3, 8000, 14_000_000_000, source="hf.co/other/Middle-14B-GGUF:Q4_K_M"))
+    answer = ask(engine)
+    assert names_in(answer) == ["own"] and "middle-14b-iq1_s" in why_left_out(answer)
+
+
+def test_an_installed_file_without_a_known_format_is_judged_by_its_bits(tmp_path, monkeypatch, ask):
+    unnamed = {**QWEN3, "general.file_type": 999}
+    engine = with_installed(big_desktop(tmp_path, monkeypatch), installed("squeezed", unnamed, 6000, 32_000_000_000),
+                            installed("whole", unnamed, 16000, 8_000_000_000))
+    assert names_in(ask(engine)) == ["whole", "squeezed"]
+
+
+def test_different_models_with_different_quants_are_both_kept(tmp_path, monkeypatch, catalogue, ask):
+    sources = {**quants_of("Middle-14B", "Q6_K"), **quants_of("Middle-14B-Coder", "Q4_K_M")}
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)))
+    assert names_in(answer) == ["middle-14b-q6_k", "middle-14b-coder-q4_k_m"]
+
+
+def test_speed_decides_between_models_of_equal_quality():
+    models = [candidate("dense", 30, 300), candidate("sparse", 30, 30, weights_mb=300, sparse=True), candidate("better", 31, 310)]
+    assert [model.name for model in ranked(models, False)] == ["better", "sparse", "dense"]
+    assert [model.name for model in ranked(models, True)] == ["sparse", "dense", "better"]

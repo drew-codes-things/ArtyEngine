@@ -1,18 +1,20 @@
 from dataclasses import dataclass, field
 
 from . import gpu
-from .advisor import asked_context, bench_rate, bench_report, context_cost
+from .advisor import asked_context, bench_rate, bench_report, context_cost, name_words
 from .autoctx import VISION_BUFFER_MB, KvShape, gpu_usable_mb, usable_ram_mb
 from .backend import CPU
-from .formats import CARD, FITS, FORMATS, PARTLY, PROCESSOR, TOO_BIG
+from .formats import CARD, FITS, FORMATS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, Format, ranked_loss
 from .hardware import INTEGRATED
-from .naming import BILLION, MILLION, WORD, active_size_of, quant_of, repo_name, size_of
+from .naming import BILLION, MILLION, WORD, active_size_of, quant_of, quant_short, repo_name, size_of, text_of
+from .pull import installed_source_of
 from .store import parse_name
 
 WEAK_CARD_MB = 4096
 LARGE_ENOUGH_SHARE = 0.5
 CHECKS_PASS_SHARE = 0.5
 DEFAULT_QUANT = "Q4_K_M"
+MOST_BITS_JUDGED = FORMATS["Q8_0"].bits
 TYPICAL_SHAPE = KvShape(full_elements=81920, window_elements=0, window_cells=0)
 NOT_A_CHAT_MODEL_WORDS = frozenset({"embed", "embedding", "embeddings", "rerank", "reranker"})
 UNIT = {"b": BILLION, "m": MILLION}
@@ -42,10 +44,16 @@ class Candidate:
     checks: tuple | None = None
     speed: float | None = None
     naming: dict = field(default_factory=dict)
+    loss: float = 0.0
+    model_words: frozenset = frozenset()
 
     @property
     def needed_mb(self) -> int:
         return self.weights_mb + self.beside_mb
+
+    @property
+    def expected_quality(self) -> float:
+        return self.parameters / (1 + self.loss)
 
     @property
     def passes_checks(self) -> bool:
@@ -73,14 +81,21 @@ def refusal(candidate: Candidate, room: Room) -> str:
     return ""
 
 
+def better_quant_of(candidate: Candidate, candidates: list[Candidate], room: Room) -> Candidate | None:
+    better = [other for other in candidates if candidate.model_words and other.model_words == candidate.model_words
+              and other.loss < candidate.loss - SAME_LOSS and fit_of(other, room) == FITS]
+    return min(better, key=lambda other: other.loss, default=None)
+
+
 def ranked(candidates: list[Candidate], is_weak: bool) -> list[Candidate]:
-    largest = max((candidate.parameters for candidate in candidates), default=0)
+    best = max((candidate.expected_quality for candidate in candidates), default=0)
 
     def order(candidate: Candidate) -> tuple:
-        large_enough = candidate.parameters >= LARGE_ENOUGH_SHARE * largest
+        large_enough = candidate.expected_quality >= LARGE_ENOUGH_SHARE * best
         proven_on_a_weak_machine = is_weak and candidate.passes_checks
-        return (not (large_enough or proven_on_a_weak_machine), not candidate.passes_checks, candidate.read_mb,
-                not candidate.installed, candidate.name)
+        quality = 0.0 if is_weak else candidate.expected_quality
+        return (not (large_enough or proven_on_a_weak_machine), not candidate.passes_checks, -quality,
+                candidate.read_mb, not candidate.installed, candidate.name)
     return sorted(candidates, key=order)
 
 
@@ -115,13 +130,17 @@ def answer_for(candidates: list[Candidate], left_out: list[dict], room: Room) ->
         return {"suggested": None, "why": "free memory could not be read, so the engine can't tell what fits", "models": [],
                 "left_out": left_out + refused}
     refused = [{"model": candidate.name, "why": refusal(candidate, room)} for candidate in candidates if refusal(candidate, room)]
-    fitting = ranked([candidate for candidate in candidates if not refusal(candidate, room)], room.is_weak)
-    entries = [described(candidate, room) for candidate in fitting]
+    fitting = [candidate for candidate in candidates if not refusal(candidate, room)]
+    better_quants = [(candidate, better_quant_of(candidate, fitting, room)) for candidate in fitting]
+    refused += [{"model": candidate.name, "why": f"{better.name} is the same model with less quantisation loss, and it fits"}
+                for candidate, better in better_quants if better]
+    entries = [described(candidate, room)
+               for candidate in ranked([candidate for candidate, better in better_quants if not better], room.is_weak)]
     if not entries:
         why = f"no model the engine knows fits in the {room.usable_mb} MiB usable {room.place}"
     else:
         aim = ("the fastest that passes the checks, or else the fastest of the larger ones that fit" if room.is_weak
-               else "the fastest of the larger models that fit")
+               else "the best expected quality among the models that fit, those that pass the checks first")
         why = f"{entries[0]['model']} comes first as {aim}: {entries[0]['why']}"
     return {"suggested": entries[0] if entries else None, "why": why, "models": entries, "left_out": left_out + refused}
 
@@ -146,6 +165,15 @@ def expert_share_read(info) -> float:
     return used / count if 0 < used <= count else 1.0
 
 
+def model_words(name: str, quant: str) -> frozenset:
+    return name_words(name.rpartition("/")[2].replace(":", "-")) - {"latest", quant_short(quant)}
+
+
+def loss_in_file(info, quant: str, weights: int) -> float:
+    bits = weights * 8 / max(info.parameter_count, 1)
+    return ranked_loss(FORMATS.get(quant) or Format(min(bits, MOST_BITS_JUDGED)))
+
+
 def installed_candidate(engine, model, asked: int | None, report: dict, kind: str) -> Candidate:
     settings = engine.config.settings_for(model.name, engine.resolved_name)
     context, cache_mb, shape_unknown = context_cost(engine, [model], settings, asked)
@@ -154,16 +182,20 @@ def installed_candidate(engine, model, asked: int | None, report: dict, kind: st
         beside += model.projector_path.stat().st_size // gpu.MIB + VISION_BUFFER_MB
     weights, experts = model.model_path.stat().st_size, model.gguf.expert_bytes
     read = weights - experts + experts * expert_share_read(model.gguf)
+    quant = quant_of([], model.gguf.metadata.get("general.file_type"))
+    source = text_of(installed_source_of(model.manifest)) or model.name
     return Candidate(name=model.name, parameters=model.gguf.parameter_count, weights_mb=weights // gpu.MIB,
                      read_mb=int(read) // gpu.MIB, beside_mb=beside, context=context, sparse=read < weights,
                      kept_on_card_mb=(weights - experts) // gpu.MIB, checks=code_checks(engine, report, model.name),
-                     speed=bench_rate(engine, report, model.name, kind), naming=engine.naming_of(model))
+                     speed=bench_rate(engine, report, model.name, kind), naming=engine.naming_of(model),
+                     loss=loss_in_file(model.gguf, quant, weights), model_words=model_words(source, quant))
 
 
 def listed_candidate(engine, name: str, source: str, asked: int | None) -> Candidate | None:
     repo, tag = repo_name(source), parse_name(source).tag
     size, active = size_of("", [repo, tag], 0)
-    known = FORMATS.get(quant_of([tag, repo], None) or DEFAULT_QUANT)
+    quant = quant_of([tag, repo], None) or DEFAULT_QUANT
+    known = FORMATS.get(quant)
     if not size or known is None:
         return None
     parameters = int(float(size[:-1]) * UNIT[size[-1]])
@@ -173,7 +205,8 @@ def listed_candidate(engine, name: str, source: str, asked: int | None) -> Candi
     read_mb = int(read_parameters * known.bits / 8) // gpu.MIB
     return Candidate(name=name, parameters=parameters, weights_mb=int(parameters * known.bits / 8) // gpu.MIB, read_mb=read_mb,
                      beside_mb=typical_cache_mb(engine, context), context=context, sparse=read_parameters < parameters,
-                     kept_on_card_mb=read_mb, installed=False, estimated=True)
+                     kept_on_card_mb=read_mb, installed=False, estimated=True, loss=ranked_loss(known),
+                     model_words=model_words(source, quant))
 
 
 def installed_candidates(engine, asked: int | None, report: dict, kind: str) -> tuple[list, list]:

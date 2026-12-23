@@ -216,11 +216,15 @@ each with `why`), `usable_mb`, `weak_machine`, `device`, `device_kind`, `backend
 - A model must fit with its context, after the same safety margin and `load_overhead_mb` a load leaves. A sparse model (a
   mixture of experts) may keep its experts in RAM; a dense one must fit wholly. An integrated chip is given half of the
   available RAM besides the memory set aside for it.
+- Expected quality is the parameter count divided by one plus the quality cost of the quant ([above](#which-file-to-pull)),
+  so a 1 or 2 bit file ranks far below a Q4 one. A lower quant is left out when a better one of the same model fits.
+- On a roomy machine the best expected quality comes first, and speed only decides between equals. On a weak one (the
+  processor, an integrated chip, or a card with less than 4096 MiB usable) the fastest of the larger models comes first.
 - The fewer MiB a model reads for each token, the faster it is taken to be. A sparse model reads only the experts it uses,
-  so it comes before a dense model of its size. This is an estimate; a speed from `bench_report` is shown, not ranked by.
-- Models with less than half the parameters of the largest one that fits come after the others. On a weak machine (the
-  processor, an integrated chip, or a card with less than 4096 MiB usable) one that passes the checks is exempt, so the
-  fastest model that passes them comes first.
+  so it counts as faster than a dense model of its size.
+  This is an estimate; a speed from `bench_report` is shown, not ranked by.
+- Models with less than half the expected quality of the best one that fits come after the others. On a weak machine one
+  that passes the checks is exempt, so the fastest model that passes them comes first.
 - The checks are the `code` part of the `bench_report`: passed means at least half of the cases. A model that failed them is
   left out; one that was never checked comes after those that passed.
 - A model that is not installed is sized from its name (`3B`, `30B-A3B`, the quant) with a typical context cache, and says
