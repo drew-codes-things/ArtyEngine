@@ -17,7 +17,12 @@
 | `kv_cache_type` | `q8_0` | KV cache type |
 | `flash_attn` | `auto` | Flash attention |
 | `batch`, `ubatch` | `1024`, `512` | Batch sizes |
-| `parallel` | `1` | Slots per model |
+| `parallel` | `1` | Slots per model, or `"auto"` ([below](#slots-the-queue-and-priority)) |
+| `queue_limit` | `256` | How many requests may wait for a slot, over all models; one more answers 429. Waiting background requests don't count against a voice or chat request |
+| `background_wait_seconds` | `600` | After waiting this long a request moves up one step (background to chat, chat to voice) |
+| `stop_background_for_urgent` | `false` | Stop a background answer when a voice or chat request needs its slot ([below](#slots-the-queue-and-priority)) |
+| `voice_callers` | `[]` | Addresses or networks (`"192.0.2.7"`, `"192.0.2.0/24"`) whose requests may claim `voice` ([below](#slots-the-queue-and-priority)) |
+| `owner_key_file` | empty | A file holding only the owner's key, readable by its owner alone (`chmod 600`); a request that carries the key may claim `voice` |
 | `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
 | `fit_target_mb` | `256` | Headroom the runtime leaves when it fits layers on the card |
 | `compact_tool_json` | `true` | Writes tool definitions into the prompt without spaces (fewer prompt tokens) |
@@ -430,6 +435,41 @@ container) that way.
 `draft_ctx` is accepted in `speculative` but not passed to the runtime yet. Pulls from Hugging Face send `HF_TOKEN`
 from the environment when it is set, for gated repositories. Without it, Hugging Face answers 401 for a repository
 that is missing, private or gated, and the engine passes that on as 404; a refused token is a 502.
+
+## Slots, the queue and priority
+
+Each loaded model answers as many requests at once as it has slots (`parallel`, for all models or per model in
+`model_settings`; `-np` or `--parallel` in `extra_args` wins). The engine holds the requests beyond that and starts
+them as slots come free: `voice` first, then `chat` (the default), then `background`, and by arrival inside each
+([the `priority` field](api.md#priority-and-waiting)). No background request starts while a voice or chat request
+waits, for any model. A request that has waited `background_wait_seconds` moves up one step, and another step after
+the same time again, so a stream of more urgent requests can't hold one back for ever. When `queue_limit` requests
+are waiting, the next one is told so at once (429) and changes nothing for the others. A voice or chat request counts
+only the voice and chat requests that wait, a background request counts all of them, so background work never gets a
+more urgent request refused and at most twice `queue_limit` requests wait.
+
+Only the owner and the callers in `voice_callers` may claim `voice`: a request sent with `Authorization: Bearer <key>`,
+where the key is the one in `owner_key_file`, or one that comes straight from a named address. A request with a header
+that proxies add doesn't count as coming from the address. The `voice` of anyone else counts as `background`, so with
+neither setting nobody has `voice`.
+
+A model change still waits until the running answers are done. While another model waits to be loaded, at most 4
+more waiting requests of the loaded model start ahead of it.
+
+With `stop_background_for_urgent`, a voice or chat request that finds the slots full, one of them held by a
+background answer, stops that answer ([what the caller sees](api.md#priority-and-waiting)). The newest background
+answer goes first. A background request that has moved up a step is not stopped. Embeddings and reranking are never
+stopped. An answer is stopped between two pieces of text, so while the runtime is still reading a long prompt of a
+streamed answer the stop takes effect at the first piece.
+
+`"parallel": "auto"` picks the slots when a model loads: as many as fit in the free memory with the engine's own
+memory estimate, at most 4, each with the context one slot would have had (the runtime is given that context times
+the slots). Loaded models are not unloaded to make room for extra slots. When the runtime exits while it loads with
+them, the engine tries 2 slots and then 1, and `slots_note` says which number loaded. It takes one slot when free memory can't be
+read, for embedding models, with `speculative` set (guessing ahead), when the model is spread over `rpc_workers`,
+when the file doesn't give the attention shape, and when `extra_args` set the slots, the context or the guessing by
+hand. `/api/ps` and `/api/status` show `slots` and, for `auto`, `slots_note` with the reason. The automatic context
+size is worked out for one slot first, so with no context set it usually leaves room for only one.
 
 ## Automatic context size
 

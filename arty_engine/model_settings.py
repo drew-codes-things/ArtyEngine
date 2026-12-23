@@ -20,6 +20,7 @@ IDLE_SETTING = "keep_alive"
 PROMPT_ON_DISK = "prompt_on_disk"
 GUESS_AHEAD = "guess_ahead"
 LIST_SEPARATOR = ","
+AUTO_PARALLEL = "auto"
 
 
 def whole(lowest: int = 0):
@@ -106,8 +107,20 @@ LAYOUT_CHECKS = {
     "main_gpu": whole(0), "tensor_overrides": tensor_overrides, "cpu_moe": switch, "cpu_moe_layers": whole(0),
     "fit": switch,
 }
+def slot_count(value, name: str):
+    if value == AUTO_PARALLEL:
+        return value
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be {AUTO_PARALLEL} or a whole number of at least 1")
+    return value
+
+
+def sizing_slots(asked) -> int:
+    return 1 if asked == AUTO_PARALLEL else asked
+
+
 RUN_CHECKS = {
-    "parallel": whole(1), "kv_cache_type": one_of(KV_CACHE_TYPES), "flash_attn": one_of(SWITCH_WORDS),
+    "parallel": slot_count, "kv_cache_type": one_of(KV_CACHE_TYPES), "flash_attn": one_of(SWITCH_WORDS),
     "batch": whole(1), "ubatch": whole(1), "threads": whole(1), "prompt_threads": whole(1), "cache_reuse": whole(0),
     "load_mode": one_of(LOAD_MODES),
     "kv_offload": switch, "numa": one_of(NUMA_MODES), "rope_scaling": one_of(ROPE_SCALING), "rope_scale": positive_number,

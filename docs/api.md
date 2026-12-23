@@ -5,7 +5,7 @@
 | `GET /`, `HEAD /` | Answers that the engine is running |
 | `GET /api/version` | The engine's own version |
 | `GET /api/tags` | Every model in the store and in `model_roots`, minus `internal_models`, then the `remote/` models of `remote_models` |
-| `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` was chosen ([configuration.md](configuration.md#automatic-context-size)); `processor` holds the thread counts, the processor library and why ([configuration.md](configuration.md#models-on-the-processor)) |
+| `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` (the context of one chat) was chosen; `slots` and `slots_note` say how many requests it answers at once ([configuration.md](configuration.md#automatic-context-size)); `processor` holds the thread counts, the processor library and why ([configuration.md](configuration.md#models-on-the-processor)) |
 | `POST /api/show` | Details, parameters, template, capabilities, model info, and `runnable` |
 | `POST /api/chat` | Streamed or not; tools; `think` (true, false, unset, a level); `format` (`"json"`, a schema); images; `keep_alive`; sampling; `num_ctx`; `num_gpu`; `truncate` ([below](#chats-longer-than-the-context)); `_debug_render_only` |
 | `POST /api/generate` | Prompts, streamed and not; an empty prompt loads a model, and with `keep_alive: 0` unloads it; `raw` prompts, with a `format` too; `suffix` fills in the middle |
@@ -72,6 +72,32 @@ Marked messages must be the `system` or `developer` messages the chat starts wit
 any other role, or one that covers more than there is, answers 400. The answer to a request does not depend on the mark,
 and the mark is not passed on to the runtime or to a remote server. Other routes do not read it. What a caller promises
 with it is in [security.md](security.md#the-fixed-prompt-on-disk).
+
+## Priority and waiting
+
+Chat, generate, completion, infill, embedding, rerank, `/v1/responses` and `/v1/messages` requests may carry
+`"priority": "voice"`, `"chat"` or `"background"`; without it a request is `chat`. A `voice` from a caller that
+[may not claim it](configuration.md#slots-the-queue-and-priority) counts as `background`. Any other value answers 400.
+The engine takes the field out before the runtime sees the request. A request waits in the engine while the model's slots
+are busy ([order and limits](configuration.md#slots-the-queue-and-priority)); it answers 429 with a `Retry-After` header
+when too many are waiting and 503 when the engine stops while it waits. A client that closes its connection leaves the
+queue at once. One that only closes its sending side keeps its place; to tell the two apart, the engine sends an
+HTTP/1.1 client that did so one `100 Continue` while it waits, which HTTP clients skip, and an HTTP/1.0 client the
+first word of its answer, `HTTP/1.1`, ahead of the rest.
+Requests that take no slot (loading a model, `/tokenize`, `/detokenize`, `/apply-template`,
+`/v1/messages/count_tokens`, `/props`, `/slots`) don't wait here, and neither do chats to remote models.
+
+With `stop_background_for_urgent`, a stopped background answer says so, and the caller can ask again:
+
+- A streamed `/api/chat` or `/api/generate` answer ends with `"done": true` and `"done_reason": "preempted"`.
+- A streamed `/v1/chat/completions` or `/v1/completions` answer ends with `"finish_reason": "preempted"`, then
+  `[DONE]`. A streamed `/infill` ends with `"stop": true` and `"stop_type": "preempted"`.
+- A streamed `/completion`, `/v1/responses` or `/v1/messages` answer ends with an `event: error` whose message starts
+  with `preempted`.
+- An answer that is not streamed is a 503 whose error message starts with `preempted`; no part of it is delivered.
+
+`/api/status` has `queue`: `running` and `waiting` counted by kind, `longest_wait_seconds` and `queue_limit`, with
+nothing from the requests themselves.
 
 ## Models the engine cannot read
 

@@ -20,8 +20,8 @@ from pathlib import Path
 
 from . import gpu, loadmode, rpc
 from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
-                      AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb,
-                      kv_shape, largest_count)
+                      AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, gpu_usable_mb,
+                      kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
 from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
@@ -29,8 +29,8 @@ from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .guessahead import Guess, GuessAhead
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (FAIL, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
-                             run_arguments, run_settings)
+from .model_settings import (AUTO_PARALLEL, FAIL, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
+                             layout_arguments, layout_for, run_arguments, run_settings, sizing_slots)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
@@ -71,6 +71,10 @@ class LoadError(RuntimeError):
 
 
 class LoadAborted(LoadError):
+    pass
+
+
+class RunnerExited(LoadError):
     pass
 
 
@@ -119,6 +123,16 @@ CACHE_TYPE_FLAGS = {"-ctk": 0, "--cache-type-k": 0, "-ctv": 1, "--cache-type-v":
 UNKNOWN_LIMIT_FOR_DEFAULT = 2 ** 31 - 1
 ON_THE_CPU = "=CPU"
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
+MOST_AUTO_SLOTS = 4
+FEWER_AUTO_SLOTS = (2, 1)
+SLOT_FLAGS = ("-np", "--parallel")
+OWN_CONTEXT_OR_GUESSING_FLAGS = ("-c", "--ctx-size", "--spec-type", "-md", "--model-draft", "--rpc")
+UNREADABLE_SLOTS = "one slot: free memory could not be read"
+UNKNOWN_SHAPE_SLOTS = "one slot: the model's attention shape is not in its file"
+EMBEDDING_SLOTS = "one slot: the memory an embedding model takes per slot is not estimated"
+GUESSING_SLOTS = "one slot: the model guesses ahead (speculative)"
+WORKER_SLOTS = "one slot: the model is spread over workers on other machines"
+BY_HAND_SLOTS = "one slot asked of the engine: extra_args set the slots, context or guessing by hand"
 
 
 def cache_types_in(extra_args: list, default: str) -> list[str]:
@@ -132,6 +146,41 @@ def cache_types_in(extra_args: list, default: str) -> list[str]:
             value = arguments[position + 1] if position + 1 < len(arguments) else default
         types[CACHE_TYPE_FLAGS[flag]] = value
     return types
+
+
+def flag_value(extra_args: list, flags: tuple) -> str | None:
+    arguments = [str(item) for item in extra_args]
+    found = None
+    for position, argument in enumerate(arguments):
+        flag, joined, value = argument.partition("=")
+        if flag in flags:
+            found = value if joined else (arguments[position + 1] if position + 1 < len(arguments) else "")
+    return found
+
+
+def asks_for_auto_slots(config: Config, plan) -> bool:
+    return plan.run.get("parallel", config.parallel) == AUTO_PARALLEL
+
+
+def slots_of(config: Config, plan) -> int:
+    return plan.fitted_slots if asks_for_auto_slots(config, plan) else plan.run.get("parallel", config.parallel)
+
+
+def total_context(config: Config, plan) -> int:
+    return plan.ctx * plan.fitted_slots if asks_for_auto_slots(config, plan) else plan.ctx
+
+
+def slots_the_runtime_gets(config: Config, plan) -> int:
+    by_hand = flag_value(plan.extra_args, SLOT_FLAGS)
+    return gate_slots(slots_of(config, plan) if by_hand is None else by_hand)
+
+
+def gate_slots(asked) -> int:
+    try:
+        count = int(asked)
+    except ValueError:
+        return 1
+    return count if count > 0 else MOST_AUTO_SLOTS
 
 
 def lays_out_by_hand(settings: dict, load_options: dict) -> bool:
@@ -177,6 +226,8 @@ class LaunchPlan:
     load_choice: LoadChoice = LoadChoice(loadmode.RUNTIME_DEFAULT)
     purpose: str = ""
     guess: Guess = Guess()
+    fitted_slots: int = 1
+    slots_note: str = ""
 
     @property
     def key(self) -> tuple:
@@ -265,6 +316,7 @@ class Runner:
     rests: bool = True
     prompt_launch: str = ""
     prompt_work: PromptWork | None = None
+    slots: int = 1
 
     @property
     def name(self) -> str:
@@ -320,7 +372,7 @@ def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path 
     model = plan.model
     run = plan.run
     arguments = [plan.runtime.runner_binary, "--model", str(model.model_path), "--host", "127.0.0.1", "--port", str(port),
-                 "--no-webui", "--offline", "-c", str(plan.ctx), "-np", str(run.get("parallel", config.parallel)), "-a", model.name,
+                 "--no-webui", "--offline", "-c", str(total_context(config, plan)), "-np", str(slots_of(config, plan)), "-a", model.name,
                  "--fit-target", str(config.fit_target_mb), "--no-warmup", "--metrics"]
     if key_file:
         arguments += ["--api-key-file", str(key_file)]
@@ -411,6 +463,10 @@ class RunnerPool:
         self.load_lock = threading.RLock()
         self.test_lock = threading.Lock()
         self.waiting: Counter[str] = Counter()
+        self.awaited: Counter[str] = Counter()
+        self.queued = lambda name: False
+        self.swap_began = lambda: None
+        self.load_needed = lambda: None
         self.crashes: Counter[str] = Counter()
         self.rested: set[str] = set()
         self.evictions = 0
@@ -509,6 +565,7 @@ class RunnerPool:
 
     @contextmanager
     def _wanted_lock(self, name: str):
+        self.load_needed()
         with self.state:
             self.waiting[name] += 1
         try:
@@ -533,7 +590,7 @@ class RunnerPool:
                           cpu_only: bool) -> tuple[AutoContext | None, str]:
         run = run_settings(settings)
         cache_type = run.get("kv_cache_type", self.config.kv_cache_type)
-        parallel, ubatch = run.get("parallel", self.config.parallel), run.get("ubatch", self.config.ubatch)
+        parallel, ubatch = sizing_slots(run.get("parallel", self.config.parallel)), run.get("ubatch", self.config.ubatch)
         models = [model] + ([self.store.get(self.resolve_name(speculative.draft))] if speculative.draft else [])
         shapes = tuple(kv_shape(found.gguf, parallel, ubatch) for found in models)
         if any(shape.is_unknown for shape in shapes):
@@ -686,12 +743,12 @@ class RunnerPool:
         if plan.draft_path:
             files += plan.draft_path.stat().st_size
         cache_type = plan.run.get("kv_cache_type", self.config.kv_cache_type)
-        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
+        ctx, slots = total_context(self.config, plan), slots_of(self.config, plan)
+        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, ctx, cache_type, slots,
                                                            plan.run.get("ubatch", self.config.ubatch))
         if plan.draft_path and not plan.model.is_embedding:
             draft = self.store.get(self.resolve_name(plan.speculative.draft))
-            kv += kv_cache_mb(draft, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
-                              plan.run.get("ubatch", self.config.ubatch))
+            kv += kv_cache_mb(draft, ctx, cache_type, slots, plan.run.get("ubatch", self.config.ubatch))
         return int(files / gpu.MIB) + kv + self.config.load_overhead_mb
 
     def estimate_mb(self, plan: LaunchPlan) -> int:
@@ -968,8 +1025,73 @@ class RunnerPool:
         estimate = self.estimate_mb(plan)
         if not purpose:
             self._make_room(estimate, plan.model.name)
+        if asks_for_auto_slots(self.config, plan):
+            return self._load_with_auto_slots(self._with_fitted_slots(plan), purpose)
+        return self._launch_with_choices(plan, purpose, estimate)
+
+    def _launch_with_choices(self, plan: LaunchPlan, purpose: str, estimate: int) -> Runner:
         plan = replace(plan, thread_choice=self._thread_choice(plan), guess=self.guesses.choose(plan, self.resolve_name))
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
+
+    def _load_with_auto_slots(self, plan: LaunchPlan, purpose: str) -> Runner:
+        failed: list[str] = []
+        for fewer in [count for count in FEWER_AUTO_SLOTS if count < plan.fitted_slots]:
+            try:
+                return self._launch_with_choices(plan, purpose, self.estimate_mb(plan))
+            except RunnerExited as error:
+                log.warning("%s did not load with %d slots (%s); trying %d", plan.model.name, plan.fitted_slots, error, fewer)
+            failed.append(str(plan.fitted_slots))
+            plan = replace(plan, fitted_slots=fewer, slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; "
+                                                                f"{' and '.join(failed)} did not load")
+        return self._launch_with_choices(plan, purpose, self.estimate_mb(plan))
+
+    def _with_fitted_slots(self, plan: LaunchPlan) -> LaunchPlan:
+        obstacle = self._single_slot_reason(plan)
+        if obstacle:
+            return replace(plan, fitted_slots=1, slots_note=obstacle)
+        try:
+            usable = self._usable_for_slots(plan)
+            if usable is None:
+                return replace(plan, fitted_slots=1, slots_note=UNREADABLE_SLOTS)
+            fitting = [count for count in range(2, MOST_AUTO_SLOTS + 1)
+                       if self.full_estimate_mb(replace(plan, fitted_slots=count)) <= usable]
+        except (OSError, ValueError, ModelNotFound) as error:
+            log.warning("could not read memory to choose the slots of %s (%s); using one", plan.model.name, error)
+            return replace(plan, fitted_slots=1, slots_note=UNREADABLE_SLOTS)
+        count = max(fitting, default=1)
+        note = (f"{count} slots of {plan.ctx} tokens fit in the {usable} MiB usable"
+                f"{f' (at most {MOST_AUTO_SLOTS})' if count == MOST_AUTO_SLOTS else ''}")
+        return replace(plan, fitted_slots=count, slots_note=note)
+
+    def _single_slot_reason(self, plan: LaunchPlan) -> str:
+        if plan.model.is_embedding:
+            return EMBEDDING_SLOTS
+        if plan.speculative.enabled:
+            return GUESSING_SLOTS
+        if plan.workers:
+            return WORKER_SLOTS
+        if flag_value(plan.extra_args, SLOT_FLAGS + OWN_CONTEXT_OR_GUESSING_FLAGS) is not None:
+            return BY_HAND_SLOTS
+        return UNKNOWN_SHAPE_SLOTS if kv_shape(plan.model.gguf).is_unknown else ""
+
+    def _usable_for_slots(self, plan: LaunchPlan) -> int | None:
+        reading = self._memory_reading(plan.model.name, plan.settings, plan.cpu_only)
+        if reading is None:
+            return None
+        if plan.cpu_only:
+            return None if reading.ram_free_mb is None else usable_ram_mb(reading.ram_free_mb)
+        return gpu_usable_mb(reading, 0) if reading.gpu_free_mb else None
+
+    def slots_for(self, name: str) -> int:
+        runner = self.runners.get(name)
+        if runner and runner.alive:
+            return runner.slots
+        by_hand = flag_value(self.config.extra_args_for(name, self.resolve_name), SLOT_FLAGS)
+        configured = self.config.settings_for(name, self.resolve_name).get("parallel", self.config.parallel)
+        return gate_slots(sizing_slots(configured) if by_hand is None else by_hand)
+
+    def is_awaited(self, name: str) -> bool:
+        return self.awaited[name] > 0
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
         passed_on = [] if plan.model.is_embedding else plan.extra_args
@@ -1092,7 +1214,7 @@ class RunnerPool:
         else:
             runner.expires_at = runner.last_used + keep_alive
             runner.expires_wall = time.time() + keep_alive
-        return keep_alive == 0 or runner.unload_requested
+        return (keep_alive == 0 and not self.queued(runner.name)) or runner.unload_requested
 
     def release(self, runner: Runner, keep_alive: float | None) -> None:
         stop_now = False
@@ -1190,8 +1312,13 @@ class RunnerPool:
             if not runner:
                 return
             deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
-            while runner.in_flight and runner.alive and time.monotonic() < deadline:
-                self.state.wait(timeout=1)
+            self.awaited[name] += 1
+            try:
+                self.swap_began()
+                while runner.in_flight and runner.alive and time.monotonic() < deadline:
+                    self.state.wait(timeout=1)
+            finally:
+                self.awaited[name] -= 1
             if runner.in_flight and runner.alive:
                 raise LoadError(f"{name} is still answering another request with different settings; try again when it is done")
             if runner.process.poll() is not None:
@@ -1205,6 +1332,14 @@ class RunnerPool:
         if needed_mb == 0:
             return
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
+        marked: set[str] = set()
+        try:
+            self._evict_until_it_fits(needed_mb, for_name, deadline, marked)
+        finally:
+            with self.state:
+                self.awaited.subtract(marked)
+
+    def _evict_until_it_fits(self, needed_mb: int, for_name: str, deadline: float, marked: set[str]) -> None:
         while True:
             with self.state:
                 ours = sum(runner.estimate_mb for runner in self.runners.values())
@@ -1214,13 +1349,19 @@ class RunnerPool:
                 if within_budget and fits_card:
                     return
                 on_card = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
-                idle = sorted((runner for runner in on_card if runner.in_flight == 0), key=lambda runner: runner.last_used)
+                idle = sorted((runner for runner in on_card if runner.in_flight == 0 and not self.queued(runner.name)),
+                              key=lambda runner: runner.last_used)
                 if not idle and not on_card:
                     if not fits_card:
                         log.warning("%s needs ~%d MiB but only %d MiB is free on the card (used by other programs); "
                                     "the model runner will fit what it can", for_name, needed_mb, card.free_mb)
                     return
                 if not idle:
+                    newly_awaited = {runner.name for runner in on_card} - marked
+                    marked.update(newly_awaited)
+                    self.awaited.update(newly_awaited)
+                    if newly_awaited:
+                        self.swap_began()
                     if time.monotonic() > deadline:
                         raise LoadError(f"no room on the GPU for {for_name}: every loaded model is busy")
                     self.state.wait(timeout=1)
@@ -1262,7 +1403,7 @@ class RunnerPool:
             process = self.launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
                                     start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
-                            api_key=api_key, key_file=key_file)
+                            api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan))
             with self.state:
                 self.loading[id(runner)] = runner
             try:
@@ -1388,8 +1529,8 @@ class RunnerPool:
                           runner.process.returncode, scrub(last_lines(log_path)))
                 if runner.plan.workers:
                     self._blame_unconfirmed_workers(runner)
-                raise LoadError(f"the model runner for {runner.name} exited with {runner.process.returncode} while loading; "
-                                "the engine log has the details")
+                raise RunnerExited(f"the model runner for {runner.name} exited with {runner.process.returncode} while loading; "
+                                   "the engine log has the details")
             if runner.plan.workers and time.monotonic() >= next_worker_check:
                 self._check_workers_while_loading(runner)
                 next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
@@ -1422,7 +1563,8 @@ class RunnerPool:
         now = time.monotonic()
         with self.state:
             expired = [runner for runner in self.runners.values()
-                       if expire and runner.in_flight == 0 and runner.expires_at is not None and runner.expires_at <= now]
+                       if expire and runner.in_flight == 0 and runner.expires_at is not None and runner.expires_at <= now
+                       and (runner.unload_requested or not self.queued(runner.name))]
             dead = [runner for runner in self.runners.values() if runner.process.poll() is not None]
             for runner in expired + dead:
                 runner.stopping = True

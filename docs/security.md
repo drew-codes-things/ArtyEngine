@@ -32,6 +32,13 @@ when the setting is switched off, with the model, and [when the engine is uninst
 
 Slot files saved through `/slots` are separate: they hold whole chats, and only the program that asks for them decides that.
 
+## Who may go first
+
+`"priority": "voice"` goes before every other request and can stop background answers, so it only counts for the
+owner's key (`owner_key_file`) and the addresses in `voice_callers`; the key is read from its file at each claim and
+never logged. Naming a loopback address lets every program on the machine claim it, and every proxy or tunnel on it
+that adds no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
+
 ## The load test
 
 `POST /api/load-test` unloads idle models and loads one several times. It is open without a key to every request that

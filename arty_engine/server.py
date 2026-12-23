@@ -13,6 +13,7 @@ import urllib.request
 import os
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from urllib.parse import urlsplit
 from . import advisor, gpu, guesstest, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
+from .callers import VoiceCallers
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
@@ -35,6 +37,7 @@ from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, 
 from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
+from .turns import BACKGROUND, INTERIM_ANSWER, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
 from .warm import WarmKeeper
 
 log = logging.getLogger("arty-engine")
@@ -53,13 +56,15 @@ EXTERNAL_RUNTIME = "external"
 PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 SUCCESS = {"status": "success"}
+LISTEN_BACKLOG = 1024
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, retry_after: int | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.retry_after = retry_after
 
 
 class RunnerUnreachable(ApiError, RunnerGone):
@@ -96,6 +101,10 @@ class TrainerClient:
             log.warning("couldn't tell the trainer controller a request finished: %s", error)
 
 
+class EngineServer(ThreadingHTTPServer):
+    request_queue_size = LISTEN_BACKLOG
+
+
 class Engine:
     def __init__(self, config: Config, pool: RunnerPool | None = None, store: ModelStore | None = None,
                  backend: Backend | None = None):
@@ -111,6 +120,11 @@ class Engine:
         self.names = NameBook(Path(config.state_dir), config.alias_targets())
         self.pool.resolve_name = self.resolved_name
         self.pool.prompts.sweep()
+        self.turns = TurnQueue(self.pool, config.queue_limit, config.background_wait_seconds, config.stop_background_for_urgent)
+        self.pool.queued = self.turns.queued
+        self.pool.swap_began = self.turns.review
+        self.pool.load_needed = self.turns.load_needed
+        self.voice_callers = VoiceCallers(config.voice_callers, config.owner_key_file)
         self.pull_lock = threading.Lock()
         self.listing_lock = threading.Lock()
         self.leak_lock = threading.Lock()
@@ -309,7 +323,27 @@ class Engine:
         except LoadError as error:
             raise ApiError(500, str(error)) from error
 
-    def with_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool = False):
+    @contextmanager
+    def turn_held(self, turn: Turn | None, name: str):
+        if turn is None:
+            yield
+            return
+        try:
+            self.turns.enter(turn, name)
+        except TurnRefused as error:
+            raise ApiError(error.status, str(error), error.retry_after) from error
+        try:
+            yield
+        finally:
+            self.turns.leave(turn)
+
+    def with_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool = False, turn: Turn | None = None):
+        with self.turn_held(turn, model.name):
+            if turn is not None and turn.waited:
+                model = self.model(model.name)
+            return self._with_admitted_runner(model, options, keep_alive, work, prefer_loaded, turn)
+
+    def _with_admitted_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool, turn: Turn | None):
         cpu_only = options.get("num_gpu") == 0
         load_options = translate.load_settings(options)
         request_id = uuid.uuid4().hex
@@ -319,7 +353,10 @@ class Engine:
             for attempt in range(1, ATTEMPTS_WHEN_A_RUNNER_DIES + 1):
                 runner, load_seconds = self._runner_for(model, options, cpu_only, load_options, prefer_loaded)
                 self.pool.note_keep_alive(runner, keep_alive)
+                asking_again = False
                 try:
+                    if turn is not None:
+                        self.turns.start(turn)
                     return work(runner, load_seconds)
                 except RunnerGone:
                     dropped = self.pool.drop_if_dead(runner)
@@ -330,18 +367,27 @@ class Engine:
                         raise
                     log.warning("asking %s again on a freshly loaded runner, once only: if this request is what crashed the "
                                 "runtime, it crashes the fresh runner too and then gets the error", model.name)
+                    asking_again = True
                 finally:
+                    if turn is not None and not asking_again:
+                        self.turns.leave(turn)
                     self.pool.release(runner, keep_alive)
         finally:
             if not cpu_only:
                 self.trainer.done(request_id)
 
 
-def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, headers: dict | None = None) -> dict:
-    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers or {"Content-Type": "application/json"},
-                                     method="POST")
+def open_upstream(url: str, body: dict, headers: dict | None, timeout: int, turn: Turn | None):
+    data, headers = json.dumps(body).encode(), headers or {"Content-Type": "application/json"}
+    if turn is not None and turn.stoppable:
+        return open_stoppable(url, data, headers, turn, timeout)
+    return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method="POST"), timeout=timeout)
+
+
+def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, headers: dict | None = None,
+              turn: Turn | None = None) -> dict:
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with open_upstream(url, body, headers, timeout, turn) as response:
             return json.loads(response.read())
     except urllib.error.HTTPError as error:
         raise ApiError(runner_status(error.code), scrub(upstream_message(error))) from error
@@ -364,11 +410,9 @@ def upstream_message(error: urllib.error.HTTPError) -> str:
     return str(detail or payload)
 
 
-def stream_events(url: str, body: dict, headers: dict | None = None):
-    request = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers or {"Content-Type": "application/json"},
-                                     method="POST")
+def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn | None = None):
     try:
-        response = urllib.request.urlopen(request, timeout=UPSTREAM_TIMEOUT_SECONDS)
+        response = open_upstream(url, body, headers, UPSTREAM_TIMEOUT_SECONDS, turn)
     except urllib.error.HTTPError as error:
         raise ApiError(runner_status(error.code), scrub(upstream_message(error))) from error
     except (urllib.error.URLError, OSError) as error:
@@ -380,6 +424,8 @@ def stream_events(url: str, body: dict, headers: dict | None = None):
                 if event.get("error"):
                     detail = event["error"]
                     raise ApiError(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
+                if turn is not None and turn.stopped and not events.ended:
+                    raise Preempted()
                 yield event
         except OSError as error:
             raise stream_cut(events, f": {error}") from error
@@ -397,16 +443,17 @@ def stream_cut(events: remote.EventStream, detail: str) -> ApiError:
 class RunnerChat:
     base_url: str
     headers: dict | None = None
+    turn: Turn | None = None
 
     @property
     def url(self) -> str:
         return f"{self.base_url}/v1/chat/completions"
 
     def post(self, body: dict) -> dict:
-        return post_json(self.url, body, headers=self.headers)
+        return post_json(self.url, body, headers=self.headers, turn=self.turn)
 
     def stream(self, body: dict):
-        return stream_events(self.url, body, self.headers)
+        return stream_events(self.url, body, self.headers, self.turn)
 
 
 def runtime_release_name(binary: str) -> str:
@@ -434,6 +481,7 @@ def ps_entry(runner: Runner) -> dict:
             "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary),
             "processor": processor_entry(runner),
             "load_mode": {"mode": runner.plan.run.get("load_mode"), "why": runner.plan.load_choice.why},
+            "slots": runner.slots, "slots_note": runner.plan.slots_note,
             "load_seconds": round(runner.load_seconds, 3), "guess_ahead": runner.plan.guess.describe()}
 
 
@@ -511,11 +559,13 @@ def make_handler(engine: Engine):
         def log_message(self, format, *args):
             log.debug("%s", format % args)
 
-        def _send_json(self, status: int, payload: dict) -> None:
+        def _send_json(self, status: int, payload: dict, retry_after: int | None = None) -> None:
             data = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Connection", "close")
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -536,6 +586,24 @@ def make_handler(engine: Engine):
         def _end_stream(self) -> None:
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
+
+        def _turn(self, request: dict, may_stop: bool = True) -> Turn:
+            client = ClientWatch(self.connection, self._begin_answer)
+            return Turn(self._kind_allowed(kind_of(request)), client.gone, may_stop)
+
+        def _begin_answer(self) -> None:
+            if self.request_version != "HTTP/1.0":
+                self.connection.sendall(INTERIM_ANSWER)
+                return
+            self.connection.sendall(self.protocol_version.encode())
+            self.protocol_version = ""
+
+        def _kind_allowed(self, asked: str) -> str:
+            if asked != VOICE or engine.voice_callers.allow(self.client_address[0], came_through_a_proxy(self.headers),
+                                                            self.headers.get("Authorization")):
+                return asked
+            log.info("%s asked for %s without leave to; its request counts as %s", self.client_address[0], VOICE, BACKGROUND)
+            return BACKGROUND
 
         def _body(self) -> dict:
             try:
@@ -574,7 +642,7 @@ def make_handler(engine: Engine):
                     raise ApiError(404, f"no route {self.command} {path}")
                 handler()
             except ApiError as error:
-                self._fail(error.status, error.message)
+                self._fail(error.status, error.message, error.retry_after)
             except translate.RequestError as error:
                 self._fail(400, str(error))
             except (RelayError, recipes.RecipeError) as error:
@@ -586,11 +654,13 @@ def make_handler(engine: Engine):
                 self._fail(error.status, error.message)
             except (BrokenPipeError, ConnectionResetError):
                 log.info("client went away during %s %s", self.command, path)
+            except Preempted as error:
+                self._fail(503, str(error))
             except Exception as error:
                 log.exception("%s %s failed", self.command, path)
                 self._fail(500, f"engine error: {error}")
 
-        def _fail(self, status: int, message: str) -> None:
+        def _fail(self, status: int, message: str, retry_after: int | None = None) -> None:
             if self._streaming:
                 try:
                     if self._events:
@@ -602,7 +672,8 @@ def make_handler(engine: Engine):
                     pass
                 return
             try:
-                self._send_json(status, openai_error(status, message) if self._wants_openai_errors() else {"error": message})
+                self._send_json(status, openai_error(status, message) if self._wants_openai_errors() else {"error": message},
+                                retry_after)
             except (BrokenPipeError, ConnectionResetError):
                 log.info("client went away before the %d answer to %s %s", status, self.command, self.path)
 
@@ -672,6 +743,7 @@ def make_handler(engine: Engine):
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
+                                  "queue": engine.turns.status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe()})
 
@@ -913,27 +985,34 @@ def make_handler(engine: Engine):
             fill_in = bool(request.get("suffix"))
             body = translate.infill_body(request, model, stream) if fill_in else translate.raw_completion_body(request, model, stream)
             options = translate.merged_options(model.params, request.get("options"))
+            turn = self._turn(request)
             started = time.monotonic()
 
             def run(runner: Runner, load_seconds: float):
                 url = f"{runner.base_url}{'/infill' if fill_in else '/completion'}"
                 if not stream:
-                    self._send_json(200, translate.raw_reply(model.name, post_json(url, body, headers=runner.headers), load_seconds,
-                                                             started))
+                    self._send_json(200, translate.raw_reply(
+                        model.name, post_json(url, body, headers=runner.headers, turn=turn), load_seconds, started))
                     return
-                events = stream_events(url, body, runner.headers)
-                first = next(events, None)
-                self._start_stream()
                 finished = False
-                for event in itertools.chain([first] if first else [], events):
-                    for chunk in translate.raw_stream_chunks(model.name, event, load_seconds, started):
-                        finished = finished or chunk["done"]
-                        self._stream_line(chunk)
-                if not finished:
-                    self._stream_line(translate.raw_reply(model.name, {}, load_seconds, started))
+                try:
+                    events = stream_events(url, body, runner.headers, turn)
+                    first = next(events, None)
+                    self._start_stream()
+                    for event in itertools.chain([first] if first else [], events):
+                        for chunk in translate.raw_stream_chunks(model.name, event, load_seconds, started):
+                            finished = finished or chunk["done"]
+                            self._stream_line(chunk)
+                    if not finished:
+                        self._stream_line(translate.raw_reply(model.name, {}, load_seconds, started))
+                except Preempted:
+                    if not self._streaming:
+                        self._start_stream()
+                    self._stream_line({**translate.raw_reply(model.name, {}, load_seconds, started),
+                                       "done_reason": translate.PREEMPTED})
                 self._end_stream()
 
-            engine.with_runner(model, options, keep_alive, run)
+            engine.with_runner(model, options, keep_alive, run, turn=turn)
 
         def _run_chat(self, request: dict, model, keep_alive, generate: bool, marked: list | None = None):
             self._check_chat_model(model)
@@ -942,6 +1021,7 @@ def make_handler(engine: Engine):
             if remote.is_remote(model):
                 body = remote.without_tools_beside_a_format(body)
             options = translate.merged_options(model.params, request.get("options"))
+            turn = self._turn(request)
             started = time.monotonic()
             shape = translate.generate_reply_from_chat if generate else (lambda reply: reply)
             keep_thinking = request.get("think") is not False
@@ -986,10 +1066,10 @@ def make_handler(engine: Engine):
             def run(runner: Runner, load_seconds: float):
                 splitter = (translate.LeakSplitter(named_leaker=runner.plan.named_thinking_leaker)
                             if runner.plan.may_leak_thinking else None)
-                answer_within_context(RunnerChat(runner.base_url, runner.headers), load_seconds, splitter)
+                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn), load_seconds, splitter)
                 engine.pool.prompts.note_setup(runner, marked, body)
 
-            engine.with_runner(model, options, keep_alive, run)
+            engine.with_runner(model, options, keep_alive, run, turn=turn)
 
         def _posted_with_calls(self, upstream, body: dict) -> dict:
             if isinstance(upstream, remote.RemoteChat):
@@ -1005,14 +1085,19 @@ def make_handler(engine: Engine):
             return streamcalls.guarded_stream(upstream.stream, body, lambda message: ApiError(502, message))
 
         def _stream_all_but_the_last(self, translator: translate.StreamTranslator, events, shape) -> list[dict]:
-            first = next(events, None)
-            self._start_stream()
-            for event in ([first] if first else []):
-                for chunk in translator.feed(event):
-                    self._stream_line(shape(chunk))
-            for event in events:
-                for chunk in translator.feed(event):
-                    self._stream_line(shape(chunk))
+            try:
+                first = next(events, None)
+                self._start_stream()
+                for event in ([first] if first else []):
+                    for chunk in translator.feed(event):
+                        self._stream_line(shape(chunk))
+                for event in events:
+                    for chunk in translator.feed(event):
+                        self._stream_line(shape(chunk))
+            except Preempted:
+                if not self._streaming:
+                    self._start_stream()
+                translator.stop_early()
             return translator.finish_chunks()
 
         def _embed_vectors(self, request: dict, inputs: list[str]):
@@ -1021,6 +1106,7 @@ def make_handler(engine: Engine):
                 raise ApiError(400, f'"{model.name}" does not support embeddings')
             keep_alive = engine.keep_alive(request, model)
             result = {}
+            turn = self._turn(request, may_stop=False)
 
             def run(runner: Runner, load_seconds: float):
                 result["reply"] = post_json(f"{runner.base_url}/v1/embeddings", {"input": inputs, "model": model.name},
@@ -1028,7 +1114,7 @@ def make_handler(engine: Engine):
                 result["load"] = load_seconds
 
             started = time.monotonic()
-            engine.with_runner(model, translate.merged_options(model.params, request.get("options")), keep_alive, run)
+            engine.with_runner(model, translate.merged_options(model.params, request.get("options")), keep_alive, run, turn=turn)
             data = sorted(result["reply"].get("data") or [], key=lambda item: item.get("index", 0))
             return [item["embedding"] for item in data], result["reply"].get("usage") or {}, time.monotonic() - started, model, result["load"]
 
@@ -1236,7 +1322,7 @@ def serve(config: Config, settings_file: str = "") -> None:
     engine.warm.start()
     engine.remotes.start_checks()
     host, port = config.listen.rsplit(":", 1)
-    server = ThreadingHTTPServer((host, int(port)), make_handler(engine))
+    server = EngineServer((host, int(port)), make_handler(engine))
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, exit_on_terminate)
     try:
