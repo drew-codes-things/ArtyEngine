@@ -243,6 +243,13 @@ def test_the_commands_that_ask_the_engine_send_the_key_of_the_environment(runnin
     assert cli.run(rename) == 1 and "API key is needed" not in capsys.readouterr().err
 
 
+def test_the_formats_command_sends_the_key_too(running, monkeypatch, capsys):
+    monkeypatch.setattr(server.advisor, "advise", lambda engine, request: {"asked": request["model"]})
+    monkeypatch.setenv(keys.KEY_VARIABLE, PLAIN)
+    assert cli.run(["formats", CHAT, "--json", "--engine", running.url]) == 0
+    assert json.loads(capsys.readouterr().out) == {"asked": CHAT}
+
+
 @pytest.mark.parametrize("command", [["tune", CHAT], ["guess-test", CHAT], ["gpu-layout"]])
 def test_the_commands_that_measure_or_place_a_model_send_the_key_too(running, monkeypatch, capsys, command):
     monkeypatch.setenv(keys.KEY_VARIABLE, "made-up-wrong-key")

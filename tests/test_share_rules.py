@@ -90,6 +90,35 @@ def test_a_busy_model_is_waited_for_and_never_cut(tmp_path):
         pool.shutdown()
 
 
+def test_an_idle_model_with_requests_queued_for_it_is_waited_for(tmp_path):
+    pool, store = make_pool(tmp_path, {CHAT: []})
+    try:
+        looker = load(pool, store, LOOKER)
+        still_running, answers = [], iter([True, True])
+
+        def queued(name):
+            if name != LOOKER or not next(answers, False):
+                return False
+            still_running.append(looker.process.poll() is None)
+            return True
+        pool.queued = queued
+        load(pool, store, CHAT)
+        assert still_running == [True, True] and names(pool) == {CHAT}
+    finally:
+        pool.shutdown()
+
+
+def test_a_model_that_may_stay_is_not_unloaded_for_room_the_other_one_leaves(tmp_path):
+    pool, store = make_pool(tmp_path, {CHAT: [EMBEDDER]})
+    try:
+        pool.estimate_mb = lambda plan: 40_000
+        for name in (EMBEDDER, LOOKER, CHAT):
+            load(pool, store, name)
+        assert names(pool) == {EMBEDDER, CHAT}
+    finally:
+        pool.shutdown()
+
+
 def test_a_model_that_stays_busy_makes_the_load_fail_with_the_reason(tmp_path, monkeypatch):
     monkeypatch.setattr(runner_module, "WAIT_FOR_IDLE_SECONDS", 0)
     pool, store = make_pool(tmp_path, {CHAT: []})

@@ -140,6 +140,12 @@ def test_a_prompt_stays_hidden_after_a_load_and_when_it_quotes_the_loader(runnin
     assert lines[-len(prompt) - 1:] == ["prompt: (hidden)", *["(hidden)"] * (len(prompt) - 1), TAGGED]
 
 
+def test_the_later_lines_of_a_private_key_are_hidden(running):
+    model_log(running, f"-----BEGIN PRIVATE KEY-----\n{SHORT}\n-----END PRIVATE KEY-----\n{TAGGED}\n")
+    lines = http_json(f"{running.url}/api/logs?model={MODEL}")["lines"]
+    assert lines == ["-----BEGIN (hidden)", "(hidden)", "(hidden)", TAGGED]
+
+
 def test_a_prompt_that_began_before_the_part_that_is_read_stays_hidden(tmp_path, monkeypatch):
     monkeypatch.setattr(logs, "READ_BYTES", 40)
     path = tmp_path / "a.log"
@@ -214,6 +220,15 @@ def test_the_key_of_a_running_runtime_is_hidden_wherever_it_shows(running):
     assert runner.api_key not in text and "the runtime said (hidden)" in text
 
 
+def test_the_key_of_a_running_runtime_is_hidden_when_nothing_else_tells_it_is_one(running):
+    engine = running.engine
+    runner, _ = engine.pool.acquire(engine.store.get(MODEL), None)
+    runner.api_key = SHORT
+    engine.pool.release(runner, None)
+    server.log.warning("the runtime said %s", SHORT)
+    assert http_json(f"{running.url}/api/logs")["lines"][-1].endswith("the runtime said (hidden)")
+
+
 @pytest.mark.parametrize("headers", [{"Host": "localhost", "X-Forwarded-For": "192.0.2.7"}, {"Host": "engine.example"}, {}])
 def test_logs_are_kept_from_a_proxy_and_from_another_host_name(tmp_path, headers):
     engine = RunningEngine(tmp_path, {}, listen="0.0.0.0:11438")
@@ -270,6 +285,15 @@ def test_a_log_that_was_emptied_is_read_from_its_start(tmp_path):
     reader.last(5, with_unfinished=False)
     path.write_bytes(b"new\n")
     assert reader.fresh() == ["new"] and reader.fresh() == []
+
+
+def test_a_log_that_was_emptied_inside_a_prompt_shows_its_new_lines(tmp_path):
+    path = tmp_path / "a.log"
+    path.write_bytes(b"prompt: dear\ndiary\n")
+    reader = LogFileReader(path)
+    assert reader.last(5, with_unfinished=False)[-1] == "(hidden)"
+    path.write_bytes(b"new\n")
+    assert reader.fresh() == ["new"]
 
 
 def test_a_slow_reader_of_the_engine_log_gets_what_is_still_kept(monkeypatch):

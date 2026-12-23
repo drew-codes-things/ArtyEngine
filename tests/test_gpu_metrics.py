@@ -3,7 +3,11 @@ import subprocess
 import pytest
 
 from arty_engine import gpu
+from arty_engine.backend import Backend
+from arty_engine.config import Config
 from arty_engine.gpu import CardMetrics
+from arty_engine.runner import RunnerPool
+from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
 
 GIB = 1024 * gpu.MIB
@@ -67,6 +71,13 @@ def test_an_amd_card_without_driver_files_still_shows_its_memory(monkeypatch, dr
 def test_the_cpu_backend_reads_no_card(monkeypatch):
     commands = answer_smi(monkeypatch, TWO_CARDS)
     assert gpu.card_metrics("cpu") == [] and commands == []
+
+
+def test_an_nvidia_card_run_on_another_backend_is_still_read_as_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu, "card_metrics", lambda backend: [backend])
+    config = Config(store=str(tmp_path / "own"), state_dir=str(tmp_path / "state"), runner_binary="/opt/runtime/server")
+    backend = Backend("vulkan", "an old card", "/opt/runtime/server", (), memory_source="cuda")
+    assert RunnerPool(config, ModelStore(config.roots), backend=backend).card_metrics() == ["cuda"]
 
 
 @pytest.fixture
