@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -26,6 +27,13 @@ ARCHIVE = zipped(FILES)
 ANSWER = {"json": {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}}
 CHAT = {"/v1/chat/completions": lambda body: ANSWER}
 MODEL, OTHER = "qwen3:14b", "looker:9b"
+
+
+@pytest.fixture(autouse=True)
+def new_files_are_closed_to_others():
+    before = os.umask(0o022)
+    yield
+    os.umask(before)
 
 
 @pytest.fixture(autouse=True)
@@ -261,6 +269,18 @@ def test_a_normal_load_that_fails_is_not_tried_twice(tmp_path):
     with pytest.raises(LoadError):
         load(pool)
     assert len(launcher.launched) == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses the permission bits of Linux and macOS")
+def test_an_installed_program_is_closed_to_others_and_checked_like_an_own_one(tmp_path):
+    os.umask(0)
+    (tmp_path / "runtime").mkdir(mode=0o755)
+    extras = extras_on(tmp_path)
+    extras.install("extra-1", True)
+    entry = extras.catalogue["extra-1"]
+    assert extras.problem_with(entry) == ""
+    extras.server_of(entry).chmod(0o777)
+    assert "others can write to" in extras.problem_with(entry)
 
 
 def test_removed_files_send_the_model_back(tmp_path):

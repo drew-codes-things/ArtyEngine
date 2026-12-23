@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import subprocess
 import sys
 from dataclasses import replace
@@ -9,7 +10,6 @@ import pytest
 
 import stand_in_runtime
 from arty_engine import extrascommand, runner, store
-from arty_engine import extras as extras_module
 from arty_engine.config import Config
 from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
 from arty_engine.extracheck import check
@@ -29,6 +29,13 @@ from stand_in_runtime import is_gone, is_listening
 MODEL, CONTEXT = "qwen3:14b", 5000
 STARTABLE = ["extra-1", "extra-2", "extra-3"]
 BY_HAND = "extra-4"
+
+
+@pytest.fixture(autouse=True)
+def new_files_are_closed_to_others():
+    before = os.umask(0o022)
+    yield
+    os.umask(before)
 
 
 @pytest.fixture(autouse=True)
@@ -53,8 +60,6 @@ def extras_with(tmp_path, runtime_id: str, **changes) -> ExtraRuntimes:
 
 class StandIn:
     def __init__(self, tmp_path, monkeypatch, runtime_id: str, fault: str = "", **changes):
-        monkeypatch.setattr(extras_module, "program_problem", lambda path: "")
-        monkeypatch.setattr(extras_module, "folder_problem", lambda folder: "")
         self.record, self.tmp_path = tmp_path / "record.json", tmp_path
         build_store(tmp_path / "other")
         config = Config(store=str(tmp_path / "own-store"), model_roots=[str(tmp_path / "other")], load_overhead_mb=100,
@@ -128,6 +133,30 @@ def test_a_program_that_other_machines_can_reach_is_ended(tmp_path, monkeypatch)
     assert stand_in.load().plan.runtime_name == "default" and "reached from outside" in stand_in.why_it_went_back
     assert is_gone(stand_in.start["child_port"])
     stand_in.pool.shutdown()
+
+
+PYTHON = "terminal/.venv/bin/python"
+
+
+@pytest.mark.parametrize("opened", [PYTHON, "terminal/.venv/bin", "terminal/.venv", "terminal/serve", "terminal/serve/server.py", "."])
+def test_the_python_of_a_script_and_its_folders_must_be_closed_to_others(tmp_path, opened):
+    extras = extras_with(tmp_path, "extra-3")
+    entry = extras.catalogue["extra-3"]
+    assert extras.problem_with(entry) == ""
+    (tmp_path / "own" / opened).chmod(0o777)
+    assert "others can" in extras.problem_with(entry)
+
+
+@pytest.mark.parametrize("opened", ["base/python", "base"])
+def test_the_python_of_a_script_is_checked_behind_its_link(tmp_path, opened):
+    extras = extras_with(tmp_path, "extra-3")
+    entry, python, real = extras.catalogue["extra-3"], tmp_path / "own" / PYTHON, tmp_path / "base" / "python"
+    real.parent.mkdir()
+    python.rename(real)
+    python.symlink_to(real)
+    assert extras.problem_with(entry) == ""
+    (tmp_path / opened).chmod(0o777)
+    assert "others can write to" in extras.problem_with(entry)
 
 
 def test_the_engine_starts_extra_runtimes_as_a_group_and_the_normal_one_as_before(tmp_path):

@@ -10,7 +10,7 @@ from .extracatalogue import GGUF, ExtraRuntime, Package, read_catalogue
 from .extracheck import can_run, check, why_not
 from .extrafacts import MachineFacts, free_disk_mb, hardware_marks, read_facts
 from .extrainstall import MB, folder_of, install, terms
-from .extrapath import folder_problem, program_problem
+from .extrapath import program_problem
 from .runtime import RuntimeInstallError, open_url
 from .scrub import scrub
 from .store import Model
@@ -136,10 +136,9 @@ class ExtraRuntimes:
         server = self.server_of(entry)
         if problem or not server.is_file() or not os.access(server, os.X_OK):
             return problem or FILES_MISSING
-        try:
-            return folder_problem(server.parent) if own and script else ""
-        except OSError as error:
-            return f"{server.parent} could not be checked: {error}"
+        started = [server, *([self._root_of(entry) / script] if script else [])]
+        found = (program_problem(path, must_be_own=False) for path in started if path != own)
+        return next(filter(None, found), "")
 
     def runtime(self, runtime_id: str) -> Runtime:
         return Runtime(runner_binary=str(self.server_of(self.catalogue[runtime_id])), library_path=[])

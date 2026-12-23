@@ -4,6 +4,7 @@ import zipfile
 from pathlib import Path
 
 from .extracatalogue import ExtraRuntime, Package
+from .extrapath import WRITABLE_BY_OTHERS
 from .runtime import EXECUTABLE_BITS, PARTIAL_SUFFIX, RuntimeInstallError, download, open_url, swap_in, unpack
 
 MB = 1024 * 1024
@@ -59,6 +60,11 @@ def make_server_startable(entry: ExtraRuntime, folder: Path) -> None:
     server.chmod(server.stat().st_mode | EXECUTABLE_BITS)
 
 
+def close_to_others(path: Path) -> None:
+    if not path.is_symlink():
+        path.chmod(path.stat().st_mode & ~WRITABLE_BY_OTHERS)
+
+
 def install(entry: ExtraRuntime, package: Package | None, folder: Path, opener=open_url) -> Path:
     if not entry.is_pinned(package):
         raise RuntimeInstallError(f"{entry.id} has no pinned version and checksum for this machine; nothing was downloaded")
@@ -72,6 +78,8 @@ def install(entry: ExtraRuntime, package: Package | None, folder: Path, opener=o
         shutil.rmtree(staging, ignore_errors=True)
         (unpack if package.url.endswith(".zip") else unpack_tar)(archive, staging)
         make_server_startable(entry, staging)
+        for path in (folder, staging, *staging.rglob("*")):
+            close_to_others(path)
         swap_in(staging, target)
     except (OSError, tarfile.TarError, zipfile.BadZipFile, EOFError) as error:
         raise RuntimeInstallError(f"installing {entry.id} failed: {error}; nothing was installed") from error

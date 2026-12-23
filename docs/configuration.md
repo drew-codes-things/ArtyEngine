@@ -554,7 +554,12 @@ follow the projects' own pages and were never tried with the real programs.
   (another card is `not sure`), and a changed card or driver is only noticed after a start or a new check.
 - **The path of your own install** is the program itself, or for `extra-3` its `terminal/serve/server.py`, with its Python
   in `terminal/.venv`. The file must belong to the user the engine runs as, and nobody else may be able to write to it or
-  to its folder. The engine checks this at every pick and every start; restart it after changing the path.
+  to its folder, or to replace a folder above it, up to the root. The same holds for every program the start needs, which
+  may also belong to root: the Python of `extra-3`, the one its `pyvenv.cfg` names, and the interpreter in the first line
+  of a script. Links are followed, and every folder they lead through is checked. A folder such as `/tmp`, where others
+  can add files but not replace yours, is fine above the program, not as its own folder. Other files the program loads
+  by itself, such as its libraries, are not checked. The engine checks this when the list is read, at every pick and at
+  every start; restart it after changing the path. A runtime installed from here is checked the same way.
 - **The model's file decides.** `GET /api/extra-runtimes?model=<model>` also greys out every runtime that can't read that
   model's file. `extra-1` reads only its own format, which the engine's store does not hold, so no stored model can use it.
 - **The best pick** is one runtime that meets every requirement and can be installed from here, one the engine can start

@@ -1,5 +1,6 @@
 import os
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -7,6 +8,13 @@ from arty_engine import extrapath
 
 ME = "S-1-5-21-1-2-3-1001"
 ONLY_MINE = f"O:{ME}G:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;ID;FA;;;{ME})"
+
+
+@pytest.fixture(autouse=True)
+def new_files_are_closed_to_others():
+    before = os.umask(0o022)
+    yield
+    os.umask(before)
 
 
 @pytest.mark.parametrize("ownership, message", [
@@ -23,6 +31,105 @@ def test_a_folder_others_can_write_to_is_refused_too(tmp_path, monkeypatch):
     (tmp_path / "program").write_text("")
     monkeypatch.setattr(extrapath, "ownership", lambda path: (True, path.name != "program"))
     assert "others can write to its folder" in extrapath.program_problem(tmp_path / "program")
+
+
+ON_LINUX = pytest.mark.skipif(os.name == "nt", reason="uses the permission bits of Linux and macOS")
+WINDOWS_DRIVE = f"O:{extrapath.TRUSTED_INSTALLER}G:SYD:PAI(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
+
+
+def program_in(folder: Path, name: str = "program", text: str = "") -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(text)
+    (folder / name).chmod(0o755)
+    return folder / name
+
+
+@ON_LINUX
+@pytest.mark.parametrize("opened", ["one", "one/two", "one/two/three"])
+@pytest.mark.parametrize("mode", [0o777, 0o775])
+def test_every_folder_up_to_the_root_is_checked(tmp_path, opened, mode):
+    path = program_in(tmp_path / "one" / "two" / "three")
+    assert extrapath.program_problem(path) == ""
+    (tmp_path / opened).chmod(mode)
+    assert str(tmp_path / opened) in extrapath.program_problem(path)
+
+
+@ON_LINUX
+def test_a_folder_where_others_may_only_add_is_fine_above_the_program_but_not_beside_it(tmp_path):
+    path = program_in(tmp_path / "one" / "two")
+    (tmp_path / "one").chmod(0o1777)
+    assert extrapath.program_problem(path) == ""
+    (tmp_path / "one" / "two").chmod(0o1777)
+    assert "others can write to its folder" in extrapath.program_problem(path)
+
+
+@ON_LINUX
+@pytest.mark.parametrize("opened", ["target", "target/folder", "between", "links"])
+def test_every_folder_a_link_leads_through_is_checked(tmp_path, opened):
+    real = program_in(tmp_path / "target" / "folder", "real")
+    for folder in ("between", "links"):
+        (tmp_path / folder).mkdir()
+    (tmp_path / "between" / "second").symlink_to(real)
+    (tmp_path / "links" / "first").symlink_to(Path("..") / "between" / "second")
+    assert extrapath.program_problem(tmp_path / "links" / "first") == ""
+    (tmp_path / opened).chmod(0o777)
+    assert str(tmp_path / opened) in extrapath.program_problem(tmp_path / "links" / "first")
+
+
+@ON_LINUX
+def test_a_link_to_a_folder_leads_to_the_folders_above_its_target(tmp_path):
+    program_in(tmp_path / "open" / "hidden" / "bin")
+    (tmp_path / "bin").symlink_to(tmp_path / "open" / "hidden" / "bin")
+    (tmp_path / "open").chmod(0o777)
+    assert str(tmp_path / "open") in extrapath.program_problem(tmp_path / "bin" / "program")
+
+
+@ON_LINUX
+def test_the_file_a_link_leads_to_is_checked_and_a_link_of_someone_else_is_refused(tmp_path, monkeypatch):
+    real = program_in(tmp_path, "real")
+    (tmp_path / "link").symlink_to(real)
+    monkeypatch.setattr(extrapath, "is_link_of_others", lambda link: link.name == "link")
+    assert "belongs to someone else" in extrapath.program_problem(tmp_path / "link")
+    real.chmod(0o777)
+    assert "others can write to" in extrapath.program_problem(tmp_path / "link")
+
+
+@ON_LINUX
+def test_links_in_a_circle_are_refused(tmp_path):
+    (tmp_path / "one").symlink_to(tmp_path / "two")
+    (tmp_path / "two").symlink_to(tmp_path / "one")
+    assert extrapath.program_problem(tmp_path / "one")
+    with pytest.raises(OSError, match="too many links"):
+        extrapath.followed(tmp_path / "one")
+
+
+@ON_LINUX
+@pytest.mark.parametrize("through_env", [False, True], ids=["named", "found by env"])
+def test_the_interpreter_of_a_script_is_checked(tmp_path, monkeypatch, through_env):
+    interpreter = program_in(tmp_path / "python", "own-python")
+    monkeypatch.setenv("PATH", str(interpreter.parent))
+    path = program_in(tmp_path / "bin", text="#!/usr/bin/env -S own-python -I\n" if through_env else f"#!{interpreter}\n")
+    assert extrapath.program_problem(path) == ""
+    interpreter.chmod(0o777)
+    assert extrapath.program_problem(path) == f"others can write to {interpreter}"
+
+
+@ON_LINUX
+@pytest.mark.parametrize("opened", ["base/python", "base", "venv/pyvenv.cfg"])
+def test_the_python_an_environment_was_made_from_is_checked(tmp_path, opened):
+    base, path = program_in(tmp_path / "base", "python"), program_in(tmp_path / "venv" / "bin", "python")
+    (tmp_path / "venv" / "pyvenv.cfg").write_text(f"home = {base.parent}\nversion = 3.13\n")
+    assert extrapath.program_problem(path) == ""
+    (tmp_path / opened).chmod(0o777)
+    assert str(tmp_path / opened) in extrapath.program_problem(path)
+
+
+@pytest.mark.parametrize("access, found", [
+    ("", False), ("(A;;0x100006;;;AU)", False), ("(A;;DCLCRPWP;;;AU)", False), ("(A;;0x1301bf;;;AU)", True), ("(A;;DT;;;AU)", True),
+    ("(A;;FA;;;WD)", True), ("(A;;0x40;;;AU)", True), ("(A;;SD;;;AU)", True), ("(A;;WD;;;AU)", True),
+])
+def test_above_a_windows_program_others_may_add_but_not_replace(access, found):
+    assert extrapath.windows_access(WINDOWS_DRIVE + access, ME, extrapath.can_replace)[1] is found
 
 
 @pytest.mark.parametrize("sddl, found", [
