@@ -222,7 +222,8 @@ a restricted one also has `"restricted": true`, installed or not.
   and one that keeps its experts in RAM when a copy without a large quality cost fits wholly.
   Two files are the same model when their names agree in all but owner, separators and quant; an installed file without a
   recorded source goes by the name in the file, or else by its architecture and parameter count.
-- On a roomy machine the best expected quality comes first, and speed only decides between equals. On a weak one (the
+- On a roomy machine the best expected quality comes first. Models within 3% of the best of them count as equal: there one
+  that fits wholly comes first, then the one that reads less for each token. On a weak one (the
   processor, an integrated chip, or a card with less than 4096 MiB usable) the fastest of the larger models comes first.
 - The fewer MiB a model reads for each token, the faster it is taken to be. A sparse model reads only the experts it uses,
   so it counts as faster than a dense model of its size.

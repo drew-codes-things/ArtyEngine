@@ -207,15 +207,18 @@ def test_a_dense_model_never_counts_as_fitting_partly():
     assert fit_of(sparse, Room("on the card", 999, 5000)) == "too big"
 
 
+ROOMY, WEAK = Room("on the card", 5000, 5000, is_weak=False), Room("on the card", 5000, 5000)
+
+
 def test_an_installed_model_comes_before_an_equal_one_that_has_to_be_pulled():
     models = [candidate("a", 1, 100, installed=False), candidate("b", 1, 100)]
-    assert [model.name for model in ranked(models, True)] == ["b", "a"]
+    assert [model.name for model in ranked(models, WEAK)] == ["b", "a"]
 
 
 def test_a_tiny_model_that_passes_the_checks_does_not_win_on_a_roomy_machine():
     models = [candidate("tiny", 6, 100, checks=(8, 8)), candidate("large", 300, 2000)]
-    assert [model.name for model in ranked(models, False)] == ["large", "tiny"]
-    assert [model.name for model in ranked(models, True)] == ["tiny", "large"]
+    assert [model.name for model in ranked(models, ROOMY)] == ["large", "tiny"]
+    assert [model.name for model in ranked(models, WEAK)] == ["tiny", "large"]
 
 
 def test_every_model_left_out_says_why():
@@ -270,8 +273,8 @@ def test_different_models_with_different_quants_are_both_kept(tmp_path, monkeypa
 
 def test_speed_decides_between_models_of_equal_quality():
     models = [candidate("dense", 30, 300), candidate("sparse", 30, 30, weights_mb=300, sparse=True), candidate("better", 31, 310)]
-    assert [model.name for model in ranked(models, False)] == ["better", "sparse", "dense"]
-    assert [model.name for model in ranked(models, True)] == ["sparse", "dense", "better"]
+    assert [model.name for model in ranked(models, ROOMY)] == ["better", "sparse", "dense"]
+    assert [model.name for model in ranked(models, WEAK)] == ["sparse", "dense", "better"]
 
 
 @pytest.mark.parametrize("name, repo", [
@@ -337,10 +340,10 @@ def test_an_internal_name_is_not_listed(tmp_path, monkeypatch, catalogue, ask):
     assert names_in(answer) == ["little", "small"] and "tiny" not in why_left_out(answer)
 
 
-@pytest.mark.parametrize("is_weak", [True, False])
-def test_a_model_that_passes_the_checks_comes_before_an_unchecked_faster_one(is_weak):
+@pytest.mark.parametrize("room", [WEAK, ROOMY])
+def test_a_model_that_passes_the_checks_comes_before_an_unchecked_faster_one(room):
     models = [candidate("faster", 100, 100), candidate("checked", 100, 200, checks=(8, 8))]
-    assert [model.name for model in ranked(models, is_weak)] == ["checked", "faster"]
+    assert [model.name for model in ranked(models, room)] == ["checked", "faster"]
 
 
 def test_an_installed_model_whose_file_cannot_be_read_is_left_out(tmp_path, monkeypatch, ask):
@@ -434,3 +437,20 @@ def test_a_copy_that_loses_much_does_not_replace_one_that_fits_partly(tmp_path, 
     sources = quants_of("Sparse-30B-A3B", "Q8_0", "IQ1_S")
     answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)))
     assert names_in(answer) == ["sparse-30b-a3b-q8_0", "sparse-30b-a3b-iq1_s"] and answer["suggested"]["fits"] == "partly"
+
+
+def test_the_smaller_of_two_files_of_nearly_equal_quality_comes_first(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Small-8B", "BF16", "Q8_0"))))
+    assert names_in(answer) == ["small-8b-q8_0", "small-8b-bf16"]
+
+
+def test_of_nearly_equal_models_the_one_that_fits_wholly_comes_first():
+    partly = candidate("partly", 100, 200, weights_mb=8000, sparse=True, kept_on_card_mb=200)
+    models = [partly, candidate("wholly", 98, 3000), candidate("lower", 96, 100)]
+    assert fit_of(partly, ROOMY) == "partly"
+    assert [model.name for model in ranked(models, ROOMY)] == ["wholly", "partly", "lower"]
+
+
+def test_an_unchecked_model_does_not_split_two_checked_ones_of_nearly_equal_quality():
+    models = [candidate("unchecked", 100, 400), candidate("slower", 98, 300, checks=(8, 8)), candidate("faster", 96, 200, checks=(8, 8))]
+    assert [model.name for model in ranked(models, ROOMY)] == ["faster", "slower", "unchecked"]

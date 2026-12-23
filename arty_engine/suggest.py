@@ -16,6 +16,7 @@ from .store import parse_name
 WEAK_CARD_MB = 4096
 LARGE_ENOUGH_SHARE = 0.5
 CHECKS_PASS_SHARE = 0.5
+EQUAL_QUALITY_SHARE = 0.97
 DEFAULT_QUANT = "Q4_K_M"
 MOST_BITS_JUDGED = FORMATS["Q8_0"].bits
 TYPICAL_SHAPE = KvShape(full_elements=81920, window_elements=0, window_cells=0)
@@ -129,15 +130,28 @@ def why_a_copy_is_better(better: Candidate, candidate: Candidate, room: Room) ->
     return f"{better.name} is the same model and fits wholly {room.place}"
 
 
-def ranked(candidates: list[Candidate], is_weak: bool) -> list[Candidate]:
+def best_of_equals(candidates: list[Candidate]) -> dict[float, float]:
+    best_equal = {}
+    best = float("inf")
+    for quality in sorted({candidate.expected_quality for candidate in candidates}, reverse=True):
+        if quality < EQUAL_QUALITY_SHARE * best:
+            best = quality
+        best_equal[quality] = best
+    return best_equal
+
+
+def ranked(candidates: list[Candidate], room: Room) -> list[Candidate]:
     best = max((candidate.expected_quality for candidate in candidates), default=0)
+    judged = {passes: best_of_equals([candidate for candidate in candidates if candidate.passes_checks == passes])
+              for passes in (True, False)}
 
     def order(candidate: Candidate) -> tuple:
         large_enough = candidate.expected_quality >= LARGE_ENOUGH_SHARE * best
-        proven_on_a_weak_machine = is_weak and candidate.passes_checks
-        quality = 0.0 if is_weak else candidate.expected_quality
+        proven_on_a_weak_machine = room.is_weak and candidate.passes_checks
+        by_quality = (0.0, False) if room.is_weak else (-judged[candidate.passes_checks][candidate.expected_quality],
+                                                        fit_of(candidate, room) == PARTLY)
         return (candidate.size_unknown, not (large_enough or proven_on_a_weak_machine), not candidate.passes_checks,
-                -quality, candidate.read_mb, not candidate.installed, candidate.name)
+                *by_quality, candidate.read_mb, candidate.weights_mb, not candidate.installed, candidate.name)
     return sorted(candidates, key=order)
 
 
@@ -181,7 +195,7 @@ def answer_for(candidates: list[Candidate], left_out: list[dict], room: Room) ->
     refused += [{"model": candidate.name, "why": why_a_copy_is_better(better, candidate, room)}
                 for candidate, better in better_quants if better]
     entries = [described(candidate, room)
-               for candidate in ranked([candidate for candidate, better in better_quants if not better], room.is_weak)]
+               for candidate in ranked([candidate for candidate, better in better_quants if not better], room)]
     suggested = next((entry for entry in entries if not entry["size_unknown"]), None)
     if suggested is None:
         why = f"no model the engine knows the size of fits in the {room.usable_mb} MiB usable {room.place}"
