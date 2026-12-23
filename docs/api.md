@@ -344,9 +344,10 @@ a restricted one also has `"restricted": true`, installed or not.
 `GET /api/extra-runtimes` answers with `switched_on`, `read_at` (when the hardware was read), `best_pick` (`id` or null,
 and `why`) and `runtimes`. Each runtime has `id`, `name`, `version`, `licence`, `licence_notice`, `official_project`,
 `download_mb` (null when the project lists none for this machine), `requirements` (`needs`, `has`, `status` as `met`,
-`not met` or `not sure`, `source`, `read_on`), `not_stated`, `can_run`, `greyed_out`, `why_not`, `can_be_installed`,
+`not met` or `not sure`, `source`, `read_on`), `not_stated`, `reads` (kinds of model files), `can_run`, `greyed_out`, `why_not`, `can_be_installed`,
 `install_note`, `installed`, `start_note`, `models` that use it and `went_back` (model and reason)
-([how it works](configuration.md#extra-runtimes)).
+([how it works](configuration.md#extra-runtimes)). With `?model=<model>`, or `model` in the `check` below, a runtime that
+can't read that model's file is greyed out too.
 
 `POST /api/extra-runtimes` takes an `action`, only from the engine's own machine and not through a proxy (403):
 

@@ -54,6 +54,7 @@
 | `runtimes` | `{}` | Per backend: `{"runner_binary": "<path>", "library_path": ["<folder>"]}`; a backend not listed uses `runner_binary` and `library_path` above |
 | `named_runtimes` | `{}` | Other runtimes a model can run on, by name: `{"<name>": {"runner_binary": "<absolute path or folder>", "library_path": ["<folder>"]}}`; a model picks one with `runtime` in its `model_settings` ([below](#a-second-runtime-for-some-models)) |
 | `extra_runtimes` | `false` | `true` lets you install the [extra runtimes](#extra-runtimes) and pick one for a model; the list can be read either way |
+| `extra_runtime_paths` | `{}` | Where you installed an extra runtime yourself: `{"extra-1": "<absolute path of its program>"}` ([below](#extra-runtimes)) |
 | `remote_models` | `{}` | Outside OpenAI-compatible servers whose models the engine lists and forwards to ([below](#remote-models-outside-openai-compatible-servers)); never holds a key |
 
 ## The shipped config
@@ -529,8 +530,15 @@ python3 -m arty_engine extras use extra-3 example-model:8b
 python3 -m arty_engine extras normal example-model:8b
 ```
 
-**State of this version.** The engine does not know the start command of any listed runtime yet (no entry has a
-`launch`), so `use` refuses all of them and says so. Installing one only puts its files in place.
+**State of this version.** None can be installed from here yet: `extra-2` and `extra-3` still need the size and the
+checksum of their downloads in the list, `extra-1` publishes no checksum, and `extra-4` is set up by hand and only listed.
+The first three can be used once you installed them yourself and gave their path in engine.json. Their start commands
+follow the projects' own pages and were never tried with the real programs.
+
+```json
+"extra_runtimes": true,
+"extra_runtime_paths": {"extra-2": "/home/me/extra/program", "extra-3": "/home/me/other/terminal/serve/server.py"}
+```
 
 - **The list.** Each runtime shows its name, version, download size, licence and its requirements, each one `met`,
   `not met` or `not sure` beside what this machine has. It can be picked only when every line is met; otherwise it is
@@ -544,12 +552,22 @@ python3 -m arty_engine extras normal example-model:8b
   of processors change, on "Check again" (`{"action": "check"}`, [api.md](api.md#extra-runtimes)), and before every
   install and pick. On Windows only NVIDIA cards are read
   (another card is `not sure`), and a changed card or driver is only noticed after a start or a new check.
+- **The path of your own install** is the program itself, or for `extra-3` its `terminal/serve/server.py`, with its Python
+  in `terminal/.venv`. The file must belong to the user the engine runs as, and nobody else may be able to write to it or
+  to its folder. The engine checks this at every pick and every start; restart it after changing the path.
+- **The model's file decides.** `GET /api/extra-runtimes?model=<model>` also greys out every runtime that can't read that
+  model's file. `extra-1` reads only its own format, which the engine's store does not hold, so no stored model can use it.
 - **The best pick** is one runtime that meets every requirement and can be installed from here, one the engine can start
   before one it can't. When there is none, the list says that the normal runtime stays the best choice.
 - **Installing** needs `"extra_runtimes": true`, asks first with the size and the licence, and takes only the pinned
   version from the project's own releases, checked against the pinned SHA-256. An entry without a pinned version and
   checksum for this machine is shown but can't be installed. The files go to `extra/<id>-<version>` in the runtime
   folder; remove that folder to uninstall it.
+- **Starting.** Every start gets a free port, a new random key and only this machine's own address. A key or a settings file
+  goes through a file only the engine's user can read, deleted when loading ends; `extra-1` and `extra-2` take the key only
+  as an argument, so other users of the machine can see it in the list of processes. The engine log hides it. The program
+  counts as ready when `/v1/models` answers with the key, another address of the machine gets no connection, a request
+  without the key is refused and one very short chat is answered. Stopping it ends every process it started.
 - **Going back.** When an extra runtime does not start, does not answer a first short chat after loading, or stops
   answering during a request, the model goes back to the normal runtime, the request is answered there when no part of
   the answer was sent yet, and the engine log says so once. The list keeps the reason under `went_back`; the model stays
@@ -559,9 +577,11 @@ python3 -m arty_engine extras normal example-model:8b
   `gpu_layers` and `extra_args` are not passed on.
 
 The list is `arty_engine/extra_runtimes.json`. Every requirement there names the page of the official project it comes
-from and the day it was read. An entry can be started once it has a `launch` with the `binary` inside its folder and its
-`arguments`, where `{model}`, `{name}`, `{port}`, `{context}` and `{key_file}` are filled in. The server must listen on
-127.0.0.1, answer `/health` with 200 only when the model is loaded, and answer `/v1/chat/completions`.
+from and the day it was read. A download whose `url`, `size_bytes` or `sha256` says `needs pinning` is refused until all
+three are filled in. An entry can be started once it has a `launch` with the `binaries` (one per system) inside its folder
+and its `arguments`, and if it needs them a `script` and the `settings` the engine writes as JSON. `{model}`, `{name}`,
+`{port}`, `{context}`, `{context_k}` (such as `32k`, rounded up) and `{key}` are filled in in both, `{key_file}`,
+`{settings_file}` and `{script}` in the arguments. `reads` names the model files it can read.
 
 ## Choosing a card for each model
 

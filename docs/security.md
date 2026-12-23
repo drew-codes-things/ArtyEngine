@@ -76,8 +76,13 @@ An [extra runtime](configuration.md#extra-runtimes) is another project's program
 That is why `extra_runtimes` is off by default, why only a request from the engine's own machine can install or pick
 one, and why only the pinned version from the project's own releases is taken, checked against the SHA-256 in
 `arty_engine/extra_runtimes.json`. The checksum proves that it is the listed file, not that the file is harmless. The
-same limits on loopback callers and proxies apply as for the load test below. It gets the model's random key like the
-normal runtime.
+same limits on loopback callers and proxies apply as for the load test below.
+
+A program you installed yourself is only taken from `extra_runtime_paths` in engine.json, never from a request, and only
+when it belongs to the engine's user and nobody else can write to it or its folder. It gets a new random key at every
+start. Two of the programs take it only as an argument, where other users of the machine can read it. A program that can be
+reached at another address or answers without its key is stopped once it is ready; until then it may have been open.
+On Windows the files with keys are as private as `state_dir` is, because the engine sets no access list there.
 
 ## The load test
 
