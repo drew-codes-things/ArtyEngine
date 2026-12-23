@@ -258,3 +258,17 @@ def test_bad_gpu_settings_stop_the_engine_with_the_file_named(tmp_path, settings
     with pytest.raises(ValueError) as refused:
         load_config(str(file))
     assert message in str(refused.value) and str(file) in str(refused.value)
+
+
+KEPLER, FIRST_MAXWELL = (3, 5), (5, 0)
+
+
+def test_a_cuda_12_build_needs_compute_capability_5(host, monkeypatch):
+    backend = old_card_backend(host, monkeypatch, [KEPLER], runner_binary=CUDA_12_BUILD)
+    assert backend.name == "vulkan" and "3.5 is older than the 5.0 a CUDA 12.8 runtime needs" in backend.reason
+    assert old_card_backend(host, monkeypatch, [FIRST_MAXWELL], runner_binary=CUDA_12_BUILD).name == "cuda"
+
+
+def test_vulkan_set_in_the_config_reads_memory_as_vulkan_beside_an_nvidia_card(host, monkeypatch):
+    backend = old_card_backend(host, monkeypatch, [MAXWELL], gpu_backend="vulkan")
+    assert (backend.name, backend.memory_backend) == ("vulkan", "vulkan")

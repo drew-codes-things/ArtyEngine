@@ -1,5 +1,6 @@
 import json
 import threading
+from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -8,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from arty_engine import store
+from arty_engine.autoctx import VISION_BUFFER_MB
 from arty_engine.gguf import GgufInfo
 from arty_engine.server import make_handler
 from arty_engine.store import Model
@@ -312,3 +314,40 @@ def test_a_restricted_model_says_so_before_it_is_installed(tmp_path, monkeypatch
     engine.names.record_restricted("allowed:latest", False)
     shown = {entry["model"].removesuffix(":latest"): entry.get("restricted") for entry in ask(engine)["models"]}
     assert shown == {"plain": None, "marked": True, "wild-one": True, "unsized": True, "allowed": None}
+
+
+@pytest.mark.parametrize("cards_readable", [True, False])
+def test_an_integrated_chip_never_gets_more_than_the_memory_budget(tmp_path, monkeypatch, ask, cards_readable):
+    engine = integrated_amd(tmp_path, monkeypatch, vram_budget_mb=3000)
+    if not cards_readable:
+        engine.pool.free_memory_for = lambda name, settings, cpu_only: None
+    assert ask(engine)["usable_mb"] == 3000 - 700
+
+
+def test_the_projector_of_an_installed_model_takes_memory_too(tmp_path, monkeypatch, ask):
+    plain = installed("plain", QWEN3, 1000, 3_000_000_000)
+    seeing = replace(plain, name="seeing:latest", projector_path=sized_file(300))
+    answer = ask(with_installed(small_laptop(tmp_path, monkeypatch), plain, seeing), num_ctx=4096)
+    needed = {entry["model"]: entry["memory_needed_mb"] for entry in answer["models"]}
+    assert needed["seeing:latest"] == needed["plain:latest"] + 300 + VISION_BUFFER_MB
+
+
+def test_an_internal_name_is_not_listed(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(small_laptop(tmp_path, monkeypatch, short_names_file=catalogue(), internal_models=["tiny"]), num_ctx=8192)
+    assert names_in(answer) == ["little", "small"] and "tiny" not in why_left_out(answer)
+
+
+@pytest.mark.parametrize("is_weak", [True, False])
+def test_a_model_that_passes_the_checks_comes_before_an_unchecked_faster_one(is_weak):
+    models = [candidate("faster", 100, 100), candidate("checked", 100, 200, checks=(8, 8))]
+    assert [model.name for model in ranked(models, is_weak)] == ["checked", "faster"]
+
+
+def test_an_installed_model_whose_file_cannot_be_read_is_left_out(tmp_path, monkeypatch, ask):
+    def refuse():
+        raise OSError(5, "Input/output error")
+
+    unreadable = replace(installed("broken", QWEN3, 1000, 3_000_000_000), model_path=SimpleNamespace(stat=refuse))
+    readable = installed("small", QWEN3, 1000, 3_000_000_000)
+    answer = ask(with_installed(small_laptop(tmp_path, monkeypatch), unreadable, readable))
+    assert names_in(answer) == ["small"] and why_left_out(answer)["broken"] == "its file could not be read (Input/output error)"

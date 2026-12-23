@@ -125,3 +125,8 @@ def test_the_total_memory_is_read_from_meminfo(tmp_path):
 def test_the_advice_for_an_old_card_names_every_setting_that_is_missing(tmp_path, monkeypatch, gpu_backend, says_auto):
     advice = old_nvidia(tmp_path, monkeypatch, gpu_backend=gpu_backend, vulkan_for_old_cards=False).hardware.advice
     assert "set vulkan_for_old_cards to true" in advice and ('gpu_backend to "auto"' in advice) == says_auto
+
+
+def test_a_processor_chosen_in_the_config_is_not_told_to_use_the_card(tmp_path, monkeypatch):
+    engine = integrated_amd(tmp_path, monkeypatch, gpu_backend="cpu")
+    assert engine.hardware.devices and engine.hardware.advice == "models run on the processor"
