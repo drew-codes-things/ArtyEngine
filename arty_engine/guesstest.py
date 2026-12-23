@@ -16,7 +16,7 @@ from .config import DEFAULT_RUNTIME_NAME, SpeculativeSettings, load_config
 from .guessahead import AUTO, UNKNOWN_CARD, Guess
 from .model_settings import RPC_ALWAYS, RPC_NEVER, RUNTIME_CHOICE
 from .rename import error_text
-from .runner import STOP_GRACE_SECONDS, TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool
+from .runner import STOP_GRACE_SECONDS, TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool, slots_of
 
 log = logging.getLogger("arty-engine.guess-test")
 
@@ -267,7 +267,7 @@ def _measure(pool: RunnerPool, model) -> dict:
     pool._unload_everything_idle("the guess test")
     estimate = pool.estimate_mb(plan)
     plan = replace(plan, thread_choice=pool._thread_choice(plan))
-    slots = plan.run.get("parallel", pool.config.parallel)
+    slots = slots_of(pool.config, plan)
     arm = partial(run_arm, pool, estimate=estimate, slots=slots)
     result = {"model": model.name, "runtime_arguments": list(lookup.arguments), "recorded": False, "interrupted": ""}
     try:

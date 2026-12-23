@@ -130,7 +130,7 @@ OWN_CONTEXT_OR_GUESSING_FLAGS = ("-c", "--ctx-size", "--spec-type", "-md", "--mo
 UNREADABLE_SLOTS = "one slot: free memory could not be read"
 UNKNOWN_SHAPE_SLOTS = "one slot: the model's attention shape is not in its file"
 EMBEDDING_SLOTS = "one slot: the memory an embedding model takes per slot is not estimated"
-GUESSING_SLOTS = "one slot: the model guesses ahead (speculative)"
+GUESSING_SLOTS = "one slot: the model guesses ahead (speculative or guess_ahead)"
 WORKER_SLOTS = "one slot: the model is spread over workers on other machines"
 BY_HAND_SLOTS = "one slot asked of the engine: extra_args set the slots, context or guessing by hand"
 
@@ -1025,12 +1025,13 @@ class RunnerPool:
         estimate = self.estimate_mb(plan)
         if not purpose:
             self._make_room(estimate, plan.model.name)
+        plan = replace(plan, guess=self.guesses.choose(plan, self.resolve_name))
         if asks_for_auto_slots(self.config, plan):
             return self._load_with_auto_slots(self._with_fitted_slots(plan), purpose)
         return self._launch_with_choices(plan, purpose, estimate)
 
     def _launch_with_choices(self, plan: LaunchPlan, purpose: str, estimate: int) -> Runner:
-        plan = replace(plan, thread_choice=self._thread_choice(plan), guess=self.guesses.choose(plan, self.resolve_name))
+        plan = replace(plan, thread_choice=self._thread_choice(plan))
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
 
     def _load_with_auto_slots(self, plan: LaunchPlan, purpose: str) -> Runner:
@@ -1066,7 +1067,7 @@ class RunnerPool:
     def _single_slot_reason(self, plan: LaunchPlan) -> str:
         if plan.model.is_embedding:
             return EMBEDDING_SLOTS
-        if plan.speculative.enabled:
+        if plan.speculative.enabled or plan.guess.arguments:
             return GUESSING_SLOTS
         if plan.workers:
             return WORKER_SLOTS

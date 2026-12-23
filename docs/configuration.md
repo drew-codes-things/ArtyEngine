@@ -207,8 +207,8 @@ change, or the engine restarts; `problems` in the status says so.
 A saved state belongs to one launch: the model's digest and files (size and time of change), the runtime release, the GPU
 backend, the chat template, the runtime's environment variables, and every argument the runtime was started with, such as
 context size, cache type, threads, layers and `extra_args`. After any change it is ignored and a new one is written. With
-an automatic context size the context can differ from load to load, so set `ctx` for the model. The state used last is
-restored at every load of the model, whichever request causes it. The runtime itself compares the restored tokens with
+an automatic context size the context can differ from load to load, and with `parallel` at `auto` the slots can, so set `ctx`
+and a number of slots for the model. The state used last is restored at every load of the model, whichever request causes it. The runtime itself compares the restored tokens with
 each request and reuses only the start that is the same.
 
 A file is checked against its sha256 before each restore. A damaged, unfinished or unknown one is removed and never
@@ -265,8 +265,8 @@ recording nothing, when a request needs the engine.
 
 `auto` switches guessing on only when one kind gains at least 10% in both measurements and none loses more than 3% over all
 runs, and the answers were the same text with and without it. The same comparison is made for a structured answer, a grammar, and, where the model has
-them, a tool call and a thinking answer, and with `parallel` above 1 for requests running together. A difference or a
-failure in any of these keeps `auto` off for the model, with the reason in the status. `on` is the owner's own choice
+them, a tool call and a thinking answer, and with `parallel` above 1 for requests running together (`auto` is
+measured with one slot, the number a model that guesses gets). A difference or a failure in any of these keeps `auto` off for the model, with the reason in the status. `on` is the owner's own choice
 and stays on; the status then says that the answers differed.
 
 A result belongs to the model file, the card, the runtime version and the settings the runtime was started with (such as
@@ -466,7 +466,8 @@ streamed answer the stop takes effect at the first piece.
 memory estimate, at most 4, each with the context one slot would have had (the runtime is given that context times
 the slots). Loaded models are not unloaded to make room for extra slots. When the runtime exits while it loads with
 them, the engine tries 2 slots and then 1, and `slots_note` says which number loaded. It takes one slot when free memory can't be
-read, for embedding models, with `speculative` set (guessing ahead), when the model is spread over `rpc_workers`,
+read, for embedding models, when the model guesses ahead (`speculative`, or [`guess_ahead`](#guessing-ahead) that is on),
+when the model is spread over `rpc_workers`,
 when the file doesn't give the attention shape, and when `extra_args` set the slots, the context or the guessing by
 hand. `/api/ps` and `/api/status` show `slots` and, for `auto`, `slots_note` with the reason. The automatic context
 size is worked out for one slot first, so with no context set it usually leaves room for only one.

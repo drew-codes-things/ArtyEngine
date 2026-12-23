@@ -220,6 +220,37 @@ def test_both_arms_ask_at_temperature_0_with_one_seed_and_slots_together(tmp_pat
     assert any(body.get("chat_template_kwargs") == {"enable_thinking": True} for body in plain)
 
 
+def slots_and_guess(pool):
+    runner, _ = pool.acquire(pool.store.get(MODEL), 1024)
+    pool.release(runner, FOREVER)
+    pool.unload(MODEL)
+    return runner.slots, bool(runner.plan.guess.arguments), runner.plan.slots_note
+
+
+def test_a_measurement_with_automatic_slots_counts_for_the_next_start(tmp_path):
+    pool, launcher = make_pool(tmp_path, parallel="auto")
+    slots_before, guesses_before, _ = slots_and_guess(pool)
+    assert slots_before > 1 and not guesses_before
+    launcher.launched.clear()
+    assert measured(pool)["helps"]
+    assert {process.arguments[process.arguments.index("-np") + 1] for process in launcher.launched} == {"1"}
+    slots, guesses, note = slots_and_guess(pool)
+    assert (slots, guesses) == (1, True) and "guesses ahead" in note
+
+
+def test_a_measurement_without_a_gain_leaves_the_automatic_slots_alone(tmp_path):
+    pool, _ = make_pool(tmp_path, Answers(with_guessing=10.0), parallel="auto")
+    slots_before, _, _ = slots_and_guess(pool)
+    assert not measured(pool)["helps"]
+    slots, guesses, _ = slots_and_guess(pool)
+    assert slots == slots_before > 1 and not guesses
+
+
+def test_automatic_slots_are_one_when_guessing_is_switched_on(tmp_path):
+    slots, guesses, note = slots_and_guess(make_pool(tmp_path, setting="on", parallel="auto")[0])
+    assert (slots, guesses) == (1, True) and "guesses ahead" in note
+
+
 @pytest.mark.parametrize("answers, helps", [
     (Answers(with_guessing=10.9), False),
     (Answers(with_guessing=11.0), True),
