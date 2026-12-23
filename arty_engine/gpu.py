@@ -109,6 +109,10 @@ def nvidia_listed_cards() -> list[Card]:
     return listed
 
 
+def nvidia_card_rows() -> list[list[str]]:
+    return _query(["--query-gpu=memory.total,compute_cap,driver_version,name"])
+
+
 def nvidia_compute_capabilities() -> list[tuple[int, int]]:
     capabilities = []
     for row in _query(["--query-gpu=compute_cap"]):
@@ -388,6 +392,14 @@ def cgroup_room_mb(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int
         candidates.append(_room_in(root / "memory", root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"))
     found = [room for room in candidates if room is not None]
     return min(found) if found else None
+
+
+def cgroup_memory_limit_mb(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+    own, older_root = own_cgroup_paths(listing), root / "memory"
+    limits = [_cgroup_number(level / "memory.max") for level in _walk_up(root / own.get("v2", "/").lstrip("/"), root)]
+    limits += [_cgroup_number(level / "memory.limit_in_bytes")
+               for level in _walk_up(older_root / own.get("v1", "/").lstrip("/"), older_root)]
+    return min((limit // MIB for limit in limits if limit is not None), default=None)
 
 
 def _text(path: Path) -> str:
