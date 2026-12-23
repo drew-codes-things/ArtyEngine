@@ -17,6 +17,7 @@ from .turns import PRIORITY_FIELD, Preempted, open_stoppable
 OPENAI_PREFIX = "/v1/"
 ENGINE_FIELDS = ("keep_alive", "options", PRIORITY_FIELD)
 RUNNER_TIMEOUT_SECONDS = 3600
+ANY_SLOT = -1
 SLOT_ACTIONS = ("save", "restore", "erase")
 SAMPLE_LINE = re.compile(r"^([A-Za-z_:][A-Za-z0-9_:]*)(\{[^}]*\})?(\s.*)$")
 DESCRIBED_LINE = re.compile(r"^# (HELP|TYPE) (\S+)(.*)$")
@@ -476,6 +477,8 @@ class CompatRoutes:
 
     def _openai_model(self, request: dict):
         model = self._model(request.get("model"))
+        if request.get("id_slot") not in (None, ANY_SLOT):
+            self._refuse_without_manage(f"choose a slot of {model.name}")
         return model, self.engine.keep_alive(request, model)
 
     def _with_local(self, model, request: dict, keep_alive, work, turn=None):

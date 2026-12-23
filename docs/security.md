@@ -48,6 +48,8 @@ The key in `owner_key_file` is accepted in both headers without an entry in `api
 
 - Its `keep_alive` never shortens the time another key, the owner or the engine itself holds a model for, on any route: the
   longest hold counts. It may shorten its own hold and make any longer. A key with `manage` sets the time for everybody.
+- It can't choose the slot that answers it: an `id_slot` other than `-1` (any slot) answers 403 on every route that passes
+  it on, since the slot may hold another caller's chat.
 
 ## Who may go first
 

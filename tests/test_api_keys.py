@@ -451,3 +451,21 @@ def test_a_hold_without_an_end_stays_without_one(shared):
     ask(shared, "/tokenize", PLAIN, {"model": CHAT, "content": "hi", "keep_alive": 0})
     shared.engine.open_answers.wait_until_sent(20)
     assert [runner.expires_at for runner in shared.engine.pool.loaded()] == [None]
+
+
+@pytest.mark.parametrize("path,body", [("/completion", {"prompt": "hi"}), ("/infill", {}), ("/v1/completions", {"prompt": "hi"}),
+                                       ("/v1/chat/completions", {"messages": MESSAGES}), ("/v1/messages", {}), ("/v1/responses", {})])
+def test_only_a_managing_key_chooses_the_slot_that_answers(tmp_path, path, body):
+    engine = RunningEngine(tmp_path, {path: REPLIES["/v1/chat/completions"]}, api_keys=KEYS, default_keep_alive="-1")
+    wanted = {"model": CHAT, **body}
+    try:
+        for slot in (0, 1, "0"):
+            status, answer = ask(engine, path, PLAIN, {**wanted, "id_slot": slot})
+            assert status == 403 and "may not choose a slot of qwen3:14b; that needs a key with manage" in json.dumps(answer)
+        assert engine.launcher.launched == []
+        for any_slot in (wanted, {**wanted, "id_slot": -1}, {**wanted, "id_slot": None}):
+            assert ask(engine, path, PLAIN, any_slot)[0] == 200
+        assert ask(engine, path, MANAGER, {**wanted, "id_slot": 0})[0] == 200
+        assert engine.upstream_requests()[-1]["body"]["id_slot"] == 0
+    finally:
+        engine.close()

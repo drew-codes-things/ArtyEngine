@@ -219,7 +219,7 @@ The config holds the hash only, and an entry with the key itself stops the engin
 | `requests_per_minute` | Requests of any kind the key may start within 60 seconds |
 | `max_concurrent` | Requests of the key that may run at the same time |
 | `models` | The only models the key may use, by any name they answer to. The lists still show the others |
-| `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test, a guess test or a tuning, read the logs, unload a model by an empty prompt with `keep_alive: 0`, save, restore or erase a slot and set the scales of `/lora-adapters`; without it those answer 403. It reaches every model, so it can't be combined with `models` |
+| `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test, a guess test or a tuning, read the logs, unload a model by an empty prompt with `keep_alive: 0`, save, restore or erase a slot, choose one with `id_slot` and set the scales of `/lora-adapters`; without it those answer 403. It reaches every model, so it can't be combined with `models` |
 
 A missing or wrong key answers 401, something the key may not do 403, and a limit that is reached 429. The counts start
 again when the engine does. `arty-engine rename`, `formats`, `guess-test`, `tune` and `gpu-layout` send the key in the
