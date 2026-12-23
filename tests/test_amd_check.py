@@ -663,3 +663,11 @@ def test_a_build_is_never_checked_against_the_other_build_s_pin(rig):
 def test_the_test_hook_that_replaces_the_pin_is_documented():
     guide = (SCRIPT.parents[1] / "docs" / "amd-check.md").read_text()
     assert "`AMD_CHECK_RUNTIME_SHA256`" in guide and "leave them unset on a real run" in guide
+
+
+def test_the_unpacked_runtime_counts_as_a_pinned_release_so_it_can_be_tuned(rig):
+    from arty_engine.runtime import runs_a_pinned_release
+    amd_with_rocm(rig)
+    assert rig.run("--stop-after", "config", "--keep").returncode == 0
+    config = json.loads((rig.leftover_work()[0] / "engine.json").read_text())
+    assert runs_a_pinned_release(config["runtimes"]["rocm"]["runner_binary"])

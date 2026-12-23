@@ -251,9 +251,9 @@ download_runtime() {
   else
     second_check="the release listing agrees"
   fi
-  mkdir -p "$WORK/runtime"
+  mkdir -p "$WORK/$RELEASE-$kind" && ln -s "$RELEASE-$kind" "$WORK/runtime"
   python3 "$STEPS" unpack "$WORK/runtime.zip" "$WORK/runtime" >/dev/null || { record FAIL download "could not unpack the $BUILD"; return 1; }
-  RUNNER=$(find "$WORK/runtime" -maxdepth 1 -type f -name 'arty-runtime-server' | head -1)
+  RUNNER=$(find "$WORK/runtime/" -maxdepth 1 -type f -name 'arty-runtime-server' | head -1)
   [ -n "$RUNNER" ] || { record FAIL download "no arty-runtime-server in the $BUILD"; return 1; }
   if [ -n "$pinned" ]; then
     record PASS download "$BUILD, sha256 $actual matches the pinned digest ($second_check)"
@@ -309,7 +309,7 @@ check_libraries() {
   WHEEL_PROBLEM=""
   LIBRARIES=""
   [ "$BACKEND" = rocm ] && ROCM_LIBRARIES="system"
-  backend_library=$(find "$WORK/runtime" -maxdepth 1 -name "lib*-${BACKEND/rocm/hip}.so" | head -1)
+  backend_library=$(find "$WORK/runtime/" -maxdepth 1 -name "lib*-${BACKEND/rocm/hip}.so" | head -1)
   [ -n "$backend_library" ] || { record FAIL libraries "no $BACKEND backend library in the $BUILD"; return 1; }
   missing=$(missing_libraries "$WORK/runtime" "$backend_library")
   if [ -n "$missing" ] && [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS; then
