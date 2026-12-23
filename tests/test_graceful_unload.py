@@ -130,6 +130,15 @@ def test_a_new_request_after_the_unload_takes_the_limit_away(slow):
     runtime.pool.release(runner, None)
 
 
+def test_a_cancelled_model_does_not_count_as_a_crash_for_the_load_that_waited_for_it(slow):
+    runtime = slow(drain_seconds=600)
+    runtime.ask()
+    runtime.runner().cancelled = True
+    runtime.process.terminate()
+    runtime.pool._retire(MODEL)
+    assert runtime.pool.crashes[MODEL] == 0 and runtime.pool.loaded() == []
+
+
 def test_a_model_going_to_sleep_never_gets_a_limit(slow):
     runtime = slow(drain_seconds=600)
     runtime.ask()

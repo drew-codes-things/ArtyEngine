@@ -1219,7 +1219,7 @@ class RunnerPool:
                 self.state.wait(timeout=1)
             if runner.in_flight and runner.alive:
                 raise LoadError(f"{name} is still answering another request with different settings; try again when it is done")
-            if runner.process.poll() is not None:
+            if runner.process.poll() is not None and not runner.cancelled:
                 self.crashes[name] += 1
             runner.stopping = True
             if self.runners.get(name) is runner:
