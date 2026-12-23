@@ -1,15 +1,30 @@
 import pytest
 
 from arty_engine import store
+from arty_engine.backend import Backend
+from arty_engine.config import Config
 from arty_engine.gpu import Card, GpuMemory
-from engine_harness import RunningEngine, http_json
+from arty_engine.runner import FOREVER, NO_ROOM, LoadError, RunnerPool
+from arty_engine.store import ModelStore
+from engine_harness import RunningEngine, error_of, http_json
+from fake_runner import FakeLauncher
+from fake_store import QWEN3, add_model
 
 BIG, SMALL = "GPU-aaaa-1111", "GPU-bbbb-2222"
+OVERHEAD_MB = 1000
+CTX = 4096
+CARD_VARIABLES = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
 
 
 @pytest.fixture(autouse=True)
 def folders_that_need_no_sync(monkeypatch):
     monkeypatch.setattr(store, "sync_folder", lambda folder: None)
+
+
+@pytest.fixture(autouse=True)
+def no_card_variables(monkeypatch):
+    for name in CARD_VARIABLES:
+        monkeypatch.delenv(name, raising=False)
 
 
 def a_card(card_id, name, total_mb, used_mb=0):
@@ -18,6 +33,43 @@ def a_card(card_id, name, total_mb, used_mb=0):
 
 def two_cards():
     return [a_card(BIG, "Big Card", 24576), a_card(SMALL, "Small Card", 12288, 288)]
+
+
+def split(first=3, second=1):
+    return [{"id": BIG, "weight": first}, {"id": SMALL, "weight": second}]
+
+
+def make_pool(tmp_path, settings, cards=two_cards, backend="cuda", budget=100_000, **config_fields):
+    config = Config(store=str(tmp_path / "own"), state_dir=str(tmp_path / "state"), runner_binary="/opt/runtime/server",
+                    vram_budget_mb=budget, load_overhead_mb=OVERHEAD_MB, model_settings=settings, **config_fields)
+    for name in ("first", "second", "third"):
+        add_model(tmp_path / "own", name, "latest", QWEN3, {"blk.0.w": (10, 10)})
+    models = ModelStore(config.roots)
+    launcher = FakeLauncher()
+    pool = RunnerPool(config, models, launcher=launcher, memory=lambda: GpuMemory(24576, 0), ram=lambda: 64000, cards=cards,
+                      backend=Backend(backend, "test", "/opt/runtime/server", ()))
+    pool.process_memory = dict
+    return pool, launcher
+
+
+def load(pool, name, ctx=CTX, **options):
+    runner, _ = pool.acquire(pool.store.get(name), ctx, **options)
+    pool.release(runner, FOREVER)
+    return runner
+
+
+def loaded(pool):
+    return sorted(runner.name for runner in pool.loaded())
+
+
+def cards_filled_by(launcher, totals, each_mb):
+    def read():
+        used = dict.fromkeys(totals, 0)
+        for process, environment in zip(launcher.launched, launcher.environments):
+            if process.poll() is None:
+                used[environment["CUDA_VISIBLE_DEVICES"]] += each_mb
+        return [a_card(card_id, "Card", total, used[card_id]) for card_id, total in totals.items()]
+    return read
 
 
 def test_the_status_api_lists_every_card_with_its_id_name_and_memory(tmp_path):
@@ -30,3 +82,185 @@ def test_the_status_api_lists_every_card_with_its_id_name_and_memory(tmp_path):
             {"id": None, "name": "Unreadable Card", "free_mb": None, "total_mb": None}]
     finally:
         running.close()
+
+
+@pytest.mark.parametrize("settings", [{}, {"gpu": "auto"}])
+def test_a_model_left_on_auto_launches_as_before_and_never_reads_the_card_list(tmp_path, settings):
+    def unread():
+        raise AssertionError("the card list was read")
+    pool, launcher = make_pool(tmp_path, {"first": settings}, cards=unread)
+    runner = load(pool, "first")
+    assert not {"-sm", "-ts", "-mg", "-dev"} & set(launcher.launched[0].arguments)
+    assert "CUDA_VISIBLE_DEVICES" not in launcher.environments[0]
+    assert runner.plan.card_shares == ()
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("backend, variable", [("cuda", "CUDA_VISIBLE_DEVICES"), ("rocm", "ROCR_VISIBLE_DEVICES")])
+def test_a_model_set_to_one_card_sees_only_that_card(tmp_path, backend, variable):
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}}, backend=backend)
+    load(pool, "first")
+    assert launcher.environments[0][variable] == SMALL
+    assert not {"-sm", "-ts", "-mg", "-dev"} & set(launcher.launched[0].arguments)
+    pool.shutdown()
+
+
+def test_a_split_names_the_cards_in_order_with_their_weights(tmp_path):
+    choice = [{"id": SMALL, "weight": 1}, {"id": BIG, "weight": 2.5}]
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": choice}})
+    load(pool, "first")
+    arguments = launcher.launched[0].arguments
+    assert launcher.environments[0]["CUDA_VISIBLE_DEVICES"] == f"{SMALL},{BIG}"
+    assert arguments[arguments.index("-ts") + 1] == "1,2.5" and arguments[arguments.index("-sm") + 1] == "layer"
+    pool.shutdown()
+
+
+def test_a_request_for_the_cpu_hides_every_card_and_needs_none(tmp_path):
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": split()}}, cards=list)
+    load(pool, "first", cpu_only=True)
+    assert launcher.environments[0]["CUDA_VISIBLE_DEVICES"] == "" and "-ts" not in launcher.launched[0].arguments
+    pool.shutdown()
+
+
+def test_a_request_s_main_gpu_does_not_move_a_model_off_its_card(tmp_path):
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}})
+    first = load(pool, "first", load_options={"main_gpu": 1})
+    assert load(pool, "first") is first and "-mg" not in launcher.launched[0].arguments
+    load(pool, "second", load_options={"main_gpu": 1})
+    assert "-mg" in launcher.launched[1].arguments
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("choice, missing", [("GPU-gone", "GPU-gone"), ([{"id": BIG, "weight": 1}, {"id": "GPU-gone", "weight": 1}],
+                                                                         "GPU-gone")])
+def test_a_missing_card_stops_the_load_and_the_error_lists_the_cards_there_are(tmp_path, choice, missing):
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": choice}})
+    with pytest.raises(LoadError) as raised:
+        load(pool, "first")
+    message = str(raised.value)
+    assert "first:latest is set to run on chosen cards" in message and f"no card {missing};" in message
+    assert f"Big Card ({BIG})" in message and f"Small Card ({SMALL})" in message
+    with pytest.raises(LoadError, match="finds no card"):
+        pool.warm_load(pool.store.get("first"))
+    with pytest.raises(LoadError, match="finds no card"):
+        pool.time_load_modes(pool.store.get("first"))
+    assert launcher.launched == []
+
+
+@pytest.mark.parametrize("backend, variables, words", [
+    ("vulkan", {}, "vulkan backend cannot keep"),
+    ("cpu", {}, "cpu backend cannot keep"),
+    ("cuda", {"CUDA_VISIBLE_DEVICES": "1"}, "CUDA_VISIBLE_DEVICES is set"),
+    ("cuda", {"CUDA_VISIBLE_DEVICES": ""}, "CUDA_VISIBLE_DEVICES is set"),
+    ("cuda", {"CUDA_VISIBLE_DEVICES": BIG}, f"no card {SMALL}; cards it can use: Big Card"),
+    ("rocm", {"HIP_VISIBLE_DEVICES": "0"}, "HIP_VISIBLE_DEVICES is set"),
+])
+def test_a_card_the_engine_cannot_hold_a_model_to_is_a_clear_error(tmp_path, monkeypatch, backend, variables, words):
+    for name, value in variables.items():
+        monkeypatch.setenv(name, value)
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}}, backend=backend)
+    with pytest.raises(LoadError) as raised:
+        load(pool, "first")
+    assert words in str(raised.value) and launcher.launched == []
+
+
+def test_a_card_the_engine_s_own_id_list_allows_can_be_chosen(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", f"{SMALL},{BIG}")
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": BIG}})
+    load(pool, "first")
+    assert launcher.environments[0]["CUDA_VISIBLE_DEVICES"] == BIG
+    pool.shutdown()
+
+
+def test_the_api_answers_a_request_for_a_model_on_a_missing_card_with_the_reason(tmp_path):
+    running = RunningEngine(tmp_path, {}, model_settings={"qwen3:14b": {"gpu": "GPU-gone"}})
+    running.engine.pool.cards = two_cards
+    try:
+        status, body = error_of(lambda: http_json(f"{running.url}/api/generate", {"model": "qwen3:14b"}))
+        assert status == 500 and "finds no card GPU-gone" in body["error"]
+    finally:
+        running.close()
+
+
+def test_models_on_different_cards_stay_loaded_together_and_one_card_is_freed_for_its_own_model(tmp_path):
+    settings = {"first": {"gpu": BIG}, "second": {"gpu": SMALL}, "third": {"gpu": SMALL}}
+    pool, launcher = make_pool(tmp_path, settings)
+    each = pool.estimate_mb(pool.plan(pool.store.get("first"), CTX))
+    pool.cards = cards_filled_by(launcher, {BIG: each + 10, SMALL: each + 10}, each)
+    load(pool, "first")
+    load(pool, "second")
+    assert loaded(pool) == ["first:latest", "second:latest"]
+    load(pool, "third")
+    assert loaded(pool) == ["first:latest", "third:latest"]
+    assert pool.warm_load(pool.store.get("second")) == NO_ROOM
+    pool.shutdown()
+
+
+def test_the_budget_still_counts_the_models_on_every_card(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": BIG}, "second": {"gpu": SMALL}}, budget=2000)
+    load(pool, "first")
+    load(pool, "second")
+    assert loaded(pool) == ["second:latest"]
+    pool.shutdown()
+
+
+def test_a_split_needs_each_card_to_hold_its_share(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": split(3, 1)}})
+    needed = pool.estimate_mb(pool.plan(pool.store.get("first"), None))
+    small_share, big_share = needed // 4 + 1, needed * 3 // 4 + 1
+    model = pool.store.get("first")
+    pool.cards = lambda: [a_card(BIG, "Big", big_share), a_card(SMALL, "Small", small_share - 20)]
+    assert pool.warm_load(model) == NO_ROOM
+    pool.cards = lambda: [a_card(BIG, "Big", big_share), a_card(SMALL, "Small", small_share)]
+    assert pool.warm_load(model) == "loaded"
+    pool.shutdown()
+
+
+def test_the_automatic_context_is_sized_from_the_chosen_card(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}, "second": {"gpu": split()}}, cards=two_cards)
+    chosen = pool.plan(pool.store.get("first"), None)
+    assert (chosen.ctx_origin, chosen.ctx_free_mb) == ("auto", 12000)
+    by_hand = pool.plan(pool.store.get("second"), None)
+    assert by_hand.ctx_origin == "default" and "set by hand" in by_hand.ctx_note
+
+
+def test_only_models_on_the_same_card_are_credited_when_they_are_idle(tmp_path):
+    settings = {"first": {"gpu": BIG}, "second": {"gpu": split(1, 1)}, "third": {"gpu": SMALL}}
+    pool, _ = make_pool(tmp_path, settings)
+    load(pool, "first")
+    alone = pool.free_memory_for("third:latest", settings["third"], False)
+    halved = load(pool, "second")
+    beside = pool.free_memory_for("third:latest", settings["third"], False)
+    assert alone.gpu_free_mb == (12000,) and beside.gpu_free_mb == (int(12000 + halved.estimate_mb / 2),)
+    pool.shutdown()
+
+
+def test_a_chosen_card_keeps_a_model_off_the_workers(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}, "second": {}}, rpc_workers=["192.0.2.16:50052"])
+    assert pool.plan(pool.store.get("first"), CTX).rpc_mode == "never"
+    assert pool.plan(pool.store.get("second"), CTX).rpc_mode == "auto"
+
+
+@pytest.mark.parametrize("settings, words", [
+    ({"gpu": "0"}, "card id starting with GPU-"),
+    ({"gpu": f"{BIG},{SMALL}"}, "card id starting with GPU-"),
+    ({"gpu": 0}, "two or more"),
+    ({"gpu": None}, "two or more"),
+    ({"gpu": []}, "two or more"),
+    ({"gpu": [{"id": BIG, "weight": 1}]}, "two or more"),
+    ({"gpu": [BIG, SMALL]}, "two or more"),
+    ({"gpu": [{"id": BIG}, {"id": SMALL}]}, "two or more"),
+    ({"gpu": split(1, 0)}, "above 0"),
+    ({"gpu": split(1, "2")}, "above 0"),
+    ({"gpu": [{"id": 1, "weight": 1}, {"id": SMALL, "weight": 1}]}, "card id starting with GPU-"),
+    ({"gpu": [{"id": BIG, "weight": 1}, {"id": BIG, "weight": 2}]}, "same card twice"),
+    ({"gpu": SMALL, "main_gpu": 0, "devices": ["CUDA0"]}, "devices, main_gpu cannot be set beside it"),
+    ({"gpu": SMALL, "rpc": "always"}, "rpc always cannot be used"),
+])
+def test_a_wrong_choice_is_refused_when_the_config_is_read(settings, words):
+    with pytest.raises(ValueError, match=words):
+        Config(model_settings={"first": settings}, rpc_workers=["192.0.2.16:50052"])
+
+
+def test_auto_may_stand_beside_a_layout_by_position():
+    Config(model_settings={"first": {"gpu": "auto", "devices": ["CUDA0"], "main_gpu": 0}})

@@ -18,6 +18,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
+from . import cards as chosen_cards
 from . import gpu, loadmode, rpc
 from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
                       AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb,
@@ -28,8 +29,8 @@ from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime,
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (FAIL, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
-                             run_arguments, run_settings)
+from .model_settings import (FAIL, GPU_CHOICE, IDLE_SETTING, LIST_SEPARATOR, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
+                             CardShare, card_shares, layout_arguments, layout_for, run_arguments, run_settings, split_layout)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
@@ -133,7 +134,7 @@ def cache_types_in(extra_args: list, default: str) -> list[str]:
 
 def lays_out_by_hand(settings: dict, load_options: dict) -> bool:
     return (any(key in settings for key in BY_HAND_SETTINGS) or settings.get("fit") is False
-            or "gpu_layers" in load_options)
+            or "gpu_layers" in load_options or len(card_shares(settings)) > 1)
 
 
 @dataclass
@@ -184,8 +185,12 @@ class LaunchPlan:
         return self.runtime_name != DEFAULT_RUNTIME_NAME
 
     @property
+    def card_shares(self) -> tuple[CardShare, ...]:
+        return () if self.cpu_only else card_shares(self.settings)
+
+    @property
     def rpc_mode(self) -> str:
-        if self.cpu_only or self.uses_named_runtime:
+        if self.cpu_only or self.uses_named_runtime or self.card_shares:
             return RPC_NEVER
         return self.settings.get("rpc", RPC_AUTO)
 
@@ -291,7 +296,7 @@ def is_reranker(model: Model) -> bool:
 
 def layout_of(plan: LaunchPlan) -> dict:
     asked = {key: plan.load_options[key] for key in ("gpu_layers", "main_gpu") if key in plan.load_options}
-    return {**layout_for(plan.settings, with_workers=bool(plan.workers)), **asked}
+    return {**layout_for(plan.settings, with_workers=bool(plan.workers)), **split_layout(plan.card_shares), **asked}
 
 
 def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
@@ -427,6 +432,8 @@ class RunnerPool:
         chosen = self._choose_context(model, ctx, settings, speculative, cpu_only, dict(load_options or {}))
         ctx = chosen.ctx
         load_options = dict(load_options or {})
+        if card_shares(settings):
+            load_options.pop("main_gpu", None)
         if load_options.get("batch", 0) > ctx:
             load_options["batch"] = ctx
         runtime_name = settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
@@ -577,7 +584,8 @@ class RunnerPool:
         ram = self.ram()
         if cpu_only:
             return MemoryReading(ram_free_mb=ram)
-        cards = self._cards_the_runner_can_use(settings)
+        shares = card_shares(settings)
+        cards = chosen_cards.chosen_memories(shares, self.cards()) if shares else self._cards_the_runner_can_use(settings)
         if not cards:
             return None
         with self.state:
@@ -586,7 +594,9 @@ class RunnerPool:
         leaving = [runner for runner in alive if runner is own or (credit_idle and runner.in_flight == 0)]
         staying = [runner for runner in alive if runner not in leaving]
         measured = self.process_memory() if leaving else {}
-        returned = sum(measured.get(runner.process.pid) or runner.estimate_mb for runner in leaving)
+        wanted = {share.id for share in shares}
+        returned = int(sum((measured.get(runner.process.pid) or runner.estimate_mb)
+                           * chosen_cards.share_on(runner.plan.card_shares, wanted) for runner in leaving))
         free = [card.free_mb for card in cards]
         free[0] += returned
         others = sum(runner.estimate_mb for runner in staying)
@@ -647,6 +657,18 @@ class RunnerPool:
             return "its runtime server is not executable"
         return ""
 
+    def _check_chosen_cards(self, plan: LaunchPlan, cpu_only: bool = False) -> None:
+        shares = () if cpu_only else card_shares(plan.settings)
+        problem = chosen_cards.problem_with(shares, self.cards(), self.backend, os.environ) if shares else ""
+        if problem:
+            raise LoadError(f"{plan.model.name} is set to run on chosen cards ({GPU_CHOICE} in model_settings), but {problem}")
+
+    def _room_mb(self, shares: tuple[CardShare, ...]) -> int | None:
+        if shares:
+            return chosen_cards.room_mb(shares, self.cards())
+        card = self.memory()
+        return card.free_mb if card else None
+
     def _launch_template(self, model: Model, donor: Model | None) -> Path | None:
         source = donor or model
         template = source.gguf.chat_template
@@ -701,6 +723,7 @@ class RunnerPool:
                     return runner, 0.0
                 if plan.ctx_held and not self._is_loaded(model.name):
                     continue
+                self._check_chosen_cards(plan, cpu_only)
                 if plan.uses_named_runtime:
                     plan.runtime = self._installed_runtime(plan)
                 self._retire(model.name)
@@ -798,6 +821,7 @@ class RunnerPool:
             if not model.runnable:
                 raise LoadError(model.unrunnable_reason)
             plan = self.plan(model, None)
+            self._check_chosen_cards(plan)
             if plan.uses_named_runtime:
                 plan.runtime = self._installed_runtime(plan)
             self._retire(model.name)
@@ -825,8 +849,8 @@ class RunnerPool:
             return ram is None or self.full_estimate_mb(plan) <= ram
         with self.state:
             loaded_mb = sum(runner.estimate_mb for runner in self.runners.values())
-        card = self.memory()
-        return loaded_mb + estimate <= self.config.vram_budget_mb and (card is None or card.free_mb >= estimate)
+        room = self._room_mb(plan.card_shares)
+        return loaded_mb + estimate <= self.config.vram_budget_mb and (room is None or room >= estimate)
 
     def time_load_modes(self, model: Model) -> dict:
         if not self.test_lock.acquire(blocking=False):
@@ -843,6 +867,7 @@ class RunnerPool:
 
     def _time_load_modes(self, model: Model) -> dict:
         plan = self.plan(model, None)
+        self._check_chosen_cards(plan)
         if plan.uses_named_runtime:
             plan.runtime = self._installed_runtime(plan)
         uses_workers = bool(self.health.workers) and plan.rpc_mode != RPC_NEVER and (
@@ -952,7 +977,7 @@ class RunnerPool:
     def _load_as_planned(self, plan: LaunchPlan, purpose: str = "") -> Runner:
         estimate = self.estimate_mb(plan)
         if not purpose:
-            self._make_room(estimate, plan.model.name)
+            self._make_room(estimate, plan.model.name, plan.card_shares)
         plan = replace(plan, thread_choice=self._thread_choice(plan))
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
 
@@ -967,7 +992,7 @@ class RunnerPool:
         return not plan.workers and self._cannot_fit_on_the_cards(plan)
 
     def _cannot_fit_on_the_cards(self, plan: LaunchPlan) -> bool:
-        cards = self.memories()
+        cards = chosen_cards.chosen_memories(plan.card_shares, self.cards()) if plan.card_shares else self.memories()
         if not cards:
             return False
         cache_types = cache_types_in(plan.extra_args, plan.run.get("kv_cache_type", self.config.kv_cache_type))
@@ -1186,24 +1211,26 @@ class RunnerPool:
                 del self.runners[name]
         self._stop(runner)
 
-    def _make_room(self, needed_mb: int, for_name: str) -> None:
+    def _make_room(self, needed_mb: int, for_name: str, shares: tuple[CardShare, ...] = ()) -> None:
         if needed_mb == 0:
             return
+        wanted = {share.id for share in shares}
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
         while True:
             with self.state:
                 ours = sum(runner.estimate_mb for runner in self.runners.values())
                 within_budget = ours + needed_mb <= self.config.vram_budget_mb
-                card = self.memory()
-                fits_card = card is None or card.free_mb >= needed_mb
+                room = self._room_mb(shares)
+                fits_card = room is None or room >= needed_mb
                 if within_budget and fits_card:
                     return
-                on_card = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
+                on_card = [runner for runner in self.runners.values() if runner.estimate_mb > 0
+                           and (not within_budget or chosen_cards.share_on(runner.plan.card_shares, wanted))]
                 idle = sorted((runner for runner in on_card if runner.in_flight == 0), key=lambda runner: runner.last_used)
                 if not idle and not on_card:
                     if not fits_card:
                         log.warning("%s needs ~%d MiB but only %d MiB is free on the card (used by other programs); "
-                                    "the model runner will fit what it can", for_name, needed_mb, card.free_mb)
+                                    "the model runner will fit what it can", for_name, needed_mb, room)
                     return
                 if not idle:
                     if time.monotonic() > deadline:
@@ -1233,6 +1260,8 @@ class RunnerPool:
         environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
+        if plan.card_shares:
+            environment[self.backend.card_list_variable] = LIST_SEPARATOR.join(share.id for share in plan.card_shares)
         if plan.capped_from:
             log.info("%s was asked for a context of %d; its max_ctx caps it at %d", plan.model.name, plan.capped_from,
                      plan.settings["max_ctx"])

@@ -9,6 +9,8 @@ HIDDEN_CUDA_DEVICES = {"CUDA_VISIBLE_DEVICES": ""}
 HIDDEN_ROCM_DEVICES = {"ROCR_VISIBLE_DEVICES": ""}
 HIDDEN_DEVICES = {CUDA: HIDDEN_CUDA_DEVICES, ROCM: HIDDEN_ROCM_DEVICES, VULKAN: {},
                   CPU: {**HIDDEN_CUDA_DEVICES, **HIDDEN_ROCM_DEVICES}}
+CARD_LIST_VARIABLES = {CUDA: "CUDA_VISIBLE_DEVICES", ROCM: "ROCR_VISIBLE_DEVICES"}
+VARIABLES_THAT_NUMBER_CARDS = {ROCM: ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
 NVIDIA_DEVICE = "dev/nvidia0"
 AMD_COMPUTE_DEVICE = "dev/kfd"
 RENDER_NODES = "dev/dri"
@@ -32,6 +34,14 @@ class Backend:
     @property
     def cpu_only_environment(self) -> dict[str, str]:
         return dict(HIDDEN_DEVICES[self.name])
+
+    @property
+    def card_list_variable(self) -> str:
+        return CARD_LIST_VARIABLES.get(self.name, "")
+
+    @property
+    def variables_that_number_cards(self) -> tuple:
+        return VARIABLES_THAT_NUMBER_CARDS.get(self.name, ())
 
     @property
     def runs_everything_on_the_cpu(self) -> bool:
