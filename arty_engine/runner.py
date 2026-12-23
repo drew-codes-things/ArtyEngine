@@ -386,8 +386,8 @@ class RunnerPool:
         warn_about_context_settings(config, store)
         warn_about_unknown_names({parse_name(config.main_model).display} if config.main_model else set(), store, "main_model")
         self.launcher = launcher
-        self.memory = memory or partial(gpu.card_memory, self.backend.name)
-        self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.name))
+        self.memory = memory or partial(gpu.card_memory, self.backend.memory_backend)
+        self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.memory_backend))
         self.ram = ram or gpu.host_memory_available_mb
         self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)

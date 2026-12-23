@@ -42,6 +42,7 @@
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
 | `gpu_backend` | `auto` | `cuda`, `rocm`, `vulkan` or `cpu`; `auto` picks one at start ([how](#choosing-a-gpu-backend)) |
+| `vulkan_for_old_cards` | `false` | `true` lets `auto` run an NVIDIA card that is too old for the configured CUDA build on the Vulkan runtime in `runtimes` ([how](#choosing-a-gpu-backend)) |
 | `runtimes` | `{}` | Per backend: `{"runner_binary": "<path>", "library_path": ["<folder>"]}`; a backend not listed uses `runner_binary` and `library_path` above |
 | `named_runtimes` | `{}` | Other runtimes a model can run on, by name: `{"<name>": {"runner_binary": "<absolute path or folder>", "library_path": ["<folder>"]}}`; a model picks one with `runtime` in its `model_settings` ([below](#a-second-runtime-for-some-models)) |
 | `remote_models` | `{}` | Outside OpenAI-compatible servers whose models the engine lists and forwards to ([below](#remote-models-outside-openai-compatible-servers)); never holds a key |
@@ -113,6 +114,12 @@ otherwise `cpu`. The engine logs its choice, the reason and the card's free memo
 devices hidden: `CUDA_VISIBLE_DEVICES` empty for `cuda`, `ROCR_VISIBLE_DEVICES` empty for `rocm` (an empty
 `HIP_VISIBLE_DEVICES` hides nothing), nothing more for `vulkan`. With `cpu` every request runs that way, with both
 variables empty.
+
+An NVIDIA card can be too old for the CUDA build: a build for CUDA 12 needs compute capability 5.0, one for CUDA 13 needs
+7.5. With `vulkan_for_old_cards` set to `true` and `runtimes.vulkan` listed, `auto` then picks `vulkan`, says so in the
+reason, and still reads the card's memory with `nvidia-smi`. The CUDA version is read from the release folder's name and
+the capability from `nvidia-smi`; when either cannot be read, or one card is new enough, `cuda` stays. This has been
+tested against fakes only, not on a real card.
 
 ## Models on the processor
 

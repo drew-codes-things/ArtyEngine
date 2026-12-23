@@ -92,6 +92,7 @@ class Config:
     restricted_words: list = field(default_factory=list)
     main_model: str = ""
     prompt_disk_mb: int = 2048
+    vulkan_for_old_cards: bool = False
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
@@ -113,6 +114,8 @@ class Config:
             raise ValueError("runtime_url must be empty or an http(s) address of a runtime zip")
         if self.auto_ctx is not None and not isinstance(self.auto_ctx, bool):
             raise ValueError("auto_ctx must be true or false")
+        if not isinstance(self.vulkan_for_old_cards, bool):
+            raise ValueError("vulkan_for_old_cards must be true or false")
         if not isinstance(self.thinking_leakers, list) or not all(isinstance(name, str) for name in self.thinking_leakers):
             raise ValueError("thinking_leakers must be a list of model names")
 
