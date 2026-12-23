@@ -92,11 +92,13 @@ class Config:
     restricted_words: list = field(default_factory=list)
     main_model: str = ""
     prompt_disk_mb: int = 2048
+    drain_seconds: int = 0
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
         check_main_model(self.main_model)
         whole(0)(self.prompt_disk_mb, "prompt_disk_mb")
+        whole(0)(self.drain_seconds, "drain_seconds")
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)

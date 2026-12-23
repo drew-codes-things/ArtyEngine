@@ -25,6 +25,7 @@
 | `load_timeout_seconds` | `600` | How long a model may take to load |
 | `main_model` | empty | A model the engine keeps loaded ([below](#the-main-model-and-idle-models)); empty for none |
 | `prompt_disk_mb` | `2048` | The most disk all saved fixed prompts together may take ([below](#the-fixed-prompt-on-disk)); `0` turns saving off for every model |
+| `drain_seconds` | `0` | How long a request that is being answered may still take once its model is unloaded or the engine is stopped ([below](#unloading-while-a-model-is-answering)); `0` sets no limit on an unload and does not wait at all when the engine stops |
 | `trainer_url` | empty | A controller that gets `/busy` and `/done` around GPU requests; empty for none |
 | `pull_rate_bytes` | `4000000` | Download cap for pulls in bytes per second; `0` for no cap |
 | `pull_keep_free_mb` | `2048` | A pull is refused (507) before it downloads anything when it would leave less than this free on the store's disk |
@@ -175,6 +176,19 @@ With `main_model` set, that model is kept warm:
 The trainer controller (`trainer_url`) is not told about a warm load, so it never interrupts training; the load only
 happens when the card has the memory free. A model set to `rpc: always` is not kept warm. `/api/status` shows the state
 under `main_model` (`loaded`, `waiting` with the reason, or `asleep`).
+
+## Unloading while a model is answering
+
+An unload (`keep_alive: 0` with an empty prompt, a delete, a rename) of a model that is answering waits for the answer,
+and the memory is freed after it. A new request for the model in the meantime keeps it loaded. With `drain_seconds` at
+its default of `0` the wait has no limit. With a number of seconds, requests still being answered after that long are
+cancelled first: the client gets a 503, or an error at the end of a stream that had begun, and the request is not
+asked again. A model that goes to sleep on its own is never cut short.
+
+When the engine is stopped (SIGTERM or Ctrl+C) it stops the runtimes at once. With `drain_seconds` it first closes its
+port, starts no new loads, and gives the answers in progress that long to finish; a second signal ends the wait. Keep it
+below the service's own stop limit (systemd's `TimeoutStopSec`, 90 s unless the unit says otherwise). Answers from remote
+models are not waited for.
 
 ## Which models may be loaded together
 

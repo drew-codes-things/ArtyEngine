@@ -13,6 +13,7 @@ import urllib.request
 import os
 import uuid
 from collections import Counter
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
@@ -53,6 +54,7 @@ EXTERNAL_RUNTIME = "external"
 PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 SUCCESS = {"status": "success"}
+LAST_ANSWERS_SECONDS = 2
 
 
 class ApiError(Exception):
@@ -96,6 +98,27 @@ class TrainerClient:
             log.warning("couldn't tell the trainer controller a request finished: %s", error)
 
 
+class OpenAnswers:
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.count = 0
+
+    @contextmanager
+    def counted(self):
+        with self.changed:
+            self.count += 1
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.count -= 1
+                self.changed.notify_all()
+
+    def wait_until_sent(self, seconds: float) -> None:
+        with self.changed:
+            self.changed.wait_for(lambda: self.count == 0, timeout=seconds)
+
+
 class Engine:
     def __init__(self, config: Config, pool: RunnerPool | None = None, store: ModelStore | None = None,
                  backend: Backend | None = None):
@@ -118,6 +141,7 @@ class Engine:
         self.internal_names = {parse_name(name).display for name in config.internal_models}
         self.remotes = remote.Remotes(config.remote_models)
         self.warm = WarmKeeper(self.pool, self.store)
+        self.open_answers = OpenAnswers()
 
     def report_leak_signs(self, model_name: str, splitter: translate.LeakSplitter | None) -> None:
         if splitter is None:
@@ -312,6 +336,15 @@ class Engine:
         except LoadError as error:
             raise ApiError(500, str(error)) from error
 
+    @staticmethod
+    def _answered(work, runner: Runner, load_seconds: float):
+        try:
+            return work(runner, load_seconds)
+        except Exception as error:
+            if runner.cancelled:
+                raise ApiError(503, f"{runner.name} was unloaded before this answer was done, so the answer was cancelled") from error
+            raise
+
     def with_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool = False):
         cpu_only = options.get("num_gpu") == 0
         load_options = translate.load_settings(options)
@@ -323,7 +356,7 @@ class Engine:
                 runner, load_seconds = self._runner_for(model, options, cpu_only, load_options, prefer_loaded)
                 self.pool.note_keep_alive(runner, keep_alive)
                 try:
-                    return work(runner, load_seconds)
+                    return self._answered(work, runner, load_seconds)
                 except RunnerGone:
                     dropped = self.pool.drop_if_dead(runner)
                     if not dropped or attempt == ATTEMPTS_WHEN_A_RUNNER_DIES:
@@ -563,6 +596,10 @@ def make_handler(engine: Engine):
             return body
 
         def _dispatch(self, routes: dict) -> None:
+            with engine.open_answers.counted():
+                self._answer(routes)
+
+        def _answer(self, routes: dict) -> None:
             self._streaming = False
             self._events = False
             self.close_connection = True
@@ -1246,7 +1283,19 @@ def serve(config: Config, settings_file: str = "") -> None:
         server.serve_forever()
     finally:
         log.info("arty-engine stopping; unloading %d models", len(engine.pool.loaded()))
+        stop(engine, server)
+
+
+def stop(engine: Engine, server: ThreadingHTTPServer) -> None:
+    seconds = engine.config.drain_seconds
+    try:
+        if seconds:
+            server.server_close()
+            engine.pool.drain(seconds)
+    finally:
         engine.pool.shutdown()
+    if seconds:
+        engine.open_answers.wait_until_sent(LAST_ANSWERS_SECONDS)
 
 
 def warn_when_no_models(store: ModelStore, config: Config) -> None:

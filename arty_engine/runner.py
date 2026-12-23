@@ -250,6 +250,8 @@ class Runner:
     expires_wall: float | None = None
     stopping: bool = False
     unload_requested: bool = False
+    cancel_at: float | None = None
+    cancelled: bool = False
     latest_keep_alive: float | None = None
     latest_keep_alive_noted: bool = False
     process_memory: Callable[[], dict[int, int]] = gpu.memory_by_process
@@ -1069,6 +1071,7 @@ class RunnerPool:
                 runner.expires_at = None
                 runner.expires_wall = None
                 runner.unload_requested = False
+                runner.cancel_at = None
                 runner.rests = True
                 self.rested.discard(plan.model.name)
                 return runner
@@ -1161,7 +1164,31 @@ class RunnerPool:
         if not runner:
             return False
         self.unload_runner(runner, rest)
+        self._limit_the_wait(runner)
         return True
+
+    def _limit_the_wait(self, runner: Runner) -> None:
+        if not self.config.drain_seconds:
+            return
+        with self.state:
+            if runner.in_flight and runner.unload_requested and runner.cancel_at is None:
+                runner.cancel_at = time.monotonic() + self.config.drain_seconds
+
+    def _cancel_overdue(self) -> None:
+        now = time.monotonic()
+        with self.state:
+            overdue = [runner for runner in self.runners.values()
+                       if runner.in_flight and runner.cancel_at is not None and runner.cancel_at <= now]
+            for runner in overdue:
+                runner.cancelled = runner.stopping = True
+                del self.runners[runner.name]
+                if runner.rests:
+                    self.rested.add(runner.name)
+            self.state.notify_all()
+        for runner in overdue:
+            log.warning("unloading %s: %d request(s) were still being answered %d s after the unload and are cancelled",
+                        runner.name, runner.in_flight, self.config.drain_seconds)
+            self._stop(runner)
 
     def unload_runner(self, runner: Runner, rest: bool = True) -> None:
         with self.state:
@@ -1430,6 +1457,7 @@ class RunnerPool:
         log.info("unloaded %s", runner.name)
 
     def reap_once(self) -> None:
+        self._cancel_overdue()
         no_load_is_running = self.load_lock.acquire(blocking=False)
         try:
             self._reap(expire=no_load_is_running)
@@ -1478,6 +1506,17 @@ class RunnerPool:
     def loaded(self) -> list[Runner]:
         with self.state:
             return [runner for runner in self.runners.values() if runner.alive]
+
+    def drain(self, seconds: float) -> None:
+        with self.state:
+            self.closing = True
+            self.state.wait_for(lambda: not any(runner.in_flight and runner.alive for runner in self.runners.values()), timeout=seconds)
+            cut = [runner for runner in self.runners.values() if runner.in_flight and runner.alive]
+            for runner in cut:
+                runner.cancelled = True
+        for runner in cut:
+            log.warning("stopping %s: %d request(s) were still being answered after %d s and are cancelled", runner.name,
+                        runner.in_flight, seconds)
 
     def shutdown(self) -> None:
         with self.state:
