@@ -29,6 +29,7 @@ from .backend import Backend, resolve_backend
 from .config import (DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, configured_for,
                      depth_below)
 from .durations import FOREVER, parse_keep_alive
+from .extras import ExtraRuntimes
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
 from .guessahead import Guess, GuessAhead
@@ -92,6 +93,10 @@ class RunnerExited(LoadError):
 
 
 class LoadTestRefused(LoadError):
+    pass
+
+
+class NoRoom(LoadError):
     pass
 
 
@@ -552,6 +557,7 @@ class RunnerPool:
         self.lock_limit = lock_limit
         self.drop_cache = drop_cache or (loadmode.drop_from_cache if hasattr(os, "posix_fadvise") else None)
         self.state_dir = Path(config.state_dir)
+        self.extras = ExtraRuntimes(config)
         self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
         self.tuning = TuningRecords(self.state_dir / TUNING_FILE)
         self.card_names = gpu.nvidia_names if self.backend.memory_backend in gpu.NVIDIA_BACKENDS else list
@@ -581,7 +587,7 @@ class RunnerPool:
             load_options.pop("main_gpu", None)
         if load_options.get("batch", 0) > ctx:
             load_options["batch"] = ctx
-        runtime_name = settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+        runtime_name = self.extras.chosen_for(model, cpu_only, resolve) or settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
         plan = LaunchPlan(model=model, ctx=ctx, speculative=speculative, runtime=self._configured_runtime(runtime_name),
                           runtime_name=runtime_name, cpu_only=cpu_only, settings=settings, load_options=load_options,
                           slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name),
@@ -803,9 +809,13 @@ class RunnerPool:
     def _configured_runtime(self, name: str) -> Runtime:
         if name == DEFAULT_RUNTIME_NAME:
             return Runtime(runner_binary=self.config.runner_binary, library_path=list(self.config.library_path))
+        if self.extras.is_extra(name):
+            return self.extras.runtime(name)
         return self.config.named_runtime(name, list(self.config.library_path))
 
     def _installed_runtime(self, plan: LaunchPlan) -> Runtime:
+        if self.extras.is_extra(plan.runtime_name):
+            return plan.runtime
         configured = Path(plan.runtime.runner_binary)
         binary = configured if configured.is_file() else binary_in(configured, SERVER) if configured.is_dir() else None
         problem = self._runtime_server_problem(binary)
@@ -960,10 +970,45 @@ class RunnerPool:
 
     def _load_and_record(self, plan: LaunchPlan, load) -> Runner:
         started, evictions = time.monotonic(), self.evictions
-        runner = load(plan)
+        runner = self._load_or_go_back(plan, load)
         swap_seconds = time.monotonic() - started if self.evictions > evictions else None
         self._record_load(runner, swap_seconds)
         return runner
+
+    def _load_or_go_back(self, plan: LaunchPlan, load) -> Runner:
+        if not self.extras.is_extra(plan.runtime_name):
+            return load(plan)
+        try:
+            runner = load(plan)
+            self._check_it_answers(runner)
+            return runner
+        except (LoadAborted, NoRoom):
+            raise
+        except (LoadError, OSError) as error:
+            self.extras.go_back(plan.model.name, plan.runtime_name, str(error), self.resolve_name)
+        name = plan.settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+        plan = replace(plan, runtime_name=name, runtime=self._configured_runtime(name))
+        return load(replace(plan, runtime=self._installed_runtime(plan)) if plan.uses_named_runtime else plan)
+
+    def _check_it_answers(self, runner: Runner) -> None:
+        body = {"model": runner.name, "messages": [{"role": "user", "content": "hello"}], "max_tokens": 1}
+        with self.state:
+            self.loading[id(runner)] = runner
+        try:
+            answer = json.loads(ask_runner(runner, "/v1/chat/completions", body, FIRST_ANSWER_TIMEOUT_SECONDS))
+            if not isinstance(answer, dict) or not answer.get("choices"):
+                raise ValueError("its answer holds no reply")
+            self._check_abandoned(runner)
+        except LoadAborted:
+            self._stop(runner)
+            raise
+        except (OSError, ValueError, http.client.HTTPException) as error:
+            self._stop(runner)
+            self._check_abandoned(runner)
+            raise LoadError(f"it started but did not answer: {error}") from error
+        finally:
+            with self.state:
+                self.loading.pop(id(runner), None)
 
     def _record_load(self, runner: Runner, swap_seconds: float | None) -> None:
         try:
@@ -1507,6 +1552,8 @@ class RunnerPool:
         return self._load_with_tuning(plan, purpose)
 
     def _with_guess_and_slots(self, plan: LaunchPlan) -> LaunchPlan:
+        if self.extras.is_extra(plan.runtime_name):
+            return plan
         plan = replace(plan, guess=self.guesses.choose(plan, self.resolve_name))
         return self._with_fitted_slots(plan) if asks_for_auto_slots(self.config, plan) else plan
 
@@ -1658,7 +1705,11 @@ class RunnerPool:
         while runner.process.poll() is None and time.monotonic() < deadline:
             time.sleep(DEATH_POLL_SECONDS)
         if runner.process.poll() is None:
-            return False
+            if not self.extras.is_extra(runner.plan.runtime_name):
+                return False
+            self._stop(runner)
+        if not self.closing:
+            self.extras.go_back(runner.name, runner.plan.runtime_name, "it stopped answering during a request", self.resolve_name)
         with self.state:
             runner.stopping = True
             if self.runners.get(runner.name) is runner:
@@ -1900,9 +1951,9 @@ class RunnerPool:
             return needed_mb
         least_mb = self._least_on_card_mb(plan, needed_mb)
         if most_room < least_mb:
-            raise LoadError(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, at least {least_mb} MiB "
-                            f"of it on them, and even with every loaded model unloaded there is room for only {most_room} MiB "
-                            "(other programs may use the rest)")
+            raise NoRoom(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, at least {least_mb} MiB "
+                         f"of it on them, and even with every loaded model unloaded there is room for only {most_room} MiB "
+                         "(other programs may use the rest)")
         unloaded_first = [runner for runner in self.runners.values()
                           if (runner.process.pid in readings.by_process or self._is_counted_in_full(runner, readings))
                           and any(self._mb_on_card(runner, share.id, readings) for share in plan.card_shares)]
@@ -1940,7 +1991,7 @@ class RunnerPool:
         with self.state:
             while busy := self._busy_in_the_way(plan, needed_mb):
                 if time.monotonic() > deadline:
-                    raise LoadError(f"no room on the GPU for {plan.model.name}: the models in its way are busy")
+                    raise NoRoom(f"no room on the GPU for {plan.model.name}: the models in its way are busy")
                 self._mark_awaited(busy, marked)
                 self.state.wait(timeout=1)
 
@@ -2034,7 +2085,7 @@ class RunnerPool:
                 if not idle:
                     self._mark_awaited(in_the_way, marked)
                     if time.monotonic() > deadline:
-                        raise LoadError(f"no room on the GPU for {for_name}: every loaded model is busy")
+                        raise NoRoom(f"no room on the GPU for {for_name}: every loaded model is busy")
                     self.state.wait(timeout=1)
                     continue
                 victim = idle[0]
@@ -2080,7 +2131,10 @@ class RunnerPool:
         on_workers = f", with rpc workers {', '.join(worker.label for worker in plan.workers)}" if plan.workers else ""
         api_key = secrets.token_urlsafe(KEY_BYTES)
         key_file = self._write_key_file(plan.model.name, api_key)
-        arguments = build_arguments(self.config, plan, port, key_file)
+        if self.extras.is_extra(plan.runtime_name):
+            arguments = self.extras.arguments(plan, port, key_file)
+        else:
+            arguments = build_arguments(self.config, plan, port, key_file)
         log.info("loading %s (ctx %d, ~%d MiB here%s): %s", plan.model.name, plan.ctx, estimate, on_workers, " ".join(arguments[1:]))
         runner = None
         try:

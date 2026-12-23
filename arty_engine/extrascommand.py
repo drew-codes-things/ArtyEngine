@@ -1,0 +1,100 @@
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.request
+
+from .config import load_config
+from .extracheck import MET
+from .extras import ExtraError, ExtraRuntimes
+from .rename import error_text
+
+ROUTE = "/api/extra-runtimes"
+TIMEOUT_SECONDS = 120
+AGREED = 428
+YES = ("y", "yes")
+
+
+def headline(entry: dict) -> str:
+    size = f"{entry['download_mb']} MB" if entry["download_mb"] else "size not listed for this machine"
+    state = "installed" if entry["installed"] else "can run here" if entry["can_run"] else f"cannot be picked: {entry['why_not']}"
+    return f"{entry['id']}  {entry['name']} {entry['version']}, {size}, {entry['licence']}: {state}"
+
+
+def report(listing: dict) -> None:
+    for entry in listing["runtimes"]:
+        print(headline(entry))
+        for line in entry["requirements"]:
+            print(f"  [{line['status']}] {line['needs']}" + ("" if line["status"] == MET else f" ({line['has']})"))
+        if entry["not_stated"]:
+            print(f"  its project gives no number for: {', '.join(entry['not_stated'])}")
+        for note in filter(None, (entry["install_note"], entry["start_note"])):
+            print(f"  note: {note}")
+        for model, why in entry["went_back"].items():
+            print(f"  {model} went back to the normal runtime: {why}")
+    best = listing["best_pick"]
+    print(f"best pick: {best['id'] or 'none'} ({best['why']})")
+    if listing["switch_note"]:
+        print(listing["switch_note"])
+
+
+def agrees(question: str) -> bool:
+    try:
+        return input(f"{question}? [y/N] ").strip().lower() in YES
+    except EOFError:
+        return False
+
+
+def install(extras: ExtraRuntimes, runtime_id: str, agreed: bool) -> None:
+    try:
+        extras.install(runtime_id, agreed)
+    except ExtraError as question:
+        if question.status != AGREED:
+            raise
+        print(str(question).rpartition(" Send ")[0])
+        if not agrees("Install it"):
+            raise ExtraError(409, "nothing was downloaded") from question
+        extras.install(runtime_id, True)
+    print(f"installed {runtime_id}; every model stays on the normal runtime until you pick this one for it")
+
+
+def ask_engine(base_url: str, body: dict) -> dict:
+    request = urllib.request.Request(f"{base_url.rstrip('/')}{ROUTE}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+        return json.loads(response.read())
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="arty-engine extras", description="List the extra runtimes, what they need and what this "
+                                                                           "machine has; install one or pick one for a model")
+    parser.add_argument("--config", default=None, help="engine.json (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
+    parser.add_argument("--engine", default="", help="the engine's address (default: the listen address in the engine config)")
+    parser.add_argument("--json", action="store_true", help="print the list as JSON")
+    actions = parser.add_subparsers(dest="action")
+    installing = actions.add_parser("install", help="download one, after showing its size and licence and asking")
+    installing.add_argument("id")
+    installing.add_argument("--yes", action="store_true", help="agree to the size and the licence without being asked")
+    using = actions.add_parser("use", help="run a model on an installed one; the engine must be running")
+    using.add_argument("id")
+    using.add_argument("model")
+    actions.add_parser("normal", help="run a model on the normal runtime again").add_argument("model")
+    arguments = parser.parse_args(argv)
+    try:
+        config = load_config(arguments.config)
+        if arguments.action in ("use", "normal"):
+            body = {key: value for key, value in vars(arguments).items() if key in ("action", "id", "model")}
+            answer = ask_engine(arguments.engine or f"http://{config.listen}", body)
+            print(f"{answer['model']} runs on {answer['runtime']} from its next load")
+        elif arguments.action == "install":
+            install(ExtraRuntimes(config), arguments.id, arguments.yes)
+        else:
+            listing = ExtraRuntimes(config).listing()
+            print(json.dumps(listing, indent=2)) if arguments.json else report(listing)
+    except urllib.error.HTTPError as error:
+        print(f"not done: {error_text(error)}", file=sys.stderr)
+        return 1
+    except (ExtraError, OSError, ValueError) as error:
+        print(f"not done: {error}", file=sys.stderr)
+        return 1
+    return 0

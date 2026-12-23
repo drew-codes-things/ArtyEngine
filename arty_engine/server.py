@@ -29,6 +29,7 @@ from .capabilities import CapabilityRecord, capability_record, chat_refusal, emb
 from .cards import listed_card_status
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
+from .extras import ExtraError
 from .gguf import GgufError
 from .hardware import FittedHardware, read_hardware
 from .keys import OWNER, KeyLimitReached, KeyRing, presented_key
@@ -802,7 +803,8 @@ def make_handler(engine: Engine):
         def do_GET(self):
             self._dispatch({"/": self.root, "/api/tags": self.tags, "/api/ps": self.ps, "/api/version": self.version,
                             "/api/workers": self.workers, "/api/status": self.status, "/api/gpu-layout": self.gpu_layout,
-                            "/api/logs": self.logs, "/v1/models": self.v1_models,
+                            "/api/logs": self.logs, "/api/extra-runtimes": self.extra_runtimes,
+                            "/v1/models": self.v1_models,
                             "/v1/models/": self.v1_model, "/props": self.props, "/slots": self.slots, "/metrics": self.metrics,
                             "/lora-adapters": self.lora_adapters, "/health": self.health})
 
@@ -833,7 +835,7 @@ def make_handler(engine: Engine):
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
                             "/api/formats": self.formats, "/api/suggest": self.suggest,
                             "/api/rename": self.rename, "/api/load-test": self.load_test, "/api/guess-test": self.guess_test,
-                            "/api/tune": self.tune,
+                            "/api/tune": self.tune, "/api/extra-runtimes": self.change_extra_runtimes,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
                             "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/apply-template": self.apply_template,
@@ -943,6 +945,25 @@ def make_handler(engine: Engine):
                 time.sleep(LOG_POLL_SECONDS)
                 lines = reader.fresh()
             self._end_stream()
+
+        def extra_runtimes(self):
+            self._send_json(200, engine.pool.extras.listing())
+
+        def change_extra_runtimes(self):
+            if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
+                raise ApiError(403, "extra runtimes are only changed by a request from the engine's own machine")
+            request, extras = self._body(), engine.pool.extras
+            changes = {"check": lambda: extras.listing(again=True),
+                       "install": lambda: extras.install(request.get("id"), request.get("agreed")),
+                       "use": lambda: extras.use(request.get("id"), engine.runnable_model(request.get("model"))),
+                       "normal": lambda: extras.use_normal(engine.model(request.get("model")), engine.resolved_name)}
+            change = changes.get(str(request.get("action")))
+            if change is None:
+                raise ApiError(400, f"action must be one of {', '.join(changes)}")
+            try:
+                self._send_json(200, change())
+            except ExtraError as error:
+                raise ApiError(error.status, str(error)) from error
 
         def show(self):
             request = self._body()
@@ -1600,7 +1621,7 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
                                             "arty-engine formats --help, arty-engine tune --help, arty-engine gpu-layout --help, "
-                                            "arty-engine key --help")
+                                            "arty-engine key --help, arty-engine extras --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")

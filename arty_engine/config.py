@@ -114,6 +114,7 @@ class Config:
     vulkan_for_old_cards: bool = False
     drain_seconds: int = 0
     api_keys: dict = field(default_factory=dict)
+    extra_runtimes: bool = False
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
@@ -142,6 +143,8 @@ class Config:
             raise ValueError("auto_ctx must be true or false")
         if not isinstance(self.vulkan_for_old_cards, bool):
             raise ValueError("vulkan_for_old_cards must be true or false")
+        if not isinstance(self.extra_runtimes, bool):
+            raise ValueError("extra_runtimes must be true or false")
         if not isinstance(self.thinking_leakers, list) or not all(isinstance(name, str) for name in self.thinking_leakers):
             raise ValueError("thinking_leakers must be a list of model names")
 

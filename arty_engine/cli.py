@@ -1,9 +1,10 @@
 import sys
 
-from . import guesstest, keys, layout, picker, rename, runtime, server, tune, worker
+from . import extrascommand, guesstest, keys, layout, picker, rename, runtime, server, tune, worker
 
 COMMANDS = {"worker": worker.main, "runtime": runtime.main, "rename": rename.main, "formats": picker.main,
-            "guess-test": guesstest.main, "tune": tune.main, "gpu-layout": layout.main, "key": keys.main}
+            "guess-test": guesstest.main, "tune": tune.main, "gpu-layout": layout.main, "key": keys.main,
+            "extras": extrascommand.main}
 
 
 def run(argv: list[str]) -> int:
