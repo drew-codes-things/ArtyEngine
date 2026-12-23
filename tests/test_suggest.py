@@ -422,6 +422,7 @@ def test_two_spellings_of_a_name_are_one_model(one, other):
 @pytest.mark.parametrize("one, other", [
     ("Qwen3-14B", "Qwen3-8B"), ("Qwen3-14B", "Qwen2.5-14B"), ("Qwen3-14B-Coder", "Qwen3-14B"), ("Qwen3_Coder-14B", "Coder-14B"),
     ("Coder_Some-14B", "Some-14B"), ("Sparse-30B-A3B", "Sparse-30B"), ("Some-3-1B", "Some-31B"), ("Small-6B", "Small-6M"),
+    ("Qwen2.5-14B-Instruct-1M", "Qwen2.5-14B-Instruct"), ("GLM-4-9B-Chat-1M", "GLM-4-9B-Chat"),
 ])
 def test_different_models_keep_different_identities(one, other):
     assert identity_of(f"hf.co/acme/{one}-GGUF:Q4_K_M", "Q4_K_M") != identity_of(f"hf.co/acme/{other}-GGUF:Q4_K_M", "Q4_K_M")

@@ -245,7 +245,7 @@ def identity_of(name: str, quant: str, architecture: str = "") -> Identity:
     model_name = without_owner(FORMAT_TOKEN.sub("", model_name))
     size, active = size_of("", [model_name], 0)
     left_out = {"latest", quant_short(quant)}
-    parts = [part for part in name_parts(ACTIVE.sub("", SIZE.sub("", model_name))) if part not in left_out]
+    parts = [part for part in name_parts(ACTIVE.sub("", SIZE.sub("", model_name, count=1))) if part not in left_out]
     return Identity("".join(parts), parameters_named(size), active_size_of(active, [model_name]), architecture)
 
 
