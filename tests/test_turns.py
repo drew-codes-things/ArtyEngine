@@ -1,7 +1,6 @@
 import errno
 import itertools
 import json
-import os
 import socket
 import threading
 import time
@@ -24,7 +23,6 @@ from fake_store import EMBED, add_model
 MAIN = "qwen3:14b"
 OTHER = "untemplated:latest"
 WAIT_SECONDS = 20
-MIB = 1024 * 1024
 HELD = "held"
 
 
@@ -421,10 +419,7 @@ def test_a_keep_alive_of_zero_does_not_unload_between_queued_requests(start):
 
 class OneModelAtATime:
     def __init__(self, engine):
-        weights = engine.engine.store.get(MAIN).model_path
-        os.truncate(weights, 1000 * MIB)
-        other = engine.engine.store.get(OTHER).model_path
-        os.truncate(other, 1000 * MIB)
+        engine.engine.pool.estimate_mb = lambda plan: 1000
 
 
 def test_waiting_requests_go_before_a_swap_only_up_to_the_limit(start):
