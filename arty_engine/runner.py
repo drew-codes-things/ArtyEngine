@@ -242,6 +242,12 @@ def may_leak_thinking(model: Model, template_source: Model, leaker_names: set[st
     return model.name in leaker_names or THINKING_SWITCH not in template_source.gguf.chat_template
 
 
+@dataclass(frozen=True)
+class CardReadings:
+    cards: list[gpu.Card]
+    by_process: dict[int, dict[str, int]]
+
+
 @dataclass
 class Runner:
     plan: LaunchPlan
@@ -310,6 +316,12 @@ def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
 
 def keeps_part_in_ram(plan: LaunchPlan) -> bool:
     return plan.ctx_placement == PLACEMENT_GPU_AND_RAM or is_laid_out_on_the_cpu(plan)
+
+
+def runtime_fits_layers(plan: LaunchPlan) -> bool:
+    layout = layout_of(plan)
+    by_hand = any(layout.get(key) for key in ("tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers"))
+    return layout.get("fit", True) and layout.get("gpu_layers", "auto") == "auto" and not by_hand
 
 
 def placement_arguments(plan: LaunchPlan) -> list[str]:
@@ -691,19 +703,28 @@ class RunnerPool:
             path.write_text(template)
         return path
 
+    def _cache_mb(self, plan: LaunchPlan, model: Model) -> int:
+        if plan.model.is_embedding:
+            return 0
+        return kv_cache_mb(model, plan.ctx, plan.run.get("kv_cache_type", self.config.kv_cache_type),
+                           plan.run.get("parallel", self.config.parallel), plan.run.get("ubatch", self.config.ubatch))
+
+    def _least_on_card_mb(self, plan: LaunchPlan, needed_mb: int) -> int:
+        if not runtime_fits_layers(plan):
+            return needed_mb
+        weights = plan.model.model_path.stat().st_size - plan.model.gguf.per_layer_embedding_bytes
+        movable_mb = int(weights / gpu.MIB) + self._cache_mb(plan, plan.model)
+        return min(needed_mb, needed_mb - movable_mb + self.config.fit_target_mb)
+
     def full_estimate_mb(self, plan: LaunchPlan) -> int:
         files = plan.model.model_path.stat().st_size - plan.model.gguf.per_layer_embedding_bytes
         if plan.model.projector_path:
             files += plan.model.projector_path.stat().st_size
         if plan.draft_path:
             files += plan.draft_path.stat().st_size
-        cache_type = plan.run.get("kv_cache_type", self.config.kv_cache_type)
-        kv = 0 if plan.model.is_embedding else kv_cache_mb(plan.model, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
-                                                           plan.run.get("ubatch", self.config.ubatch))
-        if plan.draft_path and not plan.model.is_embedding:
-            draft = self.store.get(self.resolve_name(plan.speculative.draft))
-            kv += kv_cache_mb(draft, plan.ctx, cache_type, plan.run.get("parallel", self.config.parallel),
-                              plan.run.get("ubatch", self.config.ubatch))
+        kv = self._cache_mb(plan, plan.model)
+        if plan.draft_path:
+            kv += self._cache_mb(plan, self.store.get(self.resolve_name(plan.speculative.draft)))
         return int(files / gpu.MIB) + kv + self.config.load_overhead_mb
 
     def estimate_mb(self, plan: LaunchPlan) -> int:
@@ -1218,34 +1239,47 @@ class RunnerPool:
                 del self.runners[name]
         self._stop(runner)
 
-    def _mb_on_card(self, runner: Runner, card_id: str, measured: dict[int, dict[str, int]]) -> float:
+    def _read_cards(self) -> CardReadings:
+        return CardReadings(self.cards(), self.process_memory_by_card() if self.runners else {})
+
+    def _mb_on_card(self, runner: Runner, card_id: str, readings: CardReadings) -> float:
         if not runner.alive:
             return 0
-        by_card = measured.get(runner.process.pid)
+        by_card = readings.by_process.get(runner.process.pid)
         if by_card:
             return by_card.get(card_id, 0)
         return runner.estimate_mb * chosen_cards.share_on(runner.plan.card_shares, {card_id})
 
-    def _room_without(self, leaving: list[Runner], shares: tuple[CardShare, ...]) -> int | None:
-        measured = self.process_memory_by_card() if leaving else {}
-        returned = {share.id: sum(self._mb_on_card(runner, share.id, measured) for runner in leaving) for share in shares}
-        return chosen_cards.room_mb(shares, self.cards(), returned)
+    def _room_without(self, leaving: list[Runner], shares: tuple[CardShare, ...], readings: CardReadings) -> int | None:
+        returned = {share.id: sum(self._mb_on_card(runner, share.id, readings) for runner in leaving) for share in shares}
+        return chosen_cards.room_mb(shares, readings.cards, returned)
+
+    def _room_to_make(self, plan: LaunchPlan, needed_mb: int, readings: CardReadings) -> int:
+        most_room = self._room_without(list(self.runners.values()), plan.card_shares, readings)
+        if most_room is None or most_room >= needed_mb:
+            return needed_mb
+        least_mb = self._least_on_card_mb(plan, needed_mb)
+        if most_room < least_mb:
+            raise LoadError(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, at least {least_mb} MiB "
+                            f"of it on them, and even with every loaded model unloaded there is room for only {most_room} MiB "
+                            "(other programs may use the rest)")
+        return most_room
+
+    @staticmethod
+    def _is_held_to_its_cards(plan: LaunchPlan, needed_mb: int) -> bool:
+        return bool(plan.card_shares) and needed_mb > 0 and not keeps_part_in_ram(plan)
 
     def _idle_models_can_make_room(self, plan: LaunchPlan, needed_mb: int) -> bool:
-        if not plan.card_shares or needed_mb == 0 or keeps_part_in_ram(plan):
+        if not self._is_held_to_its_cards(plan, needed_mb):
             return True
+        readings = self._read_cards()
+        aim_mb = self._room_to_make(plan, needed_mb, readings)
         everything = list(self.runners.values())
         busy_mb = sum(runner.estimate_mb for runner in everything if self._is_busy_beside(plan, runner))
         leaving = [runner for runner in everything if not self._is_busy_beside(plan, runner)]
-        room = self._room_without(leaving, plan.card_shares)
-        within_budget = busy_mb == 0 or busy_mb + needed_mb <= self.config.vram_budget_mb
-        if room is None or room >= needed_mb:
-            return within_budget
-        most_room = self._room_without(everything, plan.card_shares)
-        if most_room is not None and most_room < needed_mb:
-            raise LoadError(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, and even with every "
-                            f"loaded model unloaded there is room for only {most_room} MiB (other programs may use the rest)")
-        return False
+        room = self._room_without(leaving, plan.card_shares, readings)
+        within_budget = busy_mb == 0 or busy_mb + aim_mb <= self.config.vram_budget_mb
+        return within_budget and (room is None or room >= aim_mb)
 
     @staticmethod
     def _is_busy_beside(plan: LaunchPlan, runner: Runner) -> bool:
@@ -1270,8 +1304,8 @@ class RunnerPool:
     def _holders_on(self, wanted: set[str], holders: list[Runner]) -> list[Runner]:
         if not wanted:
             return holders
-        measured = self.process_memory_by_card()
-        return [runner for runner in holders if any(self._mb_on_card(runner, card_id, measured) for card_id in wanted)]
+        readings = self._read_cards()
+        return [runner for runner in holders if any(self._mb_on_card(runner, card_id, readings) for card_id in wanted)]
 
     def _make_room(self, needed_mb: int, plan: LaunchPlan) -> None:
         if needed_mb == 0:
@@ -1281,11 +1315,16 @@ class RunnerPool:
         while True:
             with self.state:
                 self._wait_for_chosen_cards(plan, needed_mb)
+                held = self._is_held_to_its_cards(plan, needed_mb)
+                aim_mb = self._room_to_make(plan, needed_mb, self._read_cards()) if held else needed_mb
                 ours = sum(runner.estimate_mb for runner in self.runners.values())
-                within_budget = ours + needed_mb <= self.config.vram_budget_mb
+                within_budget = ours + aim_mb <= self.config.vram_budget_mb
                 room = self._room_mb(plan.card_shares)
-                fits_card = room is None or room >= needed_mb
+                fits_card = room is None or room >= aim_mb
                 if within_budget and fits_card:
+                    if aim_mb < needed_mb:
+                        log.warning("%s needs ~%d MiB but its chosen card has room for only %d MiB; the model runner will fit what "
+                                    "it can and keep the rest in RAM", for_name, needed_mb, aim_mb)
                     return
                 holders = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
                 on_card = [] if fits_card else self._holders_on(self._cards_needed_by(plan.card_shares), holders)

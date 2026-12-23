@@ -337,9 +337,11 @@ its `model_settings`:
   different cards still unload each other.
 - When a chosen card is not there, loading the model fails with a message that names the missing id and the cards the
   engine can use. The model never moves to another card by itself, and nothing is unloaded for it.
-- A chosen card has to have room for the model. When it would not even with the loaded models gone, because other programs
-  fill it or the model is larger than it, the load fails with the room there is and nothing is unloaded. When only busy
-  models are in the way, the load waits for them and unloads nothing meanwhile. A model whose settings or automatic
+- When a model is larger than the room its one chosen card can get, the runtime puts the layers that fit on the card and
+  keeps the rest in RAM. The card still has to hold what can't move: `load_overhead_mb`, `fit_target_mb`, a draft model
+  and an image projector. When it would not even with the loaded models gone, the load fails with the room there is and
+  nothing is unloaded. A split, or a layout set by hand, leaves the runtime nothing to fit, so it needs all its room.
+- When only busy models are in the way, the load waits for them and unloads nothing meanwhile. A model whose settings or automatic
   context keep part of it in RAM (`gpu_layers`, `cpu_moe` and the like) is not held to this.
 - When a card is short of room, only models with memory on that card are unloaded for it.
 - It works with the `cuda` and `rocm` backends; on another backend a model with a chosen card is refused when it loads. If

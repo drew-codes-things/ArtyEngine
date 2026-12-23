@@ -13,6 +13,8 @@ from fake_store import QWEN3, add_model
 BIG, SMALL = "GPU-aaaa-1111", "GPU-bbbb-2222"
 OVERHEAD_MB = 1000
 CTX = 4096
+WIDE_CTX = 40960
+SHORT_OF_THE_LEAST_MB = 100
 CARD_VARIABLES = ("CUDA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES")
 
 
@@ -48,7 +50,7 @@ def make_pool(tmp_path, settings, cards=two_cards, backend="cuda", budget=100_00
     launcher = FakeLauncher()
     pool = RunnerPool(config, models, launcher=launcher, memory=lambda: GpuMemory(24576, 0), ram=lambda: 64000, cards=cards,
                       backend=Backend(backend, "test", "/opt/runtime/server", ()))
-    pool.process_memory = dict
+    pool.process_memory = pool.process_memory_by_card = dict
     return pool, launcher
 
 
@@ -225,11 +227,94 @@ def test_nothing_is_unloaded_when_another_program_fills_the_chosen_card(tmp_path
 
 def test_a_chosen_card_filled_by_another_program_alone_fails_the_load(tmp_path, monkeypatch):
     pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: each)
-    filled_by_another_program(pool, 1)
+    filled_by_another_program(pool, SHORT_OF_THE_LEAST_MB)
     with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
         load(pool, "first")
     assert launcher.launched == []
     pool.shutdown()
+
+
+def least_on_card_mb(pool):
+    return OVERHEAD_MB + pool.config.fit_target_mb
+
+
+def measured_where_launched(launcher, each_mb):
+    return lambda: {process.pid: {environment["CUDA_VISIBLE_DEVICES"]: each_mb}
+                    for process, environment in zip(launcher.launched, launcher.environments) if process.poll() is None}
+
+
+@pytest.mark.parametrize("short_mb", [0, 1])
+def test_a_model_larger_than_its_card_loads_when_the_least_it_needs_there_fits(tmp_path, monkeypatch, short_mb):
+    pool, launcher, _ = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 0)
+    room = least_on_card_mb(pool) - short_mb
+    pool.cards = lambda: [a_card(SMALL, "Small", room)]
+    if short_mb:
+        with pytest.raises(LoadError, match=f"no room for first:latest.*at least {room + 1} MiB.*only {room} MiB"):
+            load(pool, "first", ctx=WIDE_CTX)
+        assert launcher.launched == []
+    else:
+        load(pool, "first", ctx=WIDE_CTX)
+        assert launcher.environments[0]["CUDA_VISIBLE_DEVICES"] == SMALL and "-ngl" not in launcher.launched[0].arguments
+    pool.shutdown()
+
+
+def test_a_model_larger_than_its_card_gets_the_room_of_the_idle_models_there_and_no_others(tmp_path, monkeypatch):
+    settings = {**ALL_ON_SMALL, "third": {"gpu": BIG}}
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, settings, lambda each: 2 * each)
+    pool.process_memory_by_card = measured_where_launched(launcher, each)
+    load(pool, "second")
+    load(pool, "third")
+    pool.config.vram_budget_mb = 4 * each
+    load(pool, "first", ctx=WIDE_CTX)
+    assert loaded(pool) == ["first:latest", "third:latest"]
+    pool.shutdown()
+
+
+def test_a_model_larger_than_its_card_waits_for_the_busy_model_there(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 3 * each)
+    pool.process_memory_by_card = measured_where_launched(launcher, each)
+    third = load(pool, "third")
+    busy, _ = pool.acquire(pool.store.get("second"), CTX)
+    with pytest.raises(LoadError, match="busy"):
+        load(pool, "first", ctx=WIDE_CTX)
+    assert third.alive and busy.alive and len(launcher.launched) == 2
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("fixed", [{"gpu": split(1, 1)}, {"gpu": SMALL, "gpu_layers": "all"}, {"gpu": SMALL, "gpu_layers": 40},
+                                   {"gpu": SMALL, "cpu_moe": True}, {"gpu": SMALL, "tensor_overrides": ["blk=CUDA0"]},
+                                   {"gpu": SMALL, "fit": False}])
+def test_a_layout_the_runtime_cannot_change_needs_all_its_room(tmp_path, fixed):
+    pool, launcher = make_pool(tmp_path, {"first": fixed})
+    needed = pool.estimate_mb(pool.plan(pool.store.get("first"), WIDE_CTX))
+    each_card = needed // 2 if len(fixed["gpu"]) == 2 else needed
+    pool.cards = lambda: [a_card(BIG, "Big", each_card - 10), a_card(SMALL, "Small", each_card - 10)]
+    with pytest.raises(LoadError, match=f"at least {needed} MiB"):
+        load(pool, "first", ctx=WIDE_CTX)
+    assert launcher.launched == []
+
+
+def test_gpu_layers_left_on_auto_still_lets_the_runtime_fit_the_model(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL, "gpu_layers": "auto"}})
+    pool.cards = lambda: [a_card(SMALL, "Small", least_on_card_mb(pool))]
+    load(pool, "first", ctx=WIDE_CTX)
+    assert loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("companion", ["draft", "projector"])
+def test_what_the_runtime_cannot_move_to_ram_counts_in_the_least_a_card_needs(tmp_path, companion):
+    pool, _ = make_pool(tmp_path, {})
+    plan = pool.plan(pool.store.get("first"), WIDE_CTX)
+    alone = pool._least_on_card_mb(plan, pool.full_estimate_mb(plan))
+    extra = tmp_path / companion
+    extra.write_bytes(bytes(3 * 1024 * 1024))
+    if companion == "draft":
+        plan.draft_path, plan.speculative.draft = extra, "second"
+    else:
+        plan.model.projector_path = extra
+    added = pool.full_estimate_mb(plan) - pool.full_estimate_mb(pool.plan(pool.store.get("third"), WIDE_CTX))
+    assert added >= 3 and pool._least_on_card_mb(plan, pool.full_estimate_mb(plan)) == alone + added
 
 
 def test_an_idle_model_stays_when_a_busy_one_holds_the_room_that_is_missing(tmp_path, monkeypatch):
@@ -261,7 +346,7 @@ def test_an_idle_model_stays_when_a_busy_one_holds_the_budget_that_is_missing(tm
 def test_a_model_keeps_its_old_copy_when_its_card_has_no_room_for_the_new_one(tmp_path, monkeypatch):
     pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 2 * each)
     old = load(pool, "first")
-    filled_by_another_program(pool, each + 1)
+    filled_by_another_program(pool, each + SHORT_OF_THE_LEAST_MB)
     with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
         load(pool, "first", ctx=2 * CTX)
     assert old.alive and loaded(pool) == ["first:latest"] and len(launcher.launched) == 1
@@ -281,7 +366,7 @@ def test_a_model_keeps_its_old_copy_when_its_card_is_gone(tmp_path):
 def test_a_load_test_unloads_nothing_when_the_chosen_card_is_full(tmp_path, monkeypatch):
     pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 2 * each)
     second = load(pool, "second")
-    filled_by_another_program(pool, each + 1)
+    filled_by_another_program(pool, each + SHORT_OF_THE_LEAST_MB)
     monkeypatch.setattr("arty_engine.runner.loadmode.hand_set_or_unknown", lambda *facts: "")
     monkeypatch.setattr(pool, "_load_facts", lambda plan: object())
     pool.drop_cache = lambda path: None
