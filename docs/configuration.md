@@ -318,7 +318,8 @@ names `kv_cache_type`, so take that line out to have it tuned.
 The context size is chosen as before. When less memory is free than during the tuning, more expert layers stay in RAM, or
 the settings that take memory are left out of that launch. They are also left out when the model fits on the cards
 without them and would partly run from RAM with them. The engine log says why. A winner that does not load is left out and the model is
-loaded again without it. To forget all winners, remove `tuning.json` with the engine stopped.
+loaded again without it. A saved value that the tuning could not have picked, such as more threads than the processor
+has cores, is not used. To forget all winners, remove `tuning.json` with the engine stopped.
 
 `/api/status` lists the winners under `tuning`; `/api/ps` shows `tuned` for each loaded model: the `settings` in use
 and `why`.

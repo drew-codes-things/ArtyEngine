@@ -583,11 +583,31 @@ GOOD = {"model": MODEL, "settings": {"batch": 2048, "ubatch": 2048}, "why": "mad
 
 @pytest.mark.parametrize("bad", [7, None, {}, {**GOOD, "settings": 1}, {**GOOD, "settings": {"batch": 0}}, {**GOOD, "why": None},
                                  {**GOOD, "settings": {"model": "x"}}, {**GOOD, "settings": {"spec_type": "other"}},
-                                 {**GOOD, "settings": {"kv_cache_type": ["f16"]}}])
+                                 {**GOOD, "settings": {"kv_cache_type": ["f16"]}}, {**GOOD, "settings": {"kv_cache_type": "q4_0"}},
+                                 {**GOOD, "settings": {"batch": 10 ** 12, "ubatch": 2048}},
+                                 {**GOOD, "settings": {"batch": 2048, "ubatch": 10 ** 12}},
+                                 {**GOOD, "settings": {"batch": 2048.0}}, {**GOOD, "settings": {"gpu_layers": 10 ** 12}},
+                                 {**GOOD, "settings": {"fit": True}}, {**GOOD, "settings": {"threads": 0}}])
 def test_a_bad_saved_winner_is_dropped_alone(tmp_path, bad):
     path = tmp_path / "tuning.json"
     path.write_text(json.dumps({"winners": {"bad": bad, "good": GOOD}}))
     assert TuningRecords(path).winners == {"good": GOOD}
+
+
+@pytest.mark.parametrize("settings, cpu_only, used", [
+    ({"threads": 100000}, True, False), ({"threads": 9}, True, False), ({"threads": 8}, True, True),
+    ({"gpu_layers": "all", "cpu_moe_layers": 10 ** 12, "fit": False}, False, False),
+    ({"gpu_layers": "all", "cpu_moe_layers": LAYERS, "fit": False}, False, True),
+])
+def test_a_winner_beyond_the_cores_or_the_layers_is_not_used(tmp_path, settings, cpu_only, used):
+    before, _ = make_pool(tmp_path, free_mb=CARD_THAT_HOLDS_HALF)
+    save_winner(before, settings, cpu_only=cpu_only)
+    pool, launcher = make_pool(tmp_path, free_mb=CARD_THAT_HOLDS_HALF)
+    runner = load_once(pool, cpu_only=cpu_only)
+    assert runner.plan.tuned.describe() == ({"settings": settings, "why": tuning.WINNER_USED} if used
+                                            else {"settings": {}, "why": tuning.WINNER_OUT_OF_BOUNDS})
+    assert len(launcher.launched) == 1
+    pool.shutdown()
 
 
 @pytest.mark.parametrize("content", ["not json", "[]", "{}", '{"winners": []}'])

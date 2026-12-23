@@ -1146,6 +1146,9 @@ class RunnerPool:
             return TunedChoice()
         if not winner["settings"]:
             return TunedChoice(tuning.NOTHING_FASTER)
+        layers = whole_number(plan.model.gguf.arch_value("block_count"))
+        if tuning.is_beyond(winner["settings"], len(self.processor.cores), layers):
+            return TunedChoice(tuning.WINNER_OUT_OF_BOUNDS)
         settings = tuning.without_knobs(winner["settings"], self._set_by_hand(plan))
         if not settings:
             return TunedChoice(tuning.WINNER_SET_BY_HAND)

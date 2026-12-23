@@ -38,6 +38,7 @@ NOT_TUNED = "no tuning is saved for this model on this machine"
 CHOICE_FAILED = "reading the saved tuning failed, so it is not used; the engine log has the details"
 WINNER_USED = "the fastest settings in the saved tuning of this model on this machine"
 NOTHING_FASTER = f"no value tried was at least {round((1 - WORTHWHILE_GAIN) * 100)}% faster than the current settings"
+WINNER_OUT_OF_BOUNDS = "the saved tuning names more threads or layers than there are, so it is not used"
 WINNER_SET_BY_HAND = "every tuned setting is set by hand"
 WINNER_LEFT_OUT = "it does not fit now where the settings without a tuning fit; the engine log has the details"
 WINNER_DID_NOT_LOAD = "the saved tuning did not load, so the model runs without it; the engine log has the details"
@@ -94,6 +95,9 @@ TUNED_KEYS = {SPLIT: ("gpu_layers", "cpu_moe_layers", "fit"), BATCH: ("batch", "
 MEMORY_KEYS = frozenset(key for knob in (SPLIT, BATCH, CACHE_TYPE) for key in TUNED_KEYS[knob])
 VALUE_CHECKS = {key: LAYOUT_CHECKS.get(key) or RUN_CHECKS.get(key) for keys in TUNED_KEYS.values() for key in keys
                 if key != SPEC_TYPE}
+ALL_LAYERS = "all"
+TRIED_VALUES = {"gpu_layers": (ALL_LAYERS,), "fit": (False,), "batch": tuple(size for size, _ in BATCH_CHOICES),
+                "ubatch": tuple(step for _, step in BATCH_CHOICES), "kv_cache_type": CACHE_TYPE_CHOICES}
 
 
 @dataclass(frozen=True)
@@ -287,7 +291,7 @@ def fewest_layers_in_ram(inputs: SizingInputs, ctx: int, experts: ExpertLayers) 
 
 
 def split_settings(first_layers: int) -> dict:
-    return {"gpu_layers": "all", "cpu_moe_layers": first_layers, "fit": False}
+    return {"gpu_layers": ALL_LAYERS, "cpu_moe_layers": first_layers, "fit": False}
 
 
 def split_choices(inputs: SizingInputs, ctx: int, experts: ExpertLayers) -> tuple[list[dict], str]:
@@ -329,9 +333,13 @@ def is_tuned_value(key, value) -> bool:
         return value in GUESSING_CHOICES
     check = VALUE_CHECKS.get(key)
     try:
-        return check is not None and check(value, key) == value
+        return check is not None and check(value, key) in TRIED_VALUES.get(key, (value,))
     except (ValueError, TypeError):
         return False
+
+
+def is_beyond(settings: dict, cores: int, layers: int) -> bool:
+    return settings.get("threads", 0) > cores or settings.get("cpu_moe_layers", 0) > layers
 
 
 def is_winner(entry) -> bool:
