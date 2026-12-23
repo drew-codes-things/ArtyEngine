@@ -1,5 +1,6 @@
 import json
 import threading
+import time
 import urllib.error
 import urllib.request
 
@@ -389,3 +390,64 @@ def test_a_key_named_like_the_owner_keeps_its_own_limits(tmp_path, monkeypatch):
         assert ask(engine, "/api/logs", LIMITED)[0] == 403
     finally:
         engine.close()
+
+
+OTHER = "made-up-other-key"
+SHORT_HOLDS = [("/tokenize", {"content": "hi", "keep_alive": 0}), ("/apply-template", {"messages": MESSAGES, "keep_alive": 0}),
+               ("/api/chat", {"messages": MESSAGES, "_debug_render_only": True, "keep_alive": 0}),
+               ("/api/chat", {"messages": MESSAGES, "stream": False, "keep_alive": 0}), ("/api/generate", {"keep_alive": "1ms"}),
+               ("/tokenize", {"content": "hi", "keep_alive": 0, "options": {"num_ctx": 2048}})]
+
+
+@pytest.fixture
+def shared(tmp_path):
+    replies = {**REPLIES, "/tokenize": {"json": {"tokens": [1]}}, "/apply-template": {"json": {"prompt": "hi"}}}
+    engine = RunningEngine(tmp_path, replies, api_keys={**KEYS, "other": {"hash": hash_of(OTHER)}})
+    yield engine
+    engine.close()
+
+
+def seconds_held(engine) -> list[float]:
+    engine.engine.open_answers.wait_until_sent(20)
+    return [round(runner.expires_at - time.monotonic(), -2) for runner in engine.engine.pool.loaded()]
+
+
+@pytest.mark.parametrize("holder", [MANAGER, OTHER])
+@pytest.mark.parametrize("path,body", SHORT_HOLDS)
+def test_a_key_without_manage_never_shortens_the_hold_of_another(shared, path, body, holder):
+    ask(shared, "/api/generate", holder, {"model": CHAT, "keep_alive": "1h"})
+    assert ask(shared, path, PLAIN, {"model": CHAT, **body})[0] == 200
+    assert seconds_held(shared) == [3600]
+
+
+def test_a_key_shortens_its_own_hold_and_a_managing_key_every_one(shared):
+    for held_by, shortened_by in ((PLAIN, PLAIN), (OTHER, MANAGER)):
+        ask(shared, "/api/generate", held_by, {"model": CHAT, "keep_alive": "1h"})
+        assert seconds_held(shared) == [3600]
+        ask(shared, "/tokenize", shortened_by, {"model": CHAT, "content": "hi", "keep_alive": 0})
+        assert seconds_held(shared) == []
+
+
+def test_a_key_without_manage_may_hold_a_model_longer_than_another(shared):
+    ask(shared, "/api/generate", MANAGER, {"model": CHAT, "keep_alive": "1h"})
+    ask(shared, "/tokenize", PLAIN, {"model": CHAT, "content": "hi", "keep_alive": "2h"})
+    assert seconds_held(shared) == [7200]
+
+
+@pytest.mark.parametrize("done_first", ["other", "plain"])
+def test_the_longest_hold_counts_when_two_keys_use_a_model_at_once(shared, done_first):
+    pool, model = shared.engine.pool, shared.engine.store.get(CHAT)
+    asked = {"other": 3600, "plain": 0}
+    for name, keep_alive in asked.items():
+        runner, _ = pool.acquire(model, None)
+        pool.note_keep_alive(runner, keep_alive, name)
+    for name in sorted(asked, key=lambda name: name != done_first):
+        pool.release(runner, asked[name])
+    assert seconds_held(shared) == [3600]
+
+
+def test_a_hold_without_an_end_stays_without_one(shared):
+    ask(shared, "/api/generate", OTHER, {"model": CHAT, "keep_alive": -1})
+    ask(shared, "/tokenize", PLAIN, {"model": CHAT, "content": "hi", "keep_alive": 0})
+    shared.engine.open_answers.wait_until_sent(20)
+    assert [runner.expires_at for runner in shared.engine.pool.loaded()] == [None]

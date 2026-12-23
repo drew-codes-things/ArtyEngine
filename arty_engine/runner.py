@@ -2,6 +2,7 @@ import hashlib
 import http.client
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -70,6 +71,7 @@ MEASURE_POLL_SECONDS = 0.1
 FIRST_ANSWER_TIMEOUT_SECONDS = 120
 WARM, TEST = "warm", "test"
 LOAD_TEST, GUESS_TEST, TUNING = "load test", "guess test", "tuning"
+UNRESTRICTED = ""
 LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
@@ -349,6 +351,9 @@ class Runner:
     cancelled: bool = False
     latest_keep_alive: float | None = None
     latest_keep_alive_noted: bool = False
+    latest_holder: str = UNRESTRICTED
+    asked_by: dict[str, float | None] = field(default_factory=dict)
+    held_until: dict[str, float] = field(default_factory=dict)
     process_memory: Callable[[], dict[int, int]] = gpu.memory_by_process
     cards_at_launch: list[gpu.Card] = field(default_factory=list)
     api_key: str = ""
@@ -902,9 +907,10 @@ class RunnerPool:
                     plan.runtime = self._installed_runtime(plan)
                 with self._swap_wait() as marked:
                     self._wait_for_chosen_cards(plan, self.estimate_mb(plan), marked)
-                self._retire(model.name)
+                held_until = self._retire(model.name)
                 runner = self._load_and_record(plan, self._load)
                 with self.state:
+                    runner.held_until = held_until
                     runner.in_flight = 1
                     self.runners[model.name] = runner
                     self.rested.discard(model.name)
@@ -1647,15 +1653,30 @@ class RunnerPool:
                 return runner
         return None
 
-    def note_keep_alive(self, runner: Runner, keep_alive: float | None) -> None:
+    def note_keep_alive(self, runner: Runner, keep_alive: float | None, holder: str = UNRESTRICTED) -> None:
         with self.state:
             runner.latest_keep_alive = keep_alive
+            runner.latest_holder = holder
+            runner.asked_by[holder] = keep_alive
             runner.latest_keep_alive_noted = True
 
+    @staticmethod
+    def _hold_the_longest(runner: Runner, keep_alive: float | None, holder: str) -> float | None:
+        if holder == UNRESTRICTED:
+            runner.held_until, runner.asked_by = {}, {UNRESTRICTED: keep_alive}
+        runner.held_until.update({name: hold_end(runner, asked) for name, asked in runner.asked_by.items()})
+        runner.asked_by = {}
+        longest = max(runner.held_until.values())
+        if longest == runner.held_until[holder]:
+            return keep_alive
+        return FOREVER if longest == math.inf else longest - runner.last_used
+
     def _settle_expiry(self, runner: Runner, keep_alive: float | None) -> bool:
+        holder = UNRESTRICTED
         if runner.latest_keep_alive_noted:
-            keep_alive = runner.latest_keep_alive
+            keep_alive, holder = runner.latest_keep_alive, runner.latest_holder
             runner.latest_keep_alive_noted = False
+        keep_alive = self._hold_the_longest(runner, keep_alive, holder)
         if keep_alive is FOREVER:
             runner.expires_at = runner.expires_wall = None
         else:
@@ -1777,11 +1798,11 @@ class RunnerPool:
             self.state.notify_all()
         self._stop(runner)
 
-    def _retire(self, name: str) -> None:
+    def _retire(self, name: str) -> dict[str, float]:
         with self.state:
             runner = self.runners.get(name)
             if not runner:
-                return
+                return {}
             deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
             self.awaited[name] += 1
             try:
@@ -1798,6 +1819,7 @@ class RunnerPool:
             if self.runners.get(name) is runner:
                 del self.runners[name]
         self._stop(runner)
+        return runner.held_until
 
     def _read_cards(self) -> CardReadings:
         return CardReadings(self.cards(), self.process_memory_by_card() if self.runners else {})
@@ -2250,6 +2272,10 @@ class RunnerPool:
             self._stop(runner)
             if runner.key_file:
                 runner.key_file.unlink(missing_ok=True)
+
+
+def hold_end(runner: Runner, keep_alive: float | None) -> float:
+    return math.inf if keep_alive is FOREVER else runner.last_used + keep_alive
 
 
 def size_of(path: Path) -> int:

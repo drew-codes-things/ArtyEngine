@@ -9,7 +9,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import remote, streamcalls, toolcalls, translate
 from .promptdisk import MARK_FIELD, is_fixed_prompt_file, marked_messages
-from .runner import RunnerGone, is_reranker
+from .runner import UNRESTRICTED, RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
 from .store import TemplateDonors
 from .turns import PRIORITY_FIELD, Preempted, open_stoppable
@@ -397,6 +397,9 @@ class CompatRoutes:
         if self.key and not self.key.manage:
             raise RelayError(403, f"the key {self.key.name} may not {action}; that needs a key with manage")
 
+    def _holder(self) -> str:
+        return self.key.name if self.key and not self.key.manage else UNRESTRICTED
+
     def _names(self, listed: str, model) -> bool:
         return self.engine.resolved_name(listed) == model.name
 
@@ -479,7 +482,8 @@ class CompatRoutes:
         if not model.runnable:
             raise RelayError(501, model.unrunnable_reason)
         options = translate.merged_options(model.params, request.get("options"))
-        return self.engine.with_runner(model, options, keep_alive, work, prefer_loaded=request.get("options") is None, turn=turn)
+        return self.engine.with_runner(model, options, keep_alive, work, prefer_loaded=request.get("options") is None, turn=turn,
+                                       holder=self._holder())
 
     def _with_loaded(self, model, work):
         runner = self.engine.pool.borrow(model.name)

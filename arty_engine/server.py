@@ -39,7 +39,7 @@ from .naming import DerivedName, derive_model_name, derive_name, names_a_restric
 from .processor import cpu_load_choice, read_processor, summary
 from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
-from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
+from .runner import UNRESTRICTED, LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
 from .scrub import line_to_show, scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, TemplateDonors, iso_time, parse_name, roots_in_older_layout
@@ -430,13 +430,14 @@ class Engine:
         finally:
             self.turns.leave(turn)
 
-    def with_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool = False, turn: Turn | None = None):
+    def with_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool = False, turn: Turn | None = None,
+                    holder: str = UNRESTRICTED):
         with self.turn_held(turn, model.name):
             if turn is not None and turn.waited:
                 model = self.model(model.name)
-            return self._with_admitted_runner(model, options, keep_alive, work, prefer_loaded, turn)
+            return self._with_admitted_runner(model, options, keep_alive, work, prefer_loaded, turn, holder)
 
-    def _with_admitted_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool, turn: Turn | None):
+    def _with_admitted_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool, turn: Turn | None, holder: str):
         cpu_only = options.get("num_gpu") == 0
         load_options = translate.load_settings(options)
         request_id = uuid.uuid4().hex
@@ -445,7 +446,7 @@ class Engine:
         try:
             for attempt in range(1, ATTEMPTS_WHEN_A_RUNNER_DIES + 1):
                 runner, load_seconds = self._runner_for(model, options, cpu_only, load_options, prefer_loaded)
-                self.pool.note_keep_alive(runner, keep_alive)
+                self.pool.note_keep_alive(runner, keep_alive, holder)
                 asking_again = False
                 try:
                     if turn is not None:
@@ -1135,7 +1136,8 @@ def make_handler(engine: Engine):
                 self._send_json(200, {"model": model.name, "created_at": translate.now_iso(), **reply, "done_reason": "unload", "done": True})
                 return True
             started = time.monotonic()
-            engine.with_runner(model, translate.merged_options(model.params, request.get("options")), keep_alive, lambda runner, load_seconds: None)
+            engine.with_runner(model, translate.merged_options(model.params, request.get("options")), keep_alive,
+                               lambda runner, load_seconds: None, holder=self._holder())
             self._send_json(200, {"model": model.name, "created_at": translate.now_iso(), **reply, "done_reason": "load", "done": True,
                                   "load_duration": int((time.monotonic() - started) * 1e9)})
             return True
@@ -1158,7 +1160,7 @@ def make_handler(engine: Engine):
             body = translate.render_body(request, model, engine.refuse_unserved_chat(model, request))
             options = translate.merged_options(model.params, request.get("options"))
             rendered = engine.with_runner(model, options, keep_alive, lambda runner, load_seconds: post_json(
-                f"{runner.base_url}/apply-template", body, headers=runner.headers))
+                f"{runner.base_url}/apply-template", body, headers=runner.headers), holder=self._holder())
             info = {"rendered_template": rendered.get("prompt", "")}
             images = translate.image_count(request.get("messages"))
             if images:
@@ -1230,7 +1232,7 @@ def make_handler(engine: Engine):
                                        "done_reason": translate.PREEMPTED})
                 self._end_stream()
 
-            engine.with_runner(model, options, keep_alive, run, turn=turn)
+            engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder())
 
         def _run_chat(self, request: dict, model, keep_alive, generate: bool, marked: list | None = None):
             self._check_chat_model(model)
@@ -1287,7 +1289,7 @@ def make_handler(engine: Engine):
                 answer_within_context(RunnerChat(runner.base_url, runner.headers, turn), load_seconds, splitter)
                 engine.pool.prompts.note_setup(runner, marked, body)
 
-            engine.with_runner(model, options, keep_alive, run, turn=turn)
+            engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder())
 
         def _posted_with_calls(self, upstream, body: dict) -> dict:
             if isinstance(upstream, remote.RemoteChat):
@@ -1334,7 +1336,8 @@ def make_handler(engine: Engine):
                 result["load"] = load_seconds
 
             started = time.monotonic()
-            engine.with_runner(model, translate.merged_options(model.params, request.get("options")), keep_alive, run, turn=turn)
+            engine.with_runner(model, translate.merged_options(model.params, request.get("options")), keep_alive, run, turn=turn,
+                               holder=self._holder())
             data = sorted(result["reply"].get("data") or [], key=lambda item: item.get("index", 0))
             return [item["embedding"] for item in data], result["reply"].get("usage") or {}, time.monotonic() - started, model, result["load"]
 

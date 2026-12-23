@@ -44,6 +44,11 @@ The key in `owner_key_file` is accepted in both headers without an entry in `api
 `manage` may, has no limits and claims `voice`, so keep that file as safe as the engine's config. Listing the same key in
 `api_keys` as well changes nothing for it.
 
+## What a key without `manage` can do to others
+
+- Its `keep_alive` never shortens the time another key, the owner or the engine itself holds a model for, on any route: the
+  longest hold counts. It may shorten its own hold and make any longer. A key with `manage` sets the time for everybody.
+
 ## Who may go first
 
 `"priority": "voice"` goes before every other request and can stop background answers, so it only counts for the
