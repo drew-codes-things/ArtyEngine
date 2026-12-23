@@ -5,6 +5,7 @@ import sys
 import threading
 import time
 import urllib.request
+from dataclasses import replace
 
 import pytest
 
@@ -235,12 +236,22 @@ def another_card(pool):
     pool.guesses.cards = ["card two"]
 
 
+def another_backend(pool):
+    pool.guesses.backend = replace(pool.guesses.backend, name="vulkan")
+
+
+def another_model(pool):
+    model = pool.store.get(MODEL)
+    pool.store.get = lambda name: replace(model, manifest={**model.manifest, "changed": True})
+
+
 def another_runtime(pool):
     binary = pool.config.runner_binary
     os.utime(binary, ns=(1, 1))
 
 
 @pytest.mark.parametrize("change, named", [(another_model_file, "model file"), (another_card, "card"),
+                                           (another_backend, "card"), (another_model, "model"),
                                            (another_runtime, "runtime version")])
 def test_a_change_voids_the_measurement(tmp_path, change, named):
     pool, launcher = make_pool(tmp_path)
@@ -248,6 +259,45 @@ def test_a_change_voids_the_measurement(tmp_path, change, named):
     change(pool)
     arguments, guess = load(pool, launcher)
     assert GUESSING not in arguments and f"void because the {named} changed" in guess.why
+
+
+@pytest.mark.parametrize("settings", [
+    {"parallel": 2}, {"kv_cache_type": "f16"}, {"gpu_layers": 10}, {"rope_freq_base": 5000}, {"ctx": 2048}, {"batch": 64},
+    {"extra_args": ["--no-mmap"]}, {"variable": "FLASH_ATTN"}])
+def test_a_changed_start_voids_the_measurement(tmp_path, monkeypatch, settings):
+    pool, _ = make_pool(tmp_path)
+    measured(pool)
+    settings = dict(settings)
+    if "variable" in settings:
+        monkeypatch.setenv(f"{LIBRARY_WORD.upper()}_ARG_{settings.pop('variable')}", "on")
+    extra_args = {MODEL: settings.pop("extra_args")} if "extra_args" in settings else {}
+    restarted, launcher = make_pool(tmp_path, model_settings={MODEL: settings}, extra_args=extra_args)
+    arguments, guess = load(restarted, launcher)
+    assert GUESSING not in arguments and "void because the start settings changed" in guess.why
+
+
+def test_an_engine_setting_or_a_request_that_changes_the_start_voids_the_measurement(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    measured(pool)
+    runner, _ = pool.acquire(pool.store.get(MODEL), 1024, load_options={"gpu_layers": 3})
+    assert "start settings changed" in runner.plan.guess.why
+    pool.shutdown()
+    restarted, launcher = make_pool(tmp_path, kv_cache_type="f16")
+    assert "start settings changed" in load(restarted, launcher)[1].why
+
+
+def test_other_devices_void_the_measurement(tmp_path):
+    measured(make_pool(tmp_path)[0])
+    restarted, launcher = make_pool(tmp_path, model_settings={MODEL: {"devices": ["CUDA0"]}})
+    assert "void because the card changed" in load(restarted, launcher)[1].why
+
+
+def test_a_card_that_cannot_be_told_keeps_auto_off(tmp_path):
+    measured(make_pool(tmp_path)[0])
+    restarted, launcher = make_pool(tmp_path)
+    fake_the_machine(restarted, cards=())
+    arguments, guess = load(restarted, launcher)
+    assert GUESSING not in arguments and "card" in guess.why and "cannot be told" in guess.why
 
 
 def move_the_runtime(pool):

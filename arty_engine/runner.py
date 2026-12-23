@@ -22,7 +22,7 @@ from . import gpu, loadmode, rpc
 from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
                       AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, kv_cache_mb,
                       kv_shape, largest_count)
-from .scrub import LIBRARY_WORD, scrub, start_scrubbed_log
+from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
 from .durations import FOREVER, parse_keep_alive
@@ -63,6 +63,7 @@ LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
 RUNTIME_VARIABLE_PREFIX = f"{LIBRARY_WORD.upper()}_ARG_"
+CARD_VARIABLE_PREFIXES = ("CUDA_", "HIP_", "ROCR_", "HSA_")
 
 
 class LoadError(RuntimeError):
@@ -356,6 +357,16 @@ def launch_fingerprint(config: Config, plan: LaunchPlan, backend_name: str) -> s
     return hashlib.sha256(json.dumps(facts).encode()).hexdigest()
 
 
+def start_settings(config: Config, backend_name: str, plan: LaunchPlan) -> str:
+    without_what_varies = replace(plan, ctx=0, thread_choice=ThreadChoice(RUNTIME_DEFAULT), guess=Guess())
+    context = [plan.settings.get("ctx"), plan.settings.get("max_ctx"), plan.model.params.get("num_ctx"), config.default_ctx,
+               config.auto_sizing]
+    variables = sorted(item for item in os.environ.items()
+                       if UPSTREAM_VARIABLES.match(item[0]) or item[0].startswith(CARD_VARIABLE_PREFIXES))
+    facts = [launch_fingerprint(config, without_what_varies, backend_name), context, variables, library_folders(plan)]
+    return hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+
+
 def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) -> list[str]:
     settings = plan.speculative
     arguments = []
@@ -410,7 +421,8 @@ class RunnerPool:
         self.state_dir = Path(config.state_dir)
         self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
         self.prompts = PromptKeeper(self, self.state_dir / SLOTS_FOLDER, safe_file_name)
-        self.guesses = GuessAhead(config, self.backend, self.state_dir / GUESS_FILE)
+        self.guesses = GuessAhead(config, self.backend, self.state_dir / GUESS_FILE,
+                                  partial(start_settings, self.config, self.backend.name))
         self._remove_stale_key_files()
         self._reaper = threading.Thread(target=self._reap_forever, name="keep-alive-reaper", daemon=True)
         self._watcher = threading.Thread(target=self._watch_workers_forever, name="rpc-worker-watch", daemon=True)

@@ -35,10 +35,11 @@ NOT_FOR_THE_PROCESSOR = "measured with the card, so it is not used for a load on
 NOT_FOR_PICTURES = "a model that reads pictures would be measured without them, so auto leaves it off"
 NO_RUNTIME = "the runtime is not installed where it is configured"
 NO_LOOKUP = "this runtime's help lists no lookup in the prompt, so nothing changes"
-UNKNOWN_CARD = "the card cannot be told, so a measurement could not be voided when it changes"
+UNKNOWN_CARD = "the card or a file of the model cannot be told, so a measurement could not be voided when it changes"
 SET_ON = "switched on by the guess_ahead setting"
 DIFFERED = "the last measurement did not get the same answers with it"
 CHANGED_PARTS = {"model": "model", "model_file": "model file", "card": "card", "backend": "card", "runtime": "runtime version"}
+START_SETTINGS = "start settings"
 
 
 @dataclass(frozen=True)
@@ -148,10 +149,11 @@ class GuessRecords:
 
 
 class GuessAhead:
-    def __init__(self, config, backend, path: Path):
+    def __init__(self, config, backend, path: Path, start_settings: Callable[[object], str]):
         self.config = config
         self.backend = backend
         self.records = GuessRecords(path)
+        self.start_settings = start_settings
         self.read_help: Callable[[str, list], str] = read_runtime_help
         self.read_cards: Callable[[str], list] = read_card_names
         self.lookups: dict = {}
@@ -184,6 +186,8 @@ class GuessAhead:
         if identity is None:
             return Guess(setting, UNKNOWN_CARD)
         changed = sorted({words for part, words in CHANGED_PARTS.items() if record["identity"].get(part) != identity[part]})
+        if not changed and record["identity"].get("start") != identity["start"]:
+            changed = [START_SETTINGS]
         if changed:
             return Guess(setting, f"the measurement is void because the {' and the '.join(changed)} changed; "
                                   f"run {COMMAND} {plan.model.name}")
@@ -229,8 +233,9 @@ class GuessAhead:
             binary = server_file(plan.runtime.runner_binary)
             return {"model": plan.model.load_digest, "model_file": stamp(plan.model.model_path),
                     "card": [*card, plan.settings.get("devices"), plan.settings.get("main_gpu")], "backend": self.backend.name,
-                    "runtime": [loadmode.runtime_identity(plan.runtime_name, str(binary)), *stamp(binary)]}
-        except (OSError, TypeError):
+                    "runtime": [loadmode.runtime_identity(plan.runtime_name, str(binary)), *stamp(binary)],
+                    "start": self.start_settings(plan)}
+        except (OSError, TypeError, ValueError):
             return None
 
     def _card_names(self) -> list:
