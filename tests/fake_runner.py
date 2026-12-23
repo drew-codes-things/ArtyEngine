@@ -3,7 +3,7 @@ import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-STOP_POLL_SECONDS = 0.02
+STOP_POLL_SECONDS = 0.5
 
 
 class FakeRunnerServer:

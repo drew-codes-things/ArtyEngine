@@ -9,6 +9,7 @@ from dataclasses import replace
 
 import pytest
 
+import fake_runner
 from arty_engine import cli, guesstest
 from arty_engine.config import DEFAULT_RUNTIME_NAME, Config
 from arty_engine.gpu import GpuMemory
@@ -33,6 +34,12 @@ HELP_WITHOUT_LOOKUP = """--spec-draft-n-max N                    number of token
 --model-draft FNAME                     draft model
 """
 GUESSING = "--spec-type"
+
+
+
+@pytest.fixture(autouse=True)
+def fake_runtimes_that_stop_at_once(monkeypatch):
+    monkeypatch.setattr(fake_runner, "STOP_POLL_SECONDS", 0.02)
 
 
 class Answers:

@@ -9,13 +9,15 @@ from arty_engine import guesstest
 from arty_engine.runner import LoadError, LoadTestRefused
 from engine_harness import RunningEngine, error_of, http_json
 from fake_runner import FakeProcess
-from test_guessahead import (GUESSING, HELP, HELP_WITHOUT_LOOKUP, MODEL, Answers, GuessingLauncher, fake_the_machine, load, make_pool,
-                             measured, move_the_runtime, runtime_binary)
+from test_guessahead import (GUESSING, HELP, HELP_WITHOUT_LOOKUP, MODEL, Answers, GuessingLauncher, fake_runtimes_that_stop_at_once,
+                             fake_the_machine, load, make_pool, measured, move_the_runtime, runtime_binary)
 
 NAMED_RELEASE = "runtime-b2-linux-x64"
 CARD_MB = {False: 1000, True: 1200}
 LONGEST_SHARED_RUN = 9
 TRIALS = 3000
+
+pytestmark = pytest.mark.usefixtures("fake_runtimes_that_stop_at_once")
 
 
 def with_speed(speed_of):
