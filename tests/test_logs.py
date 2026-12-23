@@ -272,3 +272,30 @@ def test_the_engine_log_never_takes_in_a_query_or_a_header(running, caplog):
     shown = json.dumps(http_json(f"{running.url}/api/logs"))
     assert asked_for not in shown + caplog.text and header not in shown
     assert shown.count("refused GET /api/tags (allowed_hosts, allowed_origins): (hidden)") == 2 and "GET /no/such/route: 404" in shown
+
+
+def logged(recent: RecentLog, text: str) -> None:
+    recent.handle(logging.makeLogRecord({"msg": text, "levelname": "INFO", "name": "x"}))
+
+
+def test_the_engine_log_keeps_few_bytes_of_many_long_lines(monkeypatch):
+    recent = RecentLog()
+    for _ in range(500):
+        logged(recent, "refused GET /" + "a" * 60000)
+    assert len(recent.lines) == 500 and max(map(len, recent.lines)) <= MOST_LINE_CHARS
+    monkeypatch.setattr(logs, "MOST_KEPT_BYTES", 10000)
+    reader = RecentLogReader(recent)
+    for number in range(100):
+        logged(recent, "\u00e9 " * 500 + str(number))
+    kept = reader.fresh()
+    assert 9000 < sum(len(line.encode()) for line in kept) == recent.kept_bytes <= 10000
+    assert [line.rsplit(" ", 1)[1] for line in kept] == [str(number) for number in range(100 - len(kept), 100)]
+
+
+def test_the_rest_of_a_line_that_was_cut_is_not_shown_as_a_line_of_its_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(logs, "READ_BYTES", MOST_LINE_CHARS + 100)
+    path = tmp_path / "a.log"
+    path.write_bytes(b"first " + b"word " * 2000 + b"\nsecond\n")
+    reader = LogFileReader(path)
+    seen = [line for _ in range(8) for line in reader.fresh()]
+    assert len(seen) == 2 and seen[0].startswith("first word") and seen[0].endswith(CUT) and seen[1] == "second"

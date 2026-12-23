@@ -66,7 +66,8 @@ card the utilization, temperature and power are untested; where the driver's fil
 
 ## Logs
 
-`GET /api/logs` answers `{"model": null, "lines": [...]}` with the newest lines of the engine's own log since it started.
+`GET /api/logs` answers `{"model": null, "lines": [...]}` with the newest lines of the engine's own log since it started,
+of which it keeps at most 5,000 lines and 2 MB.
 `?model=<name>` gives the log of that model's runtime instead, which also holds earlier loads; it is empty for a model
 that was never loaded. `lines` is how many (200 unless given, 0 to 5000; a model's log is read back at most 1 MB).
 

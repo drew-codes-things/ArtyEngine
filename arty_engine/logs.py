@@ -3,11 +3,12 @@ import logging
 from collections import deque
 from pathlib import Path
 
-from .scrub import HIDDEN
+from .scrub import HIDDEN, MOST_LINE_CHARS, capped
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 MOST_LINES = 5000
 DEFAULT_LINES = 200
+MOST_KEPT_BYTES = 2 * 1024 * 1024
 READ_BYTES = 1024 * 1024
 LINE_END = b"\n"
 
@@ -17,7 +18,11 @@ def newest(lines: list[str], count: int) -> list[str]:
 
 
 def lines_in(raw: bytes) -> list[str]:
-    return [line.rstrip(b"\r").decode("utf-8", errors="replace") for line in raw.split(LINE_END)]
+    return [capped(line.rstrip(b"\r").decode("utf-8", errors="replace")) for line in raw.split(LINE_END)]
+
+
+def bytes_in(line: str) -> int:
+    return len(line.encode("utf-8", errors="replace"))
 
 
 class NotForTheApi(str):
@@ -36,7 +41,8 @@ class RecentLog(logging.Handler):
     def __init__(self):
         super().__init__()
         self.setFormatter(logging.Formatter(LOG_FORMAT))
-        self.lines: deque[str] = deque(maxlen=MOST_LINES)
+        self.lines: deque[str] = deque()
+        self.kept_bytes = 0
         self.written = 0
 
     def emit(self, record: logging.LogRecord) -> None:
@@ -45,8 +51,12 @@ class RecentLog(logging.Handler):
         except Exception:
             self.handleError(record)
             return
-        self.lines.extend(lines)
+        for line in map(capped, lines):
+            self.lines.append(line)
+            self.kept_bytes += bytes_in(line)
         self.written += len(lines)
+        while len(self.lines) > MOST_LINES or self.kept_bytes > MOST_KEPT_BYTES:
+            self.kept_bytes -= bytes_in(self.lines.popleft())
 
     def since(self, position: int) -> tuple[list[str], int]:
         with self.lock:
@@ -70,6 +80,7 @@ class LogFileReader:
     def __init__(self, path: Path):
         self.path = path
         self.offset = 0
+        self.inside_a_cut_line = False
 
     def last(self, count: int, with_unfinished: bool) -> list[str]:
         size = self._size()
@@ -87,6 +98,7 @@ class LogFileReader:
     def fresh(self) -> list[str]:
         if self._size() < self.offset:
             self.offset = 0
+            self.inside_a_cut_line = False
         raw = self._read(self.offset)
         finished, end, _ = raw.rpartition(LINE_END)
         if not end:
@@ -94,7 +106,9 @@ class LogFileReader:
                 return []
             finished = raw
         self.offset += len(finished) + len(end)
-        return lines_in(finished)
+        lines = lines_in(finished)[1 if self.inside_a_cut_line else 0:]
+        self.inside_a_cut_line = not end and (self.inside_a_cut_line or len(raw) > MOST_LINE_CHARS)
+        return lines
 
     def _size(self) -> int:
         try:
