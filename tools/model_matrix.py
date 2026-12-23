@@ -23,6 +23,7 @@ REFUSED = 400
 PASSED, FAILED, NOT_CHECKED = "passed", "failed", "not checked"
 SHORT_ANSWER, THINKING_ANSWER = 512, 2048
 LONGEST_REASON = 300
+LONGEST_FACT = 40
 LEFT_OPEN = "the model's files do not settle it, or the engine goes without them because capability_records is off"
 THINK_TAGS = ("<think", "</think")
 PICTURE_SIDE = 64
@@ -221,12 +222,19 @@ def matrix_entry(store: ModelStore, name: str, base: str, timeout: float, donors
             "capability_record": record.describe(), "outcome": outcome_of(results), "checks": results}
 
 
+def printable(value, most: int) -> str:
+    return "".join(letter if letter.isprintable() else ascii(letter)[1:-1] for letter in str(value)[:most])[:most]
+
+
 def summary_line(entry: dict) -> str:
     record = entry.get("capability_record") or {}
     abilities = [name for name in ("vision", "tools", "thinking", "embedding", "reranker", "speech") if record.get(name)]
-    facts = [record.get("type"), entry.get("parameter_size"), record.get("quantization"), *abilities]
-    problems = [f"{found['check']} {found['result']}: {found['why']}" for found in entry["checks"] if found["result"] != PASSED]
-    return f"{entry['outcome'].upper():<12} {entry['model']} [{', '.join(filter(None, facts))}] {'; '.join(problems)}".rstrip()
+    facts = [printable(fact, LONGEST_FACT)
+             for fact in (record.get("type"), entry.get("parameter_size"), record.get("quantization")) if fact]
+    problems = [f"{found['check']} {found['result']}: {printable(found['why'], LONGEST_REASON)}"
+                for found in entry["checks"] if found["result"] != PASSED]
+    name = printable(entry["model"], LONGEST_REASON)
+    return f"{entry['outcome'].upper():<12} {name} [{', '.join([*facts, *abilities])}] {'; '.join(problems)}".rstrip()
 
 
 def run_matrix(store: ModelStore, names: list[str], base: str, timeout: float = TIMEOUT_SECONDS, show=print,

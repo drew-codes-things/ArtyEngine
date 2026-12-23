@@ -159,6 +159,25 @@ def test_what_the_files_leave_open_is_not_checked(bench):
     assert outcomes_of(entries["stored-only:1"]) == {"text": "passed", "tools": "not checked", "pictures refused": "passed"}
 
 
+@pytest.mark.parametrize("fields, config_fields", [
+    ({"general.file_type": "\x1b[2J\n\u202e" + "Q" * 1_000_000}, {}),
+    ({}, {"model_type": "\x1b[2J\n\u202e" + "7" * 1_000_000}),
+    ({}, {"model_type": ["\x1b[2J\n"]}),
+])
+def test_text_from_a_model_file_is_cut_and_escaped_before_it_is_printed(bench, capsys, fields, config_fields):
+    add_model(bench.tmp_path / "own", "hostile", "1", {**PLAIN, **fields}, TENSORS, config_fields=config_fields)
+    status, _ = bench.run(only="hostile:1")
+    line, counts, end = capsys.readouterr().out.split("\n")
+    assert status == 0 and counts.startswith("1 passed") and end == ""
+    assert line.isprintable() and "\\x1b[2J" in line and len(line) < 300
+
+
+def test_a_reason_and_a_name_are_printed_on_one_line():
+    reasons = [model_matrix.result("runnable", "failed", "\x1b[31m\nPASSED other:1" + "z" * 1000)]
+    line = model_matrix.summary_line({"model": "a\n\x1b[0m" + "b" * 1000, "outcome": "failed", "checks": reasons})
+    assert line.isprintable() and "\\x1b[31m\\nPASSED other:1" in line and len(line) < 700
+
+
 def test_the_lent_templates_are_looked_up_once_for_all_models(bench, monkeypatch):
     own = bench.tmp_path / "own"
     for number in range(3):
