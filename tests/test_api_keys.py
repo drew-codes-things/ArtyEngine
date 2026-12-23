@@ -300,6 +300,21 @@ def test_a_key_without_manage_still_says_how_long_its_own_answer_keeps_the_model
     assert ask(running, "/api/chat", PLAIN, chat)[0] == 200 and ask(running, "/api/generate", PLAIN, {"model": CHAT})[0] == 200
 
 
+def test_only_a_managing_key_writes_slot_files_or_changes_a_slot(tmp_path):
+    actions = {f"/slots/0?action={action}": {"json": {"id_slot": 0}} for action in ("save", "restore", "erase")}
+    engine = RunningEngine(tmp_path, actions, api_keys=KEYS, default_keep_alive="-1")
+    wanted = {"model": CHAT, "filename": "mine.bin"}
+    try:
+        for path in actions:
+            status, answer = ask(engine, path, PLAIN, wanted)
+            assert status == 403 and "may not change the slots of qwen3:14b; that needs a key with manage" in json.dumps(answer)
+        assert engine.launcher.launched == []
+        for path in actions:
+            assert ask(engine, path, MANAGER, wanted) == (200, {"id_slot": 0})
+    finally:
+        engine.close()
+
+
 def test_only_a_managing_key_changes_the_adapters_everybody_shares(tmp_path):
     scales = {"json": [{"id": 0, "scale": 0.5}]}
     engine = RunningEngine(tmp_path, {"/lora-adapters": scales}, api_keys=KEYS, default_keep_alive="-1")

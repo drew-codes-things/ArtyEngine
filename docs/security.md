@@ -32,6 +32,7 @@ until the file is written or given up, and a file whose token count is not that 
 when the setting is switched off, with the model, and [when the engine is uninstalled](install.md#uninstalling).
 
 Slot files saved through `/slots` are separate: they hold whole chats, and only the program that asks for them decides that.
+All callers share the slots and the file names, so with `api_keys` set only a key with `manage` saves, restores or erases one.
 
 ## Who may go first
 

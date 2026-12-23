@@ -697,6 +697,7 @@ class CompatRoutes:
         request = self._body()
         model = self._named_model(request)
         self._refuse_remote(model)
+        self._refuse_without_manage(f"change the slots of {model.name}")
         body = {key: value for key, value in request.items() if key != "model"}
         if action != "erase":
             check_slot_file_name(body.get("filename"))
