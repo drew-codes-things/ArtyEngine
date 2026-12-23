@@ -464,3 +464,50 @@ def test_an_nvfp4_file_is_judged_as_its_own_format(tmp_path, monkeypatch, catalo
     assert names_in(both) == ["middle-14b-q4_k_m"] and "less quantisation loss" in why_left_out(both)["middle-14b-nvfp4"]
     alone = ask(big_desktop(tmp_path / "alone", monkeypatch, short_names_file=catalogue(quants_of("Middle-14B", "NVFP4"))))
     assert alone["suggested"]["size_mb"] == int(14_000_000_000 * 4.5 / 8) // MIB and "restricted" not in alone["suggested"]
+
+
+def test_copies_of_practically_the_same_loss_are_both_offered(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Small-8B", "F16", "Q8_0"))))
+    assert set(names_in(answer)) == {"small-8b-f16", "small-8b-q8_0"} and answer["left_out"] == []
+
+
+def test_a_better_copy_that_fits_only_partly_leaves_the_lower_one_in(tmp_path, monkeypatch, catalogue, ask):
+    sources = quants_of("Sparse-30B-A3B", "Q8_0", "Q2_K")
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)))
+    assert set(names_in(answer)) == {"sparse-30b-a3b-q8_0", "sparse-30b-a3b-q2_k"}
+
+
+def test_files_whose_names_say_only_a_size_are_not_one_model(tmp_path, monkeypatch, catalogue, ask):
+    sources = {"one": "hf.co/acme/7B-GGUF:Q6_K", "two": "hf.co/other/7B-GGUF:Q4_K_M"}
+    assert set(names_in(ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources))))) == {"one", "two"}
+
+
+def test_a_weak_machine_counts_a_squeezed_large_model_as_small(tmp_path, monkeypatch, catalogue, ask):
+    sources = {"squeezed": "hf.co/acme/Small-3B-GGUF:IQ1_S", "little": SOURCES["little"]}
+    answer = ask(small_laptop(tmp_path, monkeypatch, short_names_file=catalogue(sources)), num_ctx=8192)
+    assert answer["models"][1]["read_per_token_mb"] < answer["models"][0]["read_per_token_mb"]
+    assert names_in(answer) == ["little", "squeezed"]
+
+
+@pytest.mark.parametrize("room", [WEAK, ROOMY])
+def test_a_model_of_unknown_size_comes_after_the_smallest_known_one(room):
+    models = [candidate("unknown", 0, 0, size_unknown=True), candidate("tiny", 1, 100), candidate("large", 100, 2000)]
+    assert [model.name for model in ranked(models, room)] == ["large", "tiny", "unknown"]
+
+
+def test_the_quant_in_a_short_name_does_not_make_it_another_model(tmp_path, monkeypatch, catalogue, ask):
+    engine = roomy_but_weak(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Qwen3-14B", "Q6_K")))
+    answer = ask(with_installed(engine, installed("qwen3-14b-q3km", LOW_QUANT, 7000, QWEN3_14B)))
+    assert names_in(answer) == ["qwen3-14b-q6_k"]
+
+
+def test_equal_sizes_in_the_names_count_more_than_the_weights_in_the_file(tmp_path, monkeypatch, catalogue, ask):
+    engine = roomy_but_weak(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Qwen3-0.6B", "Q6_K")))
+    small = installed("own", {**LOW_QUANT, "general.name": "Qwen3 0.6B"}, 350, 751_630_000)
+    assert names_in(ask(with_installed(engine, small))) == ["qwen3-0.6b-q6_k"]
+
+
+def test_an_installed_mixture_of_experts_replaces_a_lower_listed_copy_of_unknown_size(tmp_path, monkeypatch, catalogue, ask):
+    engine = roomy_but_weak(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Mixed-8x7B", "Q3_K_M")))
+    own = installed("own", MOE, 26000, 46_700_000_000, expert_mb=24000, source="hf.co/other/Mixed-8x7B-GGUF:Q4_K_M")
+    assert names_in(ask(with_installed(engine, own))) == ["own"]
