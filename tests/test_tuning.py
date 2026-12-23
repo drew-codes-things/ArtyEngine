@@ -194,19 +194,40 @@ def test_a_gain_too_small_to_trust_keeps_the_current_settings_and_later_launches
     pool.shutdown()
 
 
-def test_the_warm_up_and_the_measured_prompt_are_fixed_and_differ(tmp_path):
+def test_the_warm_up_and_the_measured_prompts_are_fixed_and_differ(tmp_path):
     pool, launcher = make_pool(tmp_path)
     tuned(pool)
     asked = [json.dumps(body, sort_keys=True) for body in launcher.asked]
-    assert asked[:2] * (len(asked) // 2) == asked and asked[0] != asked[1]
+    one_try = tuning.WARM_UPS + tuning.SAMPLES
+    assert tuning.SAMPLES >= 3 and asked[:one_try] * (len(asked) // one_try) == asked and len(set(asked[:one_try])) == one_try
     assert all(body["cache_prompt"] is False and body["temperature"] == 0 for body in launcher.asked)
 
 
-def test_only_the_measured_prompt_counts(tmp_path):
+def in_turn(launcher, speeds):
+    return lambda arguments: speeds[(len(launcher.asked) - 1) % len(speeds)]
+
+
+def test_the_middle_of_the_measured_prompts_counts_and_the_warm_up_does_not(tmp_path):
     pool, launcher = make_pool(tmp_path)
-    launcher.speeds = lambda arguments: (100.0, 10.0) if len(launcher.asked) % 2 == 0 else (1.0, 1.0)
+    launcher.speeds = in_turn(launcher, [(1.0, 1.0), (900.0, 90.0), (50.0, 5.0), (100.0, 10.0)])
     first = tuned(pool)["tries"][0]
     assert (first["prompt_tokens_per_second"], first["reply_tokens_per_second"]) == (100.0, 10.0)
+
+
+@pytest.mark.parametrize("lucky", [1, 2, 3])
+def test_one_lucky_measurement_does_not_make_a_winner(tmp_path, lucky):
+    pool, launcher = make_pool(tmp_path)
+    steady, fast = (100.0, 10.0), (200.0, 20.0)
+    with_luck = in_turn(launcher, [fast if turn == lucky else steady for turn in range(4)])
+    launcher.speeds = lambda arguments: with_luck(arguments) if value_of(arguments, "-ub") == "2048" else steady
+    result = tuned(pool)
+    assert result["winner"] == {} and result["why"] == tuning.NOTHING_FASTER
+
+
+@pytest.mark.parametrize("reply_speed, winner", [(10.5, {}), (11.0, {"batch": 1024, "ubatch": 256})])
+def test_the_default_stays_unless_a_value_is_faster_by_the_margin(tmp_path, reply_speed, winner):
+    pool, _ = make_pool(tmp_path, TimedRuntime(lambda arguments: (100.0, reply_speed if value_of(arguments, "-ub") == "256" else 10.0)))
+    assert tuned(pool)["winner"] == winner
 
 
 def test_the_result_file_says_what_was_tried_and_why_the_winner_won(tmp_path):
@@ -530,7 +551,7 @@ def test_a_request_stops_the_tuning_and_nothing_is_saved(tmp_path, stuck):
     outcome = {}
     tuner = threading.Thread(target=lambda: outcome.update(tuned(pool)), daemon=True)
     tuner.start()
-    wait_until(lambda: len(launcher.launched) == 2 and (stuck == "loading_when" or len(launcher.asked) == 3))
+    wait_until(lambda: len(launcher.launched) == 2 and (stuck == "loading_when" or len(launcher.asked) == 2 + tuning.SAMPLES))
     with pytest.raises(LoadTestRefused, match="already running"):
         tuned(pool)
     asked_at = time.monotonic()

@@ -31,7 +31,7 @@ REFERENCE_REPLY_TOKENS = 250
 DEFAULT_TRY_SECONDS, LONGEST_TRY_SECONDS = 180, 900
 DEFAULT_TOTAL_SECONDS, LONGEST_TOTAL_SECONDS = 1200, 7200
 KEPT_WINNERS = 200
-WARM_UP, MEASURED = 0, 1
+WARM_UPS, SAMPLES = 1, 3
 VARIABLE_PREFIX = f"{LIBRARY_WORD.upper()}_ARG_"
 
 NOT_TUNED = "no tuning is saved for this model on this machine"
@@ -185,6 +185,10 @@ def speeds_in(answer) -> Speeds:
         raise TryFailed(f"the runtime did not say how fast it was: {error}") from error
     prompt_tokens, prompt_ms, reply_tokens, reply_ms = measured
     return Speeds(prompt_tokens * 1000 / prompt_ms, reply_tokens * 1000 / reply_ms)
+
+
+def middle_of(samples: list[Speeds]) -> Speeds:
+    return sorted(samples, key=lambda speeds: speeds.request_seconds)[len(samples) // 2]
 
 
 def search(stages: list[Stage], attempt: Callable[[dict], Speeds], obstacle: Callable[[dict], str]) -> Findings:

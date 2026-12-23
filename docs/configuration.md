@@ -275,9 +275,9 @@ python3 -m arty_engine tune <model>
 curl -s localhost:11438/api/tune -d '{"model": "<model>"}'
 ```
 
-It unloads every idle model, then loads this one once per try and reads two fixed prompts of 1,200 tokens or so with a
-reply of 64 tokens each. The first warms the runtime up, the second is measured. The current settings come first, then
-each setting in this order, on top of the best so far:
+It unloads every idle model, then loads this one once per try and reads four fixed prompts of 1,200 tokens or so with a
+reply of 64 tokens each. The first warms the runtime up, the other three are measured and the middle one counts. The
+current settings come first, then each setting in this order, on top of the best so far:
 
 | Setting | Values tried | When |
 |---|---|---|

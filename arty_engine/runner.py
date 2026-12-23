@@ -1079,9 +1079,11 @@ class RunnerPool:
 
         def measure() -> None:
             try:
-                for variant in (tuning.WARM_UP, tuning.MEASURED):
+                samples = []
+                for variant in range(tuning.WARM_UPS + tuning.SAMPLES):
                     answer = ask_runner(runner, "/completion", tuning.benchmark_body(variant), longer_than_allowed)
-                    outcome["speeds"] = tuning.speeds_in(json.loads(answer))
+                    samples.append(tuning.speeds_in(json.loads(answer)))
+                outcome["speeds"] = tuning.middle_of(samples[tuning.WARM_UPS:])
             except Exception as error:
                 outcome["error"] = error
 
