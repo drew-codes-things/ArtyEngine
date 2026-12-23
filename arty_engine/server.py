@@ -31,7 +31,7 @@ from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
 from .hardware import FittedHardware, read_hardware
-from .keys import KeyLimitReached, KeyRing, presented_key
+from .keys import OWNER, KeyLimitReached, KeyRing, presented_key
 from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, NotForTheApi, RecentLog, RecentLogReader
 from .model_settings import LOADS_WITH
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
@@ -699,8 +699,8 @@ def make_handler(engine: Engine):
             self.protocol_version = ""
 
         def _kind_allowed(self, asked: str) -> str:
-            if asked != VOICE or engine.voice_callers.allow(self.client_address[0], came_through_a_proxy(self.headers),
-                                                            self.headers.get("Authorization")):
+            if asked != VOICE or self.key is OWNER or engine.voice_callers.allow(
+                    self.client_address[0], came_through_a_proxy(self.headers), self.headers.get("Authorization")):
                 return asked
             log.info("%s asked for %s without leave to; its request counts as %s", self.client_address[0], VOICE, BACKGROUND)
             return BACKGROUND
@@ -771,14 +771,15 @@ def make_handler(engine: Engine):
             self.key = None
             if not engine.keys.keys or path in PATHS_WITHOUT_A_KEY:
                 return nullcontext()
-            key = engine.keys.find(presented_key(self.headers))
+            given = presented_key(self.headers)
+            key = OWNER if engine.voice_callers.is_owner(given) else engine.keys.find(given)
             if key is None:
                 log.warning("refused %s %s from %s: no valid API key", self.command, path, self.client_address[0])
                 raise ApiError(401, KEY_NEEDED)
             if not key.manage and (path in MANAGING_PATHS or path.startswith(BLOBS_PREFIX)):
                 raise ApiError(403, f"the key {key.name} may not do {path}; that needs a key with manage")
             self.key = key
-            return engine.keys.in_use(key)
+            return nullcontext() if key is OWNER else engine.keys.in_use(key)
 
         def _fail(self, status: int, message: str, retry_after: int | None = None) -> None:
             if self._streaming:

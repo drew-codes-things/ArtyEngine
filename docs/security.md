@@ -34,12 +34,23 @@ when the setting is switched off, with the model, and [when the engine is uninst
 Slot files saved through `/slots` are separate: they hold whole chats, and only the program that asks for them decides that.
 All callers share the slots and the file names, so with `api_keys` set only a key with `manage` saves, restores or erases one.
 
+## Which key counts
+
+With `api_keys` set, a key is taken from `Authorization: Bearer <key>` or from `x-api-key`. When a request has both, the one
+in `Authorization` decides alone and `x-api-key` is not looked at, so a wrong key in `Authorization` answers 401 whatever
+stands beside it. `x-api-key` counts when `Authorization` is missing or holds something other than a bearer key.
+
+The key in `owner_key_file` is accepted in both headers without an entry in `api_keys`. It may do everything a key with
+`manage` may, has no limits and claims `voice`, so keep that file as safe as the engine's config. Listing the same key in
+`api_keys` as well changes nothing for it.
+
 ## Who may go first
 
 `"priority": "voice"` goes before every other request and can stop background answers, so it only counts for the
-owner's key (`owner_key_file`) and the addresses in `voice_callers`; the key is read from its file at each claim and
-never logged. Naming a loopback address lets every program on the machine claim it, and every proxy or tunnel on it
-that adds no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
+owner's key (`owner_key_file`) and the addresses in `voice_callers`; the key is read from its file each time and
+never logged. With `api_keys` set the owner's key counts here from either header, without them only from `Authorization`.
+Naming a loopback address lets every program on the machine claim it, and every proxy or tunnel on it that adds no
+`Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
 
 ## The load test
 

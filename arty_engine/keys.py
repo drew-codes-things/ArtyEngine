@@ -37,6 +37,9 @@ class ApiKey:
     manage: bool = False
 
 
+OWNER = ApiKey("the owner", "", manage=True)
+
+
 def hash_of(key: str) -> str:
     return f"sha256:{hashlib.sha256(key.encode()).hexdigest()}"
 

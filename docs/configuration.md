@@ -22,7 +22,7 @@
 | `background_wait_seconds` | `600` | After waiting this long a request moves up one step (background to chat, chat to voice) |
 | `stop_background_for_urgent` | `false` | Stop a background answer when a voice or chat request needs its slot ([below](#slots-the-queue-and-priority)) |
 | `voice_callers` | `[]` | Addresses or networks (`"192.0.2.7"`, `"192.0.2.0/24"`) whose requests may claim `voice` ([below](#slots-the-queue-and-priority)) |
-| `owner_key_file` | empty | A file holding only the owner's key, readable by its owner alone (`chmod 600`); a request that carries the key may claim `voice` |
+| `owner_key_file` | empty | A file holding only the owner's key, readable by its owner alone (`chmod 600`); a request that carries the key may claim `voice`, and with `api_keys` set the key opens every route ([how](security.md#which-key-counts)) |
 | `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
 | `fit_target_mb` | `256` | Headroom the runtime leaves when it fits layers on the card |
 | `compact_tool_json` | `true` | Writes tool definitions into the prompt without spaces (fewer prompt tokens) |
@@ -211,7 +211,8 @@ add to api_keys in the engine config and restart the engine: {"laptop": {"hash":
 ```
 
 The config holds the hash only, and an entry with the key itself stops the engine at start. A client sends the key as
-`Authorization: Bearer <key>` or `x-api-key: <key>`. Each entry may also have:
+`Authorization: Bearer <key>` or `x-api-key: <key>`; `Authorization` decides when both are sent. The owner's key
+(`owner_key_file`) needs no entry ([which key counts](security.md#which-key-counts)). Each entry may also have:
 
 | Setting | What it does |
 |---|---|

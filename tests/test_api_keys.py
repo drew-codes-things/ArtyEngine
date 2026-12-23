@@ -5,7 +5,7 @@ import urllib.request
 
 import pytest
 
-from arty_engine import cli, keys, server
+from arty_engine import callers, cli, keys, server
 from arty_engine.config import Config
 from arty_engine.keys import KeyLimitReached, KeyRing, hash_of, parse_api_keys
 from arty_engine.scrub import hide_secrets
@@ -13,6 +13,7 @@ from engine_harness import RunningEngine
 
 CHAT, EMBEDDER = "qwen3:14b", "nomic-embed-text:latest"
 PLAIN, LIMITED, MANAGER = "made-up-plain-key", "made-up-limited-key", "made-up-manager-key"
+OWNER_KEY, WRONG = "made-up-owner-key", "made-up-wrong-key"
 KEYS = {"plain": {"hash": hash_of(PLAIN)}, "limited": {"hash": hash_of(LIMITED), "models": ["nomic-embed-text"]},
         "manager": {"hash": hash_of(MANAGER), "manage": True}}
 REPLIES = {"/v1/chat/completions": {"json": {"choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]}},
@@ -325,5 +326,66 @@ def test_only_a_managing_key_changes_the_adapters_everybody_shares(tmp_path):
         assert engine.launcher.launched == []
         assert ask(engine, "/lora-adapters", MANAGER, wanted) == (200, scales["json"])
         assert ask(engine, f"/lora-adapters?model={CHAT}", PLAIN) == (200, scales["json"])
+    finally:
+        engine.close()
+
+
+@pytest.fixture
+def owned(tmp_path, monkeypatch):
+    monkeypatch.setattr(callers, "OTHERS_CAN_READ", 0)
+    (tmp_path / "owner.key").write_text(f"{OWNER_KEY}\n")
+    engine = RunningEngine(tmp_path, REPLIES, api_keys=KEYS, default_keep_alive="-1", owner_key_file=str(tmp_path / "owner.key"))
+    engine.kinds = []
+    enter = engine.engine.turns.enter
+    engine.engine.turns.enter = lambda turn, lane: (engine.kinds.append(turn.kind), enter(turn, lane))
+    yield engine
+    engine.close()
+
+
+def bearer(key: str) -> dict:
+    return {"Authorization": f"Bearer {key}"}
+
+
+@pytest.mark.parametrize("headers", [bearer(OWNER_KEY), {"x-api-key": OWNER_KEY}, {**bearer(OWNER_KEY), "x-api-key": PLAIN},
+                                     {"Authorization": "Basic bWFkZTp1cA==", "x-api-key": OWNER_KEY}])
+def test_the_owner_s_key_opens_every_route_and_claims_voice_in_either_header(owned, headers):
+    assert ask(owned, "/api/tags", headers=headers)[0] == 200 and ask(owned, "/api/logs", headers=headers)[0] == 200
+    assert ask(owned, f"/api/blobs/sha256:{'0' * 64}", method="HEAD", headers=headers)[0] == 404
+    assert ask(owned, "/api/delete", body={}, method="DELETE", headers=headers)[0] == 400
+    chat = {"model": CHAT, "messages": MESSAGES, "stream": False, "priority": "voice"}
+    assert ask(owned, "/api/chat", body=chat, headers=headers)[0] == 200
+    assert ask(owned, "/v1/chat/completions", body=chat, headers=headers)[0] == 200 and owned.kinds == ["voice", "voice"]
+
+
+def test_of_two_keys_the_one_in_authorization_decides(owned):
+    chat = {"model": CHAT, "messages": MESSAGES, "stream": False, "priority": "voice"}
+    both = {**bearer(PLAIN), "x-api-key": OWNER_KEY}
+    assert ask(owned, "/api/chat", body=chat, headers=both)[0] == 200 and owned.kinds == ["background"]
+    assert ask(owned, "/api/logs", headers=both)[0] == 403
+    assert ask(owned, "/api/tags", headers={**bearer(PLAIN), "x-api-key": WRONG})[0] == 200
+
+
+@pytest.mark.parametrize("right", [OWNER_KEY, PLAIN])
+def test_a_wrong_key_in_authorization_is_not_made_good_by_a_right_one_beside_it(owned, right):
+    assert ask(owned, "/api/tags", headers={**bearer(WRONG), "x-api-key": right})[0] == 401
+
+
+@pytest.mark.parametrize("text", ["", "\n", None])
+def test_an_owner_key_file_without_a_key_lets_nobody_in(owned, tmp_path, text):
+    (tmp_path / "owner.key").unlink() if text is None else (tmp_path / "owner.key").write_text(text)
+    for headers in (bearer(OWNER_KEY), bearer(""), {"x-api-key": ""}, {}):
+        assert ask(owned, "/api/tags", headers=headers)[0] == 401
+    assert ask(owned, "/api/tags", PLAIN)[0] == 200
+
+
+def test_a_key_named_like_the_owner_keeps_its_own_limits(tmp_path, monkeypatch):
+    monkeypatch.setattr(callers, "OTHERS_CAN_READ", 0)
+    (tmp_path / "owner.key").write_text(OWNER_KEY)
+    limited = {keys.OWNER.name: {"hash": hash_of(LIMITED), "requests_per_minute": 1}}
+    engine = RunningEngine(tmp_path, REPLIES, api_keys=limited, owner_key_file=str(tmp_path / "owner.key"))
+    try:
+        assert [ask(engine, "/api/version", OWNER_KEY)[0] for _ in range(3)] == [200, 200, 200]
+        assert [ask(engine, "/api/version", LIMITED)[0] for _ in range(2)] == [200, 429]
+        assert ask(engine, "/api/logs", LIMITED)[0] == 403
     finally:
         engine.close()

@@ -30,16 +30,19 @@ class VoiceCallers:
         self.owner_key_file = owner_key_file
 
     def allow(self, address: str, through_a_proxy: bool, authorization: str | None) -> bool:
-        return (not through_a_proxy and self._names(address)) or self._is_owner(authorization)
+        return (not through_a_proxy and self._names(address)) or self._carries_the_owners_key(authorization)
 
     def _names(self, address: str) -> bool:
         return any(caller_address(address) in network for network in self.networks)
 
-    def _is_owner(self, authorization: str | None) -> bool:
+    def _carries_the_owners_key(self, authorization: str | None) -> bool:
         scheme, _, given = (authorization or "").partition(" ")
-        if not self.owner_key_file or scheme.lower() != KEY_SCHEME or not given.strip():
+        return scheme.lower() == KEY_SCHEME and self.is_owner(given.strip())
+
+    def is_owner(self, given: str) -> bool:
+        if not self.owner_key_file or not given:
             return False
-        return hmac.compare_digest(given.strip().encode(), self._owner_key().encode())
+        return hmac.compare_digest(given.encode(), self._owner_key().encode())
 
     def _owner_key(self) -> str:
         try:
