@@ -3,6 +3,8 @@ import os
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+STOP_POLL_SECONDS = 0.02
+
 
 class FakeRunnerServer:
     def __init__(self, port: int, replies: dict, loading: bool = False, api_key: str = ""):
@@ -79,7 +81,7 @@ class FakeRunnerServer:
                     self._send(200, reply["json"])
 
         self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-        self.thread = threading.Thread(target=self.http.serve_forever, daemon=True)
+        self.thread = threading.Thread(target=self.http.serve_forever, args=(STOP_POLL_SECONDS,), daemon=True)
         self.thread.start()
 
     def close(self):

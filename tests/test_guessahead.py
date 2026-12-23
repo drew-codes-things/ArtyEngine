@@ -32,18 +32,23 @@ GUESSING = "--spec-type"
 
 
 class Answers:
-    def __init__(self, without=10.0, with_guessing=13.0, changed_text="", changed_speeds=None):
+    def __init__(self, without=10.0, with_guessing=13.0, changed_text="", changed_speeds=None, changed_reply=None):
         self.without = without
         self.with_guessing = with_guessing
         self.changed_text = changed_text
         self.changed_speeds = changed_speeds or {}
+        self.changed_reply = changed_reply or (lambda guessing, asked, reply: reply)
         self.hold = None
 
     def replies(self, guessing: bool) -> dict:
+        asked = []
+
         def answer(body):
-            if self.hold:
-                self.hold.wait(10)
+            hold = self.hold
+            if hold:
+                hold.wait(10)
             prompt = body["messages"][0]["content"]
+            asked.append(prompt)
             speed = self.with_guessing if guessing else self.without
             for start, changed in self.changed_speeds.items():
                 if guessing and prompt.startswith(start):
@@ -54,7 +59,8 @@ class Answers:
             timings = {"predicted_per_second": speed}
             if guessing:
                 timings.update(draft_n=10, draft_n_accepted=6)
-            return {"json": {"choices": [{"message": {"content": text}}], "timings": timings}}
+            message = {"content": text}
+            return self.changed_reply(guessing, asked, {"json": {"choices": [{"message": message}], "timings": timings}})
         return {"/v1/chat/completions": answer}
 
 
@@ -258,6 +264,21 @@ def test_a_measurement_does_not_start_while_a_model_answers(tmp_path):
     pool.shutdown()
 
 
+def test_a_hold_that_is_lifted_while_a_question_arrives_is_still_answered():
+    answers = Answers()
+
+    class LiftedWhenLookedAt:
+        def __bool__(self):
+            answers.hold = None
+            return True
+
+        def wait(self, seconds):
+            return True
+
+    answers.hold = LiftedWhenLookedAt()
+    assert "json" in answers.replies(False)["/v1/chat/completions"]({"messages": [{"content": "hello"}]})
+
+
 @pytest.mark.time_limit(30)
 def test_a_request_stops_the_measurement_at_once(tmp_path):
     answers = Answers()
@@ -269,8 +290,11 @@ def test_a_request_stops_the_measurement_at_once(tmp_path):
     while not (launcher.launched and launcher.launched[0].server.requests):
         time.sleep(0.01)
     answers.hold, held = None, answers.hold
+    asked_at = time.monotonic()
     runner, _ = pool.acquire(pool.store.get(MODEL), 1024)
-    testing.join(10)
+    assert time.monotonic() - asked_at < 5
+    testing.join(5)
+    assert not testing.is_alive()
     held.set()
     assert "a request needed the engine" in results[0]["interrupted"] and not results[0]["recorded"]
     assert launcher.launched[0].poll() is not None and runner.alive
@@ -278,12 +302,14 @@ def test_a_request_stops_the_measurement_at_once(tmp_path):
     pool.shutdown()
 
 
-@pytest.mark.parametrize("saved", ["not json", "[]", '{"qwen3:14b": {"helps": "yes"}}'])
+@pytest.mark.parametrize("saved", ["not json", "[]", '{"qwen3:14b": {"helps": "yes"}}',
+                                   '{"qwen3:14b": {"helps": true, "why": "used", "arguments": ["--spec-type", "ngram-mod"]}}'])
 def test_a_broken_record_file_is_ignored(tmp_path, saved):
     (tmp_path / "state").mkdir()
     (tmp_path / "state" / "guess_ahead.json").write_text(saved)
     pool, launcher = make_pool(tmp_path)
-    assert GUESSING not in load(pool, launcher)[0]
+    arguments, guess = load(pool, launcher)
+    assert GUESSING not in arguments and guess.why.startswith("not measured")
 
 
 def test_the_command_measures_and_the_status_says_why(tmp_path, capsys):
