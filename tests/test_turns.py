@@ -1,3 +1,4 @@
+import errno
 import itertools
 import json
 import os
@@ -15,7 +16,8 @@ from arty_engine.config import Config
 from arty_engine.runner import RunnerGone
 from arty_engine.store import parse_name
 from arty_engine.translate import StreamTranslator
-from arty_engine.turns import RETRY_AFTER_SECONDS, STARTS_AHEAD_OF_A_SWAP, Turn, TurnQueue, TurnRefused
+from arty_engine.turns import (RESET_POLL_SECONDS, RETRY_AFTER_SECONDS, STARTS_AHEAD_OF_A_SWAP, ClientWatch, Turn, TurnQueue,
+                               TurnRefused)
 from engine_harness import RunningEngine, error_of, http_json
 from fake_store import EMBED, add_model
 
@@ -326,6 +328,51 @@ def test_a_client_that_only_closed_its_sending_side_keeps_its_place_in_the_queue
     answer = everything_from(connection)
     assert answer.startswith(interim + b"HTTP/1.1 200 ") and b"echo one way" in answer
     assert_nothing_is_left(engine)
+
+
+class ResetAfter:
+    def __init__(self, looks: int):
+        self.near, self.far = socket.socketpair()
+        self.far.close()
+        self.looks = looks
+        self.now = 0.0
+
+    def fileno(self) -> int:
+        return self.near.fileno()
+
+    def recv(self, *asked) -> bytes:
+        return self.near.recv(*asked)
+
+    def getsockopt(self, *asked) -> int:
+        self.looks -= 1
+        return errno.ECONNRESET if self.looks == 0 else 0
+
+    def monotonic(self) -> float:
+        self.now += RESET_POLL_SECONDS / 10
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def watched(monkeypatch, looks: int) -> tuple[ClientWatch, ResetAfter]:
+    connection = ResetAfter(looks)
+    monkeypatch.setattr("arty_engine.turns.time", connection)
+    return ClientWatch(connection, lambda: None), connection
+
+
+def test_a_reset_that_takes_a_moment_is_waited_for_and_remembered(monkeypatch):
+    client, connection = watched(monkeypatch, looks=3)
+    with connection.near:
+        assert client.gone() and client.gone()
+
+
+def test_a_reset_that_comes_after_the_wait_still_counts(monkeypatch):
+    client, connection = watched(monkeypatch, looks=1000)
+    with connection.near:
+        assert not client.gone()
+        connection.looks = 1
+        assert client.gone()
 
 
 def test_a_client_that_left_just_before_its_turn_is_not_answered():
@@ -781,6 +828,16 @@ def test_only_the_model_that_must_make_way_loses_its_background_answers():
     queue.pool.awaited = (MAIN,)
     queue.review()
     assert here.stopped and not elsewhere.stopped
+
+
+def test_a_swap_that_no_urgent_request_waits_for_stops_nothing():
+    background = background_turn()
+    queue = full_queue(background, 10, [], stop_background=True)
+    queue.enter(background_turn(), OTHER)
+    queue.load_needed()
+    queue.pool.awaited = (MAIN,)
+    queue.review()
+    assert not background.stopped
 
 
 @pytest.mark.parametrize("path, fields", [("/api/embed", {"input": "held text"}), ("/api/embeddings", {"prompt": "held text"}),
