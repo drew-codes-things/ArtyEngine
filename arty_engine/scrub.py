@@ -24,13 +24,15 @@ MOST_LINE_CHARS = 2000
 CUT = " (cut)"
 ENGINE_KEY_PREFIX = "arty-key-"
 SECRET_NAMES = (r"api[-_ ]?key|(?:access|auth|refresh|id)[-_ ]?token|key[-_ ]?id|(?:secret|private|access)[-_ ]?key|secret|"
-                r"password|passwd|passphrase|pwd|(?<![a-z])pass|credentials?|signature|session(?:[-_ ]?id)?|jwt")
+                r"password|passwd|passphrase|pwd|(?<![a-z])pass|credentials?|signature|"
+                r"session(?:[-_ ]?id)?|sessid|(?<![a-z])sid|jwt")
 SEPARATOR = r"[\\\"']*\s*[=:]\s*[\\\"']*"
 SECRET_VALUE = r"(?:(?<=\")[^\"]+|(?<=')[^']+|[^\s\"'&]+)"
 NOT_A_COUNT = r"(?!-?\d{1,9}(?:[\s,;)\]}\"']|$))"
 NAMED_SECRET = re.compile(rf"((?:{SECRET_NAMES}){SEPARATOR}){SECRET_VALUE}", re.IGNORECASE)
 NAMED_TOKEN = re.compile(rf"((?:token|key){SEPARATOR}){NOT_A_COUNT}{SECRET_VALUE}", re.IGNORECASE)
-SECRET_OPTION = re.compile(r"((?<![\w-])--[\w-]+(?:(?<=key)|(?<=token)|(?<=password)|(?<=secret)|(?<=passphrase))\s+[\"']?)"
+SECRET_OPTION = re.compile(r"((?<![\w-])--[\w-]+(?:(?<=key)|(?<=token)|(?<=password)|(?<=secret)|(?<=passphrase))"
+                           r"(?:\s+[\"']?|\\*[\"']\s*,\s*\\*[\"']))"
                            + SECRET_VALUE, re.IGNORECASE)
 TOKEN_VARIABLE = re.compile(rf"(_TOKEN{SEPARATOR}){SECRET_VALUE}")
 AUTHORIZATION = re.compile(r"((?:authorization[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?)|\bbearer\s+(?=\S{8}))[^\s\"',;]+",
@@ -39,7 +41,7 @@ KNOWN_KEY_SHAPE = re.compile(rf"(?<![A-Za-z0-9])(?:{ENGINE_KEY_PREFIX}|hf_|sk-|[
                              r"gl(?:pat|rt|dt|ft|cbt|soat)-|xox[a-z]-|npm_|pypi-|dop_v1_|shp[a-z]{2}_|SG\.|ya29\.|AIza|AKIA|ASIA|eyJ)[A-Za-z0-9_.-]{8,}")
 LONG_RUN = re.compile(r"[A-Za-z0-9_./+=-]{20,}")
 OWN_LOGGER = re.compile(r"arty-engine\.[a-z]{1,12}")
-HEADER_VALUE = re.compile(r"((?:(?:authorization|cookies?|(?<![\w-])(?:x-[\w-]+|user-agent|referer|origin|host|headers?))"
+HEADER_VALUE = re.compile(r"((?:(?:authorization|(?<![a-z])o?auth|cookies?|(?<![\w-])(?:x-[\w-]+|user-agent|referer|origin|host|headers?))"
                           r"(?:[\\\"']*\s*[=:]|[\\\"']+\s*,)|\bheader value\b)\s*).*", re.IGNORECASE)
 PROMPT_TEXT = re.compile(r"((?:(?:prompt|messages|content|(?<!con)text|input|instructions|documents?|query|suffix|system|user|assistant)"
                          r"(?:[\\\"']*\s*[=:]|\s+[\"'])|(?:request|response|body)\s*[=:]\s*(?=[\[{\"'])"

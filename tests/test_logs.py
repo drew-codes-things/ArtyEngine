@@ -245,7 +245,7 @@ def test_a_slow_reader_of_the_engine_log_gets_what_is_still_kept(monkeypatch):
     assert [line[-1] for line in reader.fresh()] == ["2", "3", "4"] and reader.fresh() == []
 
 
-@pytest.mark.parametrize("piece", ["-", "--", "--a", "--token", "--token ", "-token", " --", "a-", "x-", "_", " ", "\t", "=", ":", "?", "&", "#", "/", "://",
+@pytest.mark.parametrize("piece", ["-", "--", "--a", "--token", "--token ", "--token\",", "\",\"", "auth", "auth=", "sid=", "-token", " --", "a-", "x-", "_", " ", "\t", "=", ":", "?", "&", "#", "/", "://",
                                    "https://", "://a:", "://a@", "&x-amz-", "?token=", "token", "token ", "token:", "token\"", "\"", "'", "\\",
                                    "authorization", "authorization:", "authorization: bearer ", "bearer ", "cookie", "x-a", "key ", "key=",
                                    "secret", "password", "prompt", "a", "A1", "a.", "eyJ", "sk-", "ghp_", "-----BEGIN ", "PRIVATE KEY",
@@ -286,7 +286,9 @@ def test_a_long_line_is_cut_before_the_word_that_does_not_fit():
     f'Authorization: Digest username="bob", response="{SHORT}"', f"Proxy-Authorization: Basic {SHORT}", f'{{"authorization": "Token {SHORT}"}}',
     f"('Authorization', 'Token {SHORT}')", f"authorization=ApiKey {SHORT}", f"bearer {SHORT}{SHORT}", f"X-Api-Key: {SHORT}",
     f"x-auth-token: {SHORT}", f"Cookie: a=1; session={SHORT}", f"Set-Cookie: sid={SHORT}; Path=/", f"{{'cookie': 'a={SHORT}'}}",
-    f'{{"token":"{SHORT}"}}', f'{{\\"token\\": \\"{SHORT}\\"}}', f"token={SHORT}", f"token: {SHORT}", f"id_token={SHORT}",
+    f'{{"token":"{SHORT}"}}', f'{{\\"token\\": \\"{SHORT}\\"}}', f"token={SHORT}", f"token: {SHORT}", f"auth={SHORT}", f"x_auth: {SHORT}", f"OAuth={SHORT}", f"auth: Bearer {SHORT}",
+    f'"auth": "{SHORT}"', f"sid={SHORT}", f"connect.sid: {SHORT}", f"PHPSESSID={SHORT}", f'["--api-key", "{SHORT}"]',
+    f"['--hf-token','{SHORT}']", f'[\\"--password\\", \\"{SHORT}\\"]', f"id_token={SHORT}",
     f"access_token={SHORT}", f"refresh_token: {SHORT}", f"HF_TOKEN={SHORT}", f"api_key={SHORT}", f"apiKey: {SHORT}", f'"api-key": "{SHORT}"',
     f"aws_secret_access_key={SHORT}", f"aws_access_key_id={SHORT}", f"AKIA{SHORT}{SHORT}", f"client_secret={SHORT}", f"private_key: {SHORT}",
     f"password={SHORT}", f'password = "two words {SHORT}"', f"PGPASSWORD={SHORT}", f"passphrase: {SHORT}", f"--api-key {SHORT}",
@@ -315,7 +317,7 @@ def test_queries_headers_and_prompts_are_dropped_whole(line, shown):
 @pytest.mark.parametrize("line", [
     "2026-12-23 06:55:23,123 WARNING arty-engine.promptdisk the fixed prompt of a:1 is kept", "eos_token = 151645", "tokens: 12",
     "slot print_timing: prompt eval time = 32.5 ms / 12 tokens", "new prompt, n_ctx_slot = 4096", "print_info: EOS token = 151645",
-    "llm_load: n_ctx_context: 4096", "system_info: n_threads = 8", "loaded a:1 in 3.2s on port 4000", "is it there? yes",
+    "llm_load: n_ctx_context: 4096", "the author: bob", "inside: 5", "['--api-key-file', '/state/a.key']", "system_info: n_threads = 8", "loaded a:1 in 3.2s on port 4000", "is it there? yes",
 ])
 def test_lines_that_say_how_the_engine_does_are_shown_whole(line):
     assert line_to_show(line) == line
