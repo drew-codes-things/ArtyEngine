@@ -203,6 +203,16 @@ class Rig:
         self.environment.pop("AMD_CHECK_RUNTIME_SHA256")
         return tools / SCRIPT.name
 
+    def kit_with(self, **values: str) -> Path:
+        script = self.kit_with_pins({})
+        text = script.read_text()
+        for name, value in values.items():
+            text, changed = re.subn(rf"^{name}=.*$", f"{name}={value}", text, flags=re.M)
+            assert changed == 1
+        script.write_text(text)
+        self.environment["AMD_CHECK_RUNTIME_SHA256"] = self.runtime_digest
+        return script
+
     def kit_pinned_to_this_runtime(self, kind: str) -> Path:
         return self.kit_with_pins({kind: self.runtime_digest})
 
@@ -542,6 +552,7 @@ def test_a_second_start_goes_on_with_the_files_a_killed_check_left(rig):
     assert first.returncode == 0 and rig.steps()["download"].startswith("PASS"), first.stdout
     assert not unfinished.exists() and f"downloads kept in {downloads}" in rig.steps()["cleanup"]
     assert len(rig.curl_calls()) == 1 and "--no-cache-dir" not in rig.pip_calls()[0]
+    assert rig.pip_calls()[0].startswith("PIP_NO_CACHE_DIR=unset ")
     assert rig.pip_calls()[0].endswith(f"PIP_CACHE_DIR={downloads}/pip-cache")
     second = rig.run("--stop-after", "config", "--downloads", "downloads", "--keep", FAKE_DROPS="0")
     assert second.returncode == 0 and len(rig.curl_calls()) == 1, second.stdout
@@ -925,7 +936,10 @@ def test_a_dropped_runtime_download_goes_on_from_where_it_stopped_at_most_three_
     program(rig.bin, "curl", DROPPING_CURL)
     finished = rig.run("--stop-after", "download", FAKE_DROPS=str(drops))
     assert rig.steps()["download"].startswith(status), finished.stdout
-    assert len(rig.curl_calls()) == 3 and all(" -C - " in f" {call} " for call in rig.curl_calls())
+    assert len(rig.curl_calls()) == 3
+    for option in ("-C -", f"--connect-timeout {script_value('TOOL_SECONDS')}",
+                   f"--speed-limit 1 --speed-time {script_value('STALLED_SECONDS')}"):
+        assert all(f" {option} " in f" {call} " for call in rig.curl_calls())
 
 
 def test_amd_s_packages_are_tried_three_times(rig):
@@ -1086,6 +1100,7 @@ def test_the_time_limit_stops_the_check_cleans_up_and_still_writes_both_reports(
     assert result_line(rig) == f"result: INCOMPLETE (stopped at the limit of {limit} minutes; only the steps below ran)"
     assert json.loads(json_file.read_text())["result"] == "INCOMPLETE" and rig.leftover_work() == []
     assert rig.steps()[step] == f"INFO not finished when the limit of {limit} minutes was reached"
+    assert "trying again" not in finished.stdout
 
 
 def test_a_failure_before_the_time_limit_stays_a_failure(rig):
@@ -1318,3 +1333,100 @@ def test_a_network_lost_during_the_download_is_named(rig):
     program(rig.bin, "curl", DROPPING_CURL.replace("exit 18", "exit 7"))
     rig.run(FAKE_DROPS="9")
     assert rig.steps()["download"].endswith(".zip: no network, or a connection that stalled")
+
+
+def test_the_json_report_is_replaced_whole(tmp_path):
+    report, out = tmp_path / "report.txt", tmp_path / "report.json"
+    report.write_text("ArtyEngine AMD check, today\nresult: PASS\n")
+    out.write_text("the whole old report")
+    with open(out) as old:
+        assert STEPS.main(["json-report", str(report), str(out)]) == 0
+        assert old.read() == "the whole old report"
+    assert json.loads(out.read_text())["result"] == "PASS"
+
+
+def test_a_json_report_that_cannot_be_written_does_not_end_a_check_nobody_listens_to(rig):
+    amd_with_rocm(rig)
+    check = rig.start("--stop-after", "download", "--json", str(rig.root / "missing" / "report.json"))
+    check.stdout.close()
+    assert check.wait(timeout=SCRIPT_TIMEOUT_SECONDS) == 0
+    assert rig.steps()["devices"].startswith("PASS") and rig.steps()["cleanup"].startswith("PASS")
+
+
+def test_a_json_report_that_cannot_be_written_is_said(rig):
+    rig.lspci(INTEL_PCI)
+    assert "the JSON report could not be written" in rig.run("--json", str(rig.root / "missing" / "report.json")).stdout
+
+
+def test_the_progress_lines_end_when_the_check_is_gone(tmp_path, monkeypatch):
+    parents, lines_expected = iter([10, 10, 1]), iter(["one line"])
+    monkeypatch.setattr(STEPS, "PROGRESS_SECONDS", 0)
+    monkeypatch.setattr(STEPS.os, "getppid", lambda: next(parents))
+    monkeypatch.setattr(STEPS, "tell", lambda line: next(lines_expected))
+    assert STEPS.show_progress("runtime", tmp_path) == "runtime: the check is gone"
+    assert list(lines_expected) == []
+
+
+def test_progress_lines_go_on_without_a_terminal_to_print_to(monkeypatch):
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    with monkeypatch.context() as patched, open(write_end, "w", buffering=1) as closed:
+        patched.setattr(sys, "stderr", closed)
+        STEPS.tell("still here")
+        os.dup2(os.open(os.devnull, os.O_WRONLY), write_end)
+
+
+def processes_naming(text: str) -> list[str]:
+    return subprocess.run(["pgrep", "-af", text], capture_output=True, text=True).stdout.splitlines()
+
+
+def test_ending_the_check_during_a_download_also_ends_its_progress_lines(rig):
+    amd_with_rocm(rig)
+    check = rig.start(FAKE_CURL_SLOW="2", AMD_CHECK_PROGRESS_SECONDS="20")
+    wait_until(lambda: processes_naming(f"progress model runtime {rig.root}"))
+    check.terminate()
+    check.wait(timeout=SCRIPT_TIMEOUT_SECONDS)
+    assert processes_naming(f"progress model runtime {rig.root}") == []
+    check.stdout.close()
+
+
+@pytest.mark.parametrize("folder", ["rocm-libs/bin", "runtime"])
+def test_programs_left_behind_by_the_packages_and_the_runtime_are_ended(rig, folder):
+    amd_through_wsl(rig)
+    left = f'(exec -a "${{0%/rocm-libs/*}}/{folder}/left-behind" sleep 30) >/dev/null 2>&1 &\n'
+    program(rig.root, "fake-pip", FAKE_PIP.replace("#!/bin/bash\n", f"#!/bin/bash\n{left}"))
+    finished = rig.run("--stop-after", "start")
+    assert finished.returncode == 0 and len(rig.pip_calls()) == 1, finished.stdout
+    wait_until(lambda: not processes_naming(f"{rig.root}.*/left-behind"), seconds=3)
+
+
+def test_a_release_listing_that_hangs_is_given_up_without_a_time_limit(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", FAKE_CURL.replace("  *api.github.com*) ", '  *api.github.com*) [ -z "$out" ] || exec sleep 45; '))
+    started = time.monotonic()
+    finished = rig.run("--stop-after", "download", script=rig.kit_with(LISTING_SECONDS="1"))
+    assert finished.returncode == 0 and time.monotonic() - started < 30, finished.stdout
+    assert "listing could not be read as a second check" in rig.steps()["download"]
+
+
+def test_a_size_listing_that_hangs_is_given_up(tmp_path, monkeypatch):
+    program(tmp_path, "curl", "#!/bin/bash\nexec sleep 20\n")
+    monkeypatch.setenv("PATH", f"{tmp_path}:{os.environ['PATH']}")
+    monkeypatch.setattr(STEPS, "LISTING_SECONDS", 0)
+    started = time.monotonic()
+    assert STEPS.listing("https://github.com/") is None and time.monotonic() - started < 10
+
+
+def test_a_runtime_the_release_listing_disagrees_with_is_thrown_away(rig):
+    amd_with_rocm(rig)
+    rig.release_listing("0" * 64)
+    assert rig.run("--downloads", "downloads").returncode == EXIT_FAILED
+    assert "but the release lists" in rig.steps()["download"] and not (rig.root / "downloads" / f"{ROCM_KIND}.zip").exists()
+
+
+def test_a_hanging_version_question_is_given_the_short_limit(rig):
+    rig.lspci(INTEL_PCI)
+    program(rig.bin, "amd-smi", "#!/bin/bash\nexec sleep 45\n")
+    started = time.monotonic()
+    rig.run(script=rig.kit_with(VERSION_SECONDS="1", TOOL_SECONDS="25"))
+    assert "amd-smi: not installed" in rig.report.read_text() and time.monotonic() - started < 15
