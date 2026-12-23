@@ -8,7 +8,7 @@ import urllib.request
 import pytest
 
 from arty_engine import server, tuning
-from arty_engine.autoctx import KvShape, MemoryReading, SizingInputs
+from arty_engine.autoctx import MARGIN_FLOOR_MB, KvShape, MemoryReading, SizingInputs
 from arty_engine.config import Config
 from arty_engine.gpu import MIB, GpuMemory
 from arty_engine.processor import LINUX, Core, Processor
@@ -27,7 +27,6 @@ WEIGHTS_MB = 100
 CONTEXT = 4096
 CARD_THAT_HOLDS_IT = 900
 CARD_THAT_HOLDS_HALF = 612
-CARD_WITH_ROOM_TO_SPARE = 2000
 ROOMY_RAM_MB = 8000
 WAIT_SECONDS = 20
 MIX = {"general.architecture": "mix", "mix.context_length": CONTEXT, "mix.block_count": LAYERS, "mix.attention.head_count": 4,
@@ -345,13 +344,13 @@ def save_winner(pool, settings, **request):
 
 @pytest.mark.parametrize("settings, setting", BY_HAND)
 def test_a_value_set_by_hand_after_the_tuning_wins_at_the_next_launch(tmp_path, settings, setting):
-    pool, launcher = make_pool(tmp_path, free_mb=CARD_WITH_ROOM_TO_SPARE, **settings)
+    pool, launcher = make_pool(tmp_path, free_mb=CARD_THAT_HOLDS_HALF, flash_attn="on", **settings)
     save_winner(pool, EVERYTHING)
     used = load_once(pool).plan.tuned.settings
     split_in_extra_args = setting == "expert_split" and "extra_args" in settings
     left_out = {*tuning.TUNED_KEYS[setting], *(["threads"] if split_in_extra_args else [])}
     assert set(used) == set(EVERYTHING) - left_out
-    by_hand, _ = make_pool(tmp_path, TimedRuntime(), free_mb=CARD_WITH_ROOM_TO_SPARE, **settings)
+    by_hand, _ = make_pool(tmp_path, TimedRuntime(), free_mb=CARD_THAT_HOLDS_HALF, flash_attn="on", **settings)
     load_once(by_hand)
     flags = {"batch": ("-b", "-ub"), "expert_split": ("-ncmoe", "-ngl", "--fit"), "threads": ("-t",), "cache_type": ("-ctk",),
              "guessing_ahead": ("--spec-type",)}[setting]
@@ -401,7 +400,26 @@ def test_the_winner_is_for_that_model_and_for_the_card_only(tmp_path):
     pool.shutdown()
 
 
-def test_a_winner_that_no_longer_fits_in_the_free_memory_is_left_out(tmp_path):
+def card_that_just_holds(pool, settings):
+    inputs = pool._inputs_with(pool.plan(pool.store.get(MODEL), None), settings)
+    free_mb = tuning.needed_mb(inputs, CONTEXT) + inputs.overhead_mb + MARGIN_FLOOR_MB
+    return GpuMemory(total_mb=12288, used_mb=12288 - free_mb)
+
+
+@pytest.mark.parametrize("larger", [{"kv_cache_type": "f16"}, {"batch": 2048, "ubatch": 2048},
+                                    {"gpu_layers": "all", "cpu_moe_layers": 4, "fit": False}])
+def test_a_winner_that_would_move_a_model_off_the_card_is_left_out_and_the_log_says_why(tmp_path, caplog, larger):
+    pool, launcher = make_pool(tmp_path)
+    save_winner(pool, {**larger, "spec_type": "ngram-mod"})
+    card = card_that_just_holds(pool, {})
+    pool.memories = lambda: [card]
+    runner = load_once(pool)
+    assert [value_of(launcher.commands[0], flag) for flag in ("-ctk", "-ub", "-ncmoe", "--fit")] == ["q8_0", "512", None, None]
+    assert runner.plan.tuned.settings == {"spec_type": "ngram-mod"} and tuning.LEAVES_THE_CARDS in caplog.text
+    pool.shutdown()
+
+
+def test_a_winner_is_left_out_when_the_free_ram_it_would_need_is_unknown(tmp_path):
     pool, launcher = make_pool(tmp_path)
     save_winner(pool, {"kv_cache_type": "f16", "spec_type": "ngram-mod"})
     pool.ram = lambda: None
@@ -410,6 +428,25 @@ def test_a_winner_that_no_longer_fits_in_the_free_memory_is_left_out(tmp_path):
     runner = load_once(pool)
     assert value_of(launcher.commands[0], "-ctk") == "q8_0" and runner.plan.tuned.settings == {"spec_type": "ngram-mod"}
     pool.shutdown()
+
+
+def test_a_winner_that_still_fits_on_the_card_is_used(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    save_winner(pool, {"kv_cache_type": "f16"})
+    card = card_that_just_holds(pool, {"kv_cache_type": "f16"})
+    pool.memories = lambda: [card]
+    load_once(pool)
+    assert value_of(launcher.commands[0], "-ctk") == "f16"
+    pool.shutdown()
+
+
+def test_a_value_that_would_move_the_model_off_the_card_is_not_tried(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    card = card_that_just_holds(pool, {})
+    pool.memories = lambda: [card]
+    result = tuned(pool)
+    assert why_skipped(result, "cache_type") == [tuning.LEAVES_THE_CARDS]
+    assert not any(value_of(command, "-ctk") == "f16" for command in launcher.commands)
 
 
 def test_a_split_that_no_longer_fits_keeps_more_layers_in_ram(tmp_path):

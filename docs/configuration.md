@@ -299,6 +299,7 @@ real chats can be smaller or larger than measured.
 - A value that would need more memory than is free, after the margin of the [automatic context
   size](#automatic-context-size), is not tried. A model whose current settings need more than is free is refused, and so
   is one that needs RAM on a system whose free RAM cannot be read (Windows and macOS).
+- When the current settings fit on the cards, a value that would move a part of the model to RAM is not tried.
 - When a value fails, the remaining values of that setting are left out.
 - It is refused while a model is answering or loading, and stops, saving nothing, as soon as a request needs the engine.
 - Embedding models, models spread over RPC workers, contexts under 2,048 tokens per slot and runtimes this engine does
@@ -315,7 +316,8 @@ request's options, the runtime's own environment variables for the layers and th
 names `kv_cache_type`, so take that line out to have it tuned.
 
 The context size is chosen as before. When less memory is free than during the tuning, more expert layers stay in RAM, or
-the settings that take memory are left out of that launch. A winner that does not load is left out and the model is
+the settings that take memory are left out of that launch. They are also left out when the model fits on the cards
+without them and would partly run from RAM with them. The engine log says why. A winner that does not load is left out and the model is
 loaded again without it. To forget all winners, remove `tuning.json` with the engine stopped.
 
 `/api/status` lists the winners under `tuning`; `/api/ps` shows `tuned` for each loaded model: the `settings` in use

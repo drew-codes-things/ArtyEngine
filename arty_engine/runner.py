@@ -1045,17 +1045,21 @@ class RunnerPool:
 
     def _shortage(self, plan: LaunchPlan, settings: dict) -> str:
         inputs = self._inputs_with(plan, settings)
-        if inputs is None:
+        untuned = self._inputs_with(plan, {}) if settings else inputs
+        if inputs is None or untuned is None:
             return tuning.UNREADABLE_MEMORY
+        in_ram_mb = 0
         if "cpu_moe_layers" in settings:
             experts = tuning.expert_layers(plan.model.gguf, inputs.expert_mb)
+            in_ram_mb = experts.in_ram_mb(settings["cpu_moe_layers"])
             fits = tuning.split_fits(inputs, plan.ctx, experts, settings["cpu_moe_layers"])
         else:
             may_use_ram = is_laid_out_on_the_cpu(plan) or not lays_out_by_hand(plan.settings, plan.load_options)
             fits = tuning.fits_free_memory(inputs, plan.ctx, may_use_ram)
-        if fits:
-            return ""
-        return tuning.UNREADABLE_RAM if inputs.reading.ram_free_mb is None else tuning.NO_MEMORY
+        if not fits:
+            return tuning.UNREADABLE_RAM if inputs.reading.ram_free_mb is None else tuning.NO_MEMORY
+        stays_on_cards = not in_ram_mb and tuning.fits_wholly_on_cards(inputs, plan.ctx)
+        return tuning.LEAVES_THE_CARDS if tuning.fits_wholly_on_cards(untuned, plan.ctx) and not stays_on_cards else ""
 
     def _try_settings(self, plan: LaunchPlan, settings: dict, deadline: float) -> Speeds:
         plan = replace(plan, tuned=TunedChoice("a value being tried", settings), ready_by=deadline)
@@ -1151,18 +1155,17 @@ class RunnerPool:
     def _within_free_memory(self, plan: LaunchPlan, settings: dict) -> dict:
         if not MEMORY_KEYS & set(settings):
             return settings
-        inputs = self._inputs_with(plan, settings)
-        without_memory_settings = {key: value for key, value in settings.items() if key not in MEMORY_KEYS}
-        if inputs is None:
-            return without_memory_settings
-        if "cpu_moe_layers" in settings:
+        inputs, untuned = self._inputs_with(plan, settings), self._inputs_with(plan, {})
+        if inputs and "cpu_moe_layers" in settings:
             fewest = tuning.fewest_layers_in_ram(inputs, plan.ctx, tuning.expert_layers(plan.model.gguf, inputs.expert_mb))
-            if fewest is None:
-                return without_memory_settings
-            settings = {**settings, "cpu_moe_layers": max(settings["cpu_moe_layers"], fewest)}
-        elif tuning.needed_mb(inputs, plan.ctx) <= tuning.needed_mb(self._inputs_with(plan, {}), plan.ctx):
+            settings = {**settings, "cpu_moe_layers": max(settings["cpu_moe_layers"], fewest or 0)}
+        elif inputs and untuned and tuning.needed_mb(inputs, plan.ctx) <= tuning.needed_mb(untuned, plan.ctx):
             return settings
-        return without_memory_settings if self._shortage(plan, settings) else settings
+        shortage = self._shortage(plan, settings)
+        if not shortage:
+            return settings
+        log.warning("%s loads without the memory settings of its saved tuning: %s", plan.model.name, shortage)
+        return {key: value for key, value in settings.items() if key not in MEMORY_KEYS}
 
     def _load_facts(self, plan: LaunchPlan) -> loadmode.Facts | None:
         return loadmode.read_facts(plan.weight_files, self.disks, self.ram(), self.lock_limit(),

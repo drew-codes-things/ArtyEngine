@@ -39,11 +39,12 @@ CHOICE_FAILED = "reading the saved tuning failed, so it is not used; the engine 
 WINNER_USED = "the fastest settings in the saved tuning of this model on this machine"
 NOTHING_FASTER = f"no value tried was at least {round((1 - WORTHWHILE_GAIN) * 100)}% faster than the current settings"
 WINNER_SET_BY_HAND = "every tuned setting is set by hand"
-WINNER_LEFT_OUT = "it would need more memory than is free now"
+WINNER_LEFT_OUT = "it does not fit now where the settings without a tuning fit; the engine log has the details"
 WINNER_DID_NOT_LOAD = "the saved tuning did not load, so the model runs without it; the engine log has the details"
 BY_HAND = "it is set by hand"
 UNREADABLE_MEMORY = "the free memory could not be read"
 NO_MEMORY = "it needs more memory than is free"
+LEAVES_THE_CARDS = "the model fits on the cards without it, and with it a part would run from RAM"
 UNREADABLE_RAM = "it does not fit on the cards alone, and the free RAM could not be read"
 EARLIER_FAILURE = "an earlier value of this setting failed"
 OUT_OF_TIME = "the total time was used up"
@@ -250,14 +251,21 @@ def needed_mb(inputs: SizingInputs, ctx: int) -> int:
     return whole_weights_mb(inputs) + cache_and_buffers_mb(ctx, inputs)
 
 
+def cards_usable_mb(inputs: SizingInputs) -> int:
+    return gpu_usable_mb(inputs.reading, inputs.overhead_mb, inputs.fixed_mb)
+
+
+def fits_wholly_on_cards(inputs: SizingInputs, ctx: int) -> bool:
+    return not inputs.cpu_only and inputs.weights_mb + cache_and_buffers_mb(ctx, inputs) <= cards_usable_mb(inputs)
+
+
 def fits_free_memory(inputs: SizingInputs, ctx: int, may_use_ram: bool) -> bool:
     ram = free_ram_mb(inputs)
     if inputs.cpu_only:
         return needed_mb(inputs, ctx) + inputs.overhead_mb <= ram
-    cards = gpu_usable_mb(inputs.reading, inputs.overhead_mb, inputs.fixed_mb)
-    if inputs.weights_mb + cache_and_buffers_mb(ctx, inputs) <= cards:
+    if fits_wholly_on_cards(inputs, ctx):
         return True
-    return may_use_ram and needed_mb(inputs, ctx) <= cards + ram
+    return may_use_ram and needed_mb(inputs, ctx) <= cards_usable_mb(inputs) + ram
 
 
 def free_ram_mb(inputs: SizingInputs) -> int:
@@ -266,8 +274,8 @@ def free_ram_mb(inputs: SizingInputs) -> int:
 
 def split_fits(inputs: SizingInputs, ctx: int, experts: ExpertLayers, first_layers: int) -> bool:
     in_ram = experts.in_ram_mb(first_layers)
-    cards = gpu_usable_mb(inputs.reading, inputs.overhead_mb, inputs.fixed_mb)
-    return in_ram <= free_ram_mb(inputs) and inputs.weights_mb + cache_and_buffers_mb(ctx, inputs) - in_ram <= cards
+    return (in_ram <= free_ram_mb(inputs)
+            and inputs.weights_mb + cache_and_buffers_mb(ctx, inputs) - in_ram <= cards_usable_mb(inputs))
 
 
 def fewest_layers_in_ram(inputs: SizingInputs, ctx: int, experts: ExpertLayers) -> int | None:
