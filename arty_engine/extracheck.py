@@ -1,9 +1,10 @@
 import re
 from dataclasses import dataclass, replace
 
-from .extracatalogue import (C_LIBRARY, CARD, DISK, DRIVER, MEMORY, MEMORY_TOGETHER, PROCESSOR, SYSTEM, VIDEO_MEMORY, ExtraRuntime)
+from .extracatalogue import (C_LIBRARY, CARD, DISK, DRIVER, MEMORY, MEMORY_TOGETHER, PROCESSOR, SYSTEM, VIDEO_MEMORY, WINDOWS_VERSION,
+                             ExtraRuntime)
 from .extrafacts import CardFacts, MachineFacts
-from .hardware import AMD, NVIDIA
+from .hardware import AMD, INTEL, NVIDIA
 from .processor import LINUX, MAC, WINDOWS
 
 MET, NOT_MET, NOT_SURE = "met", "not met", "not sure"
@@ -100,6 +101,8 @@ def is_wanted_card(option: dict, card: CardFacts) -> bool | None:
         return False
     if card.vendor == AMD:
         return card.target in option["targets"] if card.target else None
+    if card.vendor == INTEL:
+        return None
     compute = version_of(card.compute)
     if compute is None:
         return None
@@ -176,9 +179,19 @@ def check_c_library(requirement: dict, facts: MachineFacts) -> tuple:
     return needs, facts.c_library, found >= version_of(requirement["minimum"])
 
 
+def check_windows_version(requirement: dict, facts: MachineFacts) -> tuple:
+    needs = f"{requirement['words']} or newer on Windows"
+    if facts.system and facts.system != WINDOWS:
+        return needs, f"{SYSTEM_NAMES[facts.system]}, which needs none", True
+    found = version_of(facts.windows_version)
+    if found is None:
+        return needs, f"the Windows version {UNREAD}", None
+    return needs, f"version {facts.windows_version}", found >= version_of(requirement["minimum"])
+
+
 CHECKS = {SYSTEM: check_system, PROCESSOR: check_processor, CARD: check_card, VIDEO_MEMORY: check_video_memory,
           DRIVER: check_driver, MEMORY: check_memory, MEMORY_TOGETHER: check_memory_together, DISK: check_disk,
-          C_LIBRARY: check_c_library}
+          C_LIBRARY: check_c_library, WINDOWS_VERSION: check_windows_version}
 
 
 def with_the_suitable_cards(entry: ExtraRuntime, facts: MachineFacts) -> MachineFacts:
@@ -192,6 +205,8 @@ def check(entry: ExtraRuntime, facts: MachineFacts) -> list[Line]:
     lines = []
     for requirement in entry.requirements:
         needs, has, is_met = CHECKS[requirement["kind"]](requirement, suitable)
+        if requirement.get("note"):
+            needs = f"{needs} ({requirement['note']})"
         lines.append(Line(requirement["kind"], needs, has, status_of(is_met), requirement["source"], requirement["read_on"]))
     return lines
 

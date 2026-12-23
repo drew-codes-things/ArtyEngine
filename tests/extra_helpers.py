@@ -9,7 +9,9 @@ from arty_engine.extrafacts import CardFacts, MachineFacts
 
 PROJECT = "https://example.org/some/engine"
 SERVER = "bin/extra-server"
-LAUNCH = {"binary": SERVER, "arguments": ["serve", "--model", "{model}", "--port", "{port}", "--api-key-file", "{key_file}"]}
+EVERYWHERE = {"linux": SERVER, "windows": SERVER, "macos": SERVER}
+LAUNCH = {"binaries": EVERYWHERE,
+          "arguments": ["serve", "--model", "{model}", "--port", "{port}", "--api-key-file", "{key_file}"]}
 READ = {"source": f"{PROJECT}/README.md", "read_on": "2026-12-23"}
 NEW_CARD = CardFacts("New Card", "NVIDIA", 16303, "12.0")
 OLDER_CARD = CardFacts("Older Card", "NVIDIA", 12282, "8.6")

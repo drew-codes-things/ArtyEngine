@@ -19,7 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
 from functools import cached_property, partial
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from . import advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
@@ -947,13 +947,14 @@ def make_handler(engine: Engine):
             self._end_stream()
 
         def extra_runtimes(self):
-            self._send_json(200, engine.pool.extras.listing())
+            named = parse_qs(urlsplit(self.path).query).get("model")
+            self._send_json(200, engine.pool.extras.listing(model=engine.model(named[0]) if named else None))
 
         def change_extra_runtimes(self):
             if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
                 raise ApiError(403, "extra runtimes are only changed by a request from the engine's own machine")
             request, extras = self._body(), engine.pool.extras
-            changes = {"check": lambda: extras.listing(again=True),
+            changes = {"check": lambda: extras.listing(again=True, model=engine.model(request["model"]) if request.get("model") else None),
                        "install": lambda: extras.install(request.get("id"), request.get("agreed")),
                        "use": lambda: extras.use(request.get("id"), engine.runnable_model(request.get("model"))),
                        "normal": lambda: extras.use_normal(engine.model(request.get("model")), engine.resolved_name)}

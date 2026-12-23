@@ -41,6 +41,7 @@ class MachineFacts:
     memory_is_limited: bool = False
     disk_free_mb: int | None = None
     c_library: str = ""
+    windows_version: str = ""
     read_at: float = 0.0
 
     @property
@@ -104,6 +105,7 @@ def read_facts(folder: Path, machine: Machine | None = None) -> MachineFacts:
                         instructions=dict(read_processor().instruction_sets), cards=read_cards(machine, system, rows),
                         driver=rows[0][2] if rows else "", memory_mb=memory_mb, memory_is_limited=memory_is_limited,
                         disk_free_mb=free_disk_mb(folder), c_library=glibc_version() if system == LINUX else "",
+                        windows_version=platform.version() if system == WINDOWS else "",
                         read_at=time.time())
 
 

@@ -19,6 +19,7 @@ GPU_BACKENDS = (AUTO_BACKEND, *RUNTIME_BACKENDS)
 RUNTIME_SETTINGS = ("runner_binary", "library_path")
 DEFAULT_RUNTIME_NAME = "default"
 RELEASE_FOLDER_DEPTH = 2
+EXTRA_RUNTIME_ID = re.compile(r"extra-\d+")
 
 
 @dataclass
@@ -115,6 +116,7 @@ class Config:
     drain_seconds: int = 0
     api_keys: dict = field(default_factory=dict)
     extra_runtimes: bool = False
+    extra_runtime_paths: dict = field(default_factory=dict)
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
@@ -145,6 +147,7 @@ class Config:
             raise ValueError("vulkan_for_old_cards must be true or false")
         if not isinstance(self.extra_runtimes, bool):
             raise ValueError("extra_runtimes must be true or false")
+        check_extra_runtime_paths(self.extra_runtime_paths)
         if not isinstance(self.thinking_leakers, list) or not all(isinstance(name, str) for name in self.thinking_leakers):
             raise ValueError("thinking_leakers must be a list of model names")
 
@@ -287,6 +290,12 @@ def check_runtime_settings(label: str, settings) -> None:
     folders = settings.get("library_path", [])
     if not isinstance(folders, list) or not all(isinstance(folder, str) for folder in folders):
         raise ValueError(f"{label}.library_path must be a list of folders")
+
+
+def check_extra_runtime_paths(paths) -> None:
+    if not isinstance(paths, dict) or not all(EXTRA_RUNTIME_ID.fullmatch(name) and isinstance(path, str) and Path(path).is_absolute()
+                                              for name, path in paths.items()):
+        raise ValueError("extra_runtime_paths must be an object of extra runtime id, such as extra-1, to the absolute path of its program")
 
 
 def check_named_runtimes(runtimes, runtime_folder: Path, default_server: Path) -> None:

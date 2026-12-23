@@ -6,7 +6,7 @@
       "licence": "MIT",
       "licence_notice": "Basalt is distributed under the MIT License by its own project. It is not part of ArtyEngine.",
       "official_project": "https://github.com/jesdga95/basalt",
-      "version": "0.10.0",
+      "version": "0.11.0",
       "summary": "for NVIDIA cards of the RTX 50 series; reads only model files made for it",
       "not_stated": ["video memory", "memory", "disk"],
       "requirements": [
@@ -21,9 +21,18 @@
          "broken": {"linux": {"from": "615", "fixed_in": "615.71.09"}},
          "source": "https://github.com/jesdga95/basalt/blob/main/docs/platforms.md", "read_on": "2026-12-23"},
         {"kind": "c_library", "minimum": "2.38",
+         "source": "https://github.com/jesdga95/basalt/blob/main/docs/install.md", "read_on": "2026-12-23"},
+        {"kind": "windows_version", "minimum": "10.0.18362", "words": "Windows 10 version 1903",
          "source": "https://github.com/jesdga95/basalt/blob/main/docs/install.md", "read_on": "2026-12-23"}
       ],
-      "packages": []
+      "packages": [],
+      "reads": ["basalt"],
+      "launch": {
+        "binaries": {"linux": "bin/basalt", "windows": "bin/basalt.exe"},
+        "arguments": ["serve", "--config", "{settings_file}", "--host", "127.0.0.1", "--port", "{port}",
+                      "--max-context", "{context}", "--api-key", "{key}"],
+        "settings": {"model": "{model}", "max-context": "{context}", "server": {"port": "{port}"}}
+      }
     },
     {
       "id": "extra-2",
@@ -31,17 +40,21 @@
       "licence": "MIT",
       "licence_notice": "Strata is distributed under the MIT License by its own project. It is not part of ArtyEngine.",
       "official_project": "https://github.com/Niko1221/Strata",
-      "version": "0.2.36",
+      "version": "0.2.41",
       "summary": "for models too big for the card, spread over the card, the memory and the disk",
       "not_stated": [],
       "requirements": [
         {"kind": "system", "any_of": ["linux", "windows"],
+         "note": "its project also names Apple Silicon with macOS 15 or newer, which this engine does not check",
          "source": "https://github.com/Niko1221/Strata/blob/main/README.md", "read_on": "2026-12-23"},
         {"kind": "processor", "any_of": [{"architecture": "x86_64", "instructions": "avx2"}],
          "source": "https://github.com/Niko1221/Strata/blob/v0.1.41/docs/DETAILS.md", "read_on": "2026-12-23"},
-        {"kind": "card", "words": "an NVIDIA card of the RTX 20 series or newer, or an AMD RX 6800 or newer",
-         "any_of": [{"vendor": "NVIDIA", "compute_from": "7.5"},
-                    {"vendor": "AMD", "targets": ["gfx1030", "gfx1100", "gfx1101", "gfx1200", "gfx1201"]}],
+        {"kind": "card", "words": "an NVIDIA card from the GTX 10 to the RTX 50 series or a V100, an AMD card from RDNA2 to RDNA4 or Strix Halo, or an Intel Arc",
+         "note": "its pages disagree about Intel Arc on Windows",
+         "any_of": [{"vendor": "NVIDIA", "compute_from": "6.1", "compute_to": "12.0"},
+                    {"vendor": "AMD", "targets": ["gfx1030", "gfx1031", "gfx1032", "gfx1100", "gfx1101", "gfx1102", "gfx1151",
+                                                  "gfx1200", "gfx1201"]},
+                    {"vendor": "Intel"}],
          "source": "https://github.com/Niko1221/Strata/blob/main/README.md", "read_on": "2026-12-23"},
         {"kind": "video_memory", "minimum_gb": 12,
          "source": "https://github.com/Niko1221/Strata/blob/main/README.md", "read_on": "2026-12-23"},
@@ -54,9 +67,15 @@
       ],
       "packages": [
         {"platform": "linux-x86_64",
-         "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.36/strata-nemochonk-0.1.87-linux-x86_64-cuda-cuda12.tar.gz",
-         "size_bytes": 807573234, "sha256": ""}
-      ]
+         "url": "https://github.com/Niko1221/Strata/releases/download/v0.2.41/strata-engine-0.1.93-linux-x86_64-cuda-cuda13.tar.gz",
+         "size_bytes": "needs pinning", "sha256": "needs pinning"}
+      ],
+      "reads": ["gguf", "strata"],
+      "launch": {
+        "binaries": {"linux": "strata", "windows": "strata.exe"},
+        "arguments": ["launch", "--model-path", "{model}", "--context", "{context_k}", "--port", "{port}",
+                      "--api-key", "{key}", "--access", "local", "--no-tui"]
+      }
     },
     {
       "id": "extra-3",
@@ -64,7 +83,7 @@
       "licence": "MIT",
       "licence_notice": "PolyStrata is distributed under the MIT License by its own project. It is not part of ArtyEngine.",
       "official_project": "https://github.com/simplexai-labs/PolyStrata",
-      "version": "0.2.20-poly.16",
+      "version": "0.2.20-poly.17",
       "summary": "a second engine beside the one of extra-2, for more kinds of models",
       "not_stated": [],
       "requirements": [
@@ -72,12 +91,15 @@
          "source": "https://github.com/simplexai-labs/PolyStrata/blob/main/README.md", "read_on": "2026-12-23"},
         {"kind": "processor", "any_of": [{"architecture": "x86_64", "instructions": "avx2"}],
          "source": "https://github.com/simplexai-labs/PolyStrata/blob/main/README.md", "read_on": "2026-12-23"},
-        {"kind": "card", "words": "an NVIDIA card of the RTX 20 series or newer",
-         "any_of": [{"vendor": "NVIDIA", "compute_from": "7.5"}],
+        {"kind": "card", "words": "an NVIDIA card of the RTX 20 series or newer, or an AMD RX 6800 or newer",
+         "note": "which AMD card will do depends on the model",
+         "any_of": [{"vendor": "NVIDIA", "compute_from": "7.5"},
+                    {"vendor": "AMD", "targets": ["gfx1030", "gfx1100", "gfx1101", "gfx1200", "gfx1201"]}],
          "source": "https://github.com/simplexai-labs/PolyStrata/blob/main/docs/INSTALL.md", "read_on": "2026-12-23"},
-        {"kind": "video_memory", "minimum_gb": 12,
+        {"kind": "video_memory", "minimum_gb": 8,
          "source": "https://github.com/simplexai-labs/PolyStrata/blob/main/docs/INSTALL.md", "read_on": "2026-12-23"},
         {"kind": "driver", "minimum": {"linux": "580", "windows": "580"},
+         "note": "its experimental CUDA 12 build takes 525 on Linux or 528 on Windows",
          "source": "https://github.com/simplexai-labs/PolyStrata/blob/main/docs/INSTALL.md", "read_on": "2026-12-23"},
         {"kind": "memory", "minimum_gb": 32,
          "source": "https://github.com/simplexai-labs/PolyStrata/blob/main/README.md", "read_on": "2026-12-23"},
@@ -87,13 +109,15 @@
          "source": "https://github.com/simplexai-labs/PolyStrata/blob/main/docs/INSTALL.md", "read_on": "2026-12-23"}
       ],
       "packages": [
-        {"platform": "linux-x86_64",
-         "url": "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.16/strata-poly-linux-x64-cuda13-5b8b827ef8390f97.tar.gz",
-         "size_bytes": 152430133, "sha256": "bbf278341a361c2d1399981ae3252365093c50b4821887df05f1066b27eb4404"},
-        {"platform": "windows-x86_64",
-         "url": "https://github.com/simplexai-labs/PolyStrata/releases/download/v0.2.20-poly.16/strata-poly-windows-x64-5b8b827ef8390f97.zip",
-         "size_bytes": 121854879, "sha256": "0c88edbc21f0799761a8595c37563d5f97d3b65fa5aa2673dd0377ed8925df5e"}
-      ]
+        {"platform": "linux-x86_64", "url": "needs pinning", "size_bytes": "needs pinning", "sha256": "needs pinning"},
+        {"platform": "windows-x86_64", "url": "needs pinning", "size_bytes": "needs pinning", "sha256": "needs pinning"}
+      ],
+      "launch": {
+        "binaries": {"linux": "terminal/.venv/bin/python", "windows": "terminal/.venv/Scripts/python.exe"},
+        "script": "terminal/serve/server.py",
+        "arguments": ["{script}", "--config", "{settings_file}"],
+        "settings": {"model": "{model}", "context": "{context}", "host": "127.0.0.1", "port": "{port}", "api_key": "{key}"}
+      }
     },
     {
       "id": "extra-4",
@@ -101,7 +125,7 @@
       "licence": "Apache-2.0",
       "licence_notice": "KTransformers is distributed under the Apache License 2.0 by its own project. It is not part of ArtyEngine.",
       "official_project": "https://github.com/kvcache-ai/ktransformers",
-      "version": "0.7.0.post4",
+      "version": "0.7.3",
       "summary": "for big models that run partly on the processor; a graphics card is optional",
       "not_stated": ["video memory", "memory", "disk"],
       "requirements": [
@@ -112,7 +136,8 @@
         {"kind": "c_library", "minimum": "2.35",
          "source": "https://github.com/kvcache-ai/ktransformers/releases", "read_on": "2026-12-23"}
       ],
-      "packages": []
+      "packages": [],
+      "by_hand": "set up by hand: it is a Python package that needs the model's folder and converted weights; its project says how"
     }
   ]
 }

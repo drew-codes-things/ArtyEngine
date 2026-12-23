@@ -24,12 +24,12 @@ from . import gpu, loadmode, rpc, tuning
 from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING,
                       PLACEMENT_GPU_AND_RAM, UNKNOWN_CACHE_TYPE_BYTES, AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB,
                       choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
-from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, line_to_log, scrub, start_scrubbed_log
+from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, hide, line_to_log, scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .config import (DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, configured_for,
                      depth_below)
 from .durations import FOREVER, parse_keep_alive
-from .extras import ExtraRuntimes
+from .extras import KEY_ENDING, ExtraRuntimes
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
 from .guessahead import Guess, GuessAhead
@@ -39,6 +39,7 @@ from .model_settings import (AUTO_PARALLEL, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_
                              PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, CardShare, card_shares,
                              layout_arguments, layout_for, run_arguments, run_settings, sizing_slots, split_layout)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
+from .processgroup import ProcessGroup
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
 from .store import Model, ModelNotFound, ModelStore, parse_name
@@ -59,6 +60,10 @@ RANK_POOLING = 4
 SLOTS_FOLDER = "slots"
 GUESS_FILE = "guess_ahead.json"
 KEYS_FOLDER = "keys"
+HEALTH_ROUTE, MODELS_ROUTE, CHAT_ROUTE = "/health", "/v1/models", "/v1/chat/completions"
+ANOTHER_OWN_ADDRESS = "127.0.0.2"
+OPEN_PORT_TIMEOUT_SECONDS = 1
+KEY_REFUSED = (401, 403)
 KEY_BYTES = 32
 PRIVATE_FILE_MODE = 0o600
 PRIVATE_FOLDER_MODE = 0o700
@@ -370,6 +375,7 @@ class Runner:
     prompt_launch: str = ""
     prompt_work: PromptWork | None = None
     slots: int = 1
+    ready_route: str = HEALTH_ROUTE
 
     @property
     def name(self) -> str:
@@ -531,6 +537,7 @@ class RunnerPool:
         warn_about_context_settings(config, store)
         warn_about_unknown_names({parse_name(config.main_model).display} if config.main_model else set(), store, "main_model")
         self.launcher = launcher
+        self.extra_launcher = ProcessGroup if launcher is subprocess.Popen else launcher
         self.memory = memory or partial(gpu.card_memory, self.backend.memory_backend)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.memory_backend))
         self.cards = cards or partial(gpu.listed_cards, self.backend.memory_backend)
@@ -995,7 +1002,8 @@ class RunnerPool:
         with self.state:
             self.loading[id(runner)] = runner
         try:
-            answer = json.loads(ask_runner(runner, "/v1/chat/completions", body, FIRST_ANSWER_TIMEOUT_SECONDS))
+            check_it_is_closed_to_others(runner, body)
+            answer = json.loads(ask_runner(runner, CHAT_ROUTE, body, FIRST_ANSWER_TIMEOUT_SECONDS))
             if not isinstance(answer, dict) or not answer.get("choices"):
                 raise ValueError("its answer holds no reply")
             self._check_abandoned(runner)
@@ -2130,24 +2138,27 @@ class RunnerPool:
         started = time.monotonic()
         on_workers = f", with rpc workers {', '.join(worker.label for worker in plan.workers)}" if plan.workers else ""
         api_key = secrets.token_urlsafe(KEY_BYTES)
-        key_file = self._write_key_file(plan.model.name, api_key)
-        if self.extras.is_extra(plan.runtime_name):
-            arguments = self.extras.arguments(plan, port, key_file)
+        is_extra = self.extras.is_extra(plan.runtime_name)
+        private_file = self.extras.private_file(plan, port, api_key) if is_extra else (api_key, KEY_ENDING)
+        key_file = self._write_private_file(plan.model.name, *private_file)
+        if is_extra:
+            arguments = self.extras.arguments(plan, port, api_key, key_file)
         else:
             arguments = build_arguments(self.config, plan, port, key_file)
-        log.info("loading %s (ctx %d, ~%d MiB here%s): %s", plan.model.name, plan.ctx, estimate, on_workers, " ".join(arguments[1:]))
+        log.info("loading %s (ctx %d, ~%d MiB here%s): %s", plan.model.name, plan.ctx, estimate, on_workers,
+                 hide(" ".join(arguments[1:]), api_key))
         runner = None
         try:
             cards_at_launch = self._cards_to_split_over(plan)
-            process = self.launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
-                                    start_new_session=True)
+            launcher = self.extra_launcher if is_extra else self.launcher
+            process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
                             api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan),
-                            cards_at_launch=cards_at_launch)
+                            cards_at_launch=cards_at_launch, ready_route=MODELS_ROUTE if is_extra else HEALTH_ROUTE)
             with self.state:
                 self.loading[id(runner)] = runner
             try:
-                runner.log_thread = start_scrubbed_log(process, log_path)
+                runner.log_thread = start_scrubbed_log(process, log_path, api_key)
                 self._wait_until_ready(runner, log_path)
                 self._finish_loading(runner, started, log_path, log_offset)
                 runner.prompt_launch = self._prompt_launch(plan)
@@ -2213,14 +2224,14 @@ class RunnerPool:
             if path.is_file():
                 path.unlink(missing_ok=True)
 
-    def _write_key_file(self, name: str, api_key: str) -> Path:
+    def _write_private_file(self, name: str, text: str, ending: str) -> Path:
         folder = self.state_dir / KEYS_FOLDER
         folder.mkdir(parents=True, exist_ok=True)
         folder.chmod(PRIVATE_FOLDER_MODE)
-        path = folder / f"{safe_file_name(name)}.{secrets.token_hex(4)}.key"
+        path = folder / f"{safe_file_name(name)}.{secrets.token_hex(4)}.{ending}"
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, PRIVATE_FILE_MODE)
         with os.fdopen(descriptor, "w") as output:
-            output.write(api_key + "\n")
+            output.write(text + "\n")
         return path
 
     def _attached_addresses(self) -> set[str]:
@@ -2253,7 +2264,7 @@ class RunnerPool:
     @staticmethod
     def answers(runner: Runner) -> bool:
         try:
-            request = urllib.request.Request(f"{runner.base_url}/health", headers=runner.headers)
+            request = urllib.request.Request(f"{runner.base_url}{runner.ready_route}", headers=runner.headers)
             with urllib.request.urlopen(request, timeout=HEALTH_TIMEOUT_SECONDS) as response:
                 return response.status == 200
         except (urllib.error.URLError, OSError):
@@ -2401,6 +2412,20 @@ def ask_for_a_first_answer(runner: Runner) -> None:
     else:
         path, body = "/completion", {"prompt": "hello", "n_predict": 1}
     ask_runner(runner, path, body, FIRST_ANSWER_TIMEOUT_SECONDS)
+
+
+def check_it_is_closed_to_others(runner: Runner, body: dict) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(OPEN_PORT_TIMEOUT_SECONDS)
+        if probe.connect_ex((ANOTHER_OWN_ADDRESS, runner.port)) == 0:
+            raise ValueError("it can be reached from outside this machine")
+    try:
+        ask_runner(replace(runner, api_key=""), CHAT_ROUTE, body, FIRST_ANSWER_TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as error:
+        if error.code in KEY_REFUSED:
+            return
+        raise
+    raise ValueError("it answers without its key")
 
 
 def ask_runner(runner: Runner, path: str, body: dict, timeout: float) -> bytes:

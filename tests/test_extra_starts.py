@@ -1,0 +1,231 @@
+import json
+import logging
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+import stand_in_runtime
+from arty_engine import runner, store
+from arty_engine import extras as extras_module
+from arty_engine.config import Config
+from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
+from arty_engine.extracheck import check
+from arty_engine.extrafacts import CardFacts
+from arty_engine.extras import ExtraError, ExtraRuntimes
+from arty_engine.gpu import GpuMemory
+from arty_engine.processgroup import ProcessGroup
+from arty_engine.runner import FOREVER, RunnerPool
+from arty_engine.scrub import HIDDEN
+from arty_engine.store import ModelStore
+from engine_harness import RunningEngine, error_of, http_json
+from extra_helpers import LAUNCH, SERVER, Served, entry_of, machine, needs, package_of
+from fake_runner import FakeLauncher
+from fake_store import build_store
+from stand_in_runtime import is_gone, is_listening
+
+MODEL, CONTEXT = "qwen3:14b", 5000
+STARTABLE = ["extra-1", "extra-2", "extra-3"]
+BY_HAND = "extra-4"
+
+
+@pytest.fixture(autouse=True)
+def folders_need_no_sync(monkeypatch):
+    monkeypatch.setattr(store, "sync_folder", lambda folder: None)
+
+
+def place_program(folder: Path, runtime_id: str) -> Path:
+    launch = read_catalogue()[runtime_id].launch
+    for name in filter(None, (launch.binary, launch.script)):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text("#!/bin/sh\n")
+        (folder / name).chmod(0o755)
+    return folder / (launch.script or launch.binary)
+
+
+def extras_with(tmp_path, runtime_id: str, **changes) -> ExtraRuntimes:
+    config = Config(runner_binary=str(tmp_path / "runtime" / "server"), state_dir=str(tmp_path / "state"), extra_runtimes=True,
+                    **{"extra_runtime_paths": {runtime_id: str(place_program(tmp_path / "own", runtime_id))}, **changes})
+    return ExtraRuntimes(config, reader=lambda folder: machine(), marks=tuple, opener=Served(b""))
+
+
+class StandIn:
+    def __init__(self, tmp_path, monkeypatch, runtime_id: str, fault: str = "", **changes):
+        monkeypatch.setattr(extras_module, "program_problem", lambda path: "")
+        monkeypatch.setattr(extras_module, "folder_problem", lambda folder: "")
+        self.record, self.tmp_path = tmp_path / "record.json", tmp_path
+        build_store(tmp_path / "other")
+        config = Config(store=str(tmp_path / "own-store"), model_roots=[str(tmp_path / "other")], load_overhead_mb=100,
+                        state_dir=str(tmp_path / "state"), **changes)
+        models = ModelStore(config.roots)
+        self.normal = FakeLauncher()
+        self.pool = RunnerPool(config, models, launcher=self.normal, memory=lambda: GpuMemory(total_mb=12288, used_mb=0))
+        self.pool.extras = extras_with(tmp_path, runtime_id)
+
+        def launch(arguments, env, **options):
+            settings = {stand_in_runtime.RECORD: str(self.record), stand_in_runtime.FAULT: fault}
+            return ProcessGroup([sys.executable, stand_in_runtime.__file__, *arguments], env={**env, **settings}, **options)
+        self.pool.extra_launcher = launch
+        found = models.get(MODEL)
+        path = tmp_path / f"model.{self.pool.extras.catalogue[runtime_id].reads[0]}"
+        path.write_bytes(found.model_path.read_bytes())
+        self.model = replace(found, model_path=path)
+        self.pool.extras.use(runtime_id, self.model)
+
+    def load(self):
+        loaded, _ = self.pool.acquire(self.model, CONTEXT)
+        self.pool.release(loaded, FOREVER)
+        return loaded
+
+    @property
+    def start(self) -> dict:
+        return json.loads(self.record.read_text())
+
+    @property
+    def why_it_went_back(self) -> str:
+        return self.pool.extras.choices[MODEL]["went_back"]
+
+
+@pytest.mark.parametrize("runtime_id", STARTABLE)
+def test_each_recipe_starts_its_program_here_only_with_a_fresh_key_and_ends_all_of_it(tmp_path, monkeypatch, caplog, runtime_id):
+    stand_in = StandIn(tmp_path, monkeypatch, runtime_id)
+    with caplog.at_level(logging.INFO):
+        loaded = stand_in.load()
+    start, keys = stand_in.start, tmp_path / "state" / "keys"
+    assert loaded.plan.runtime_name == runtime_id and stand_in.normal.launched == [] and stand_in.why_it_went_back == ""
+    assert start["model"] == str(stand_in.model.model_path) and start["context"] in (CONTEXT, "5k")
+    assert (start["host"], start["port"], start["key"]) == ("127.0.0.1", loaded.port, loaded.api_key)
+    assert list(keys.iterdir()) == [] and is_listening(start["port"]) and is_listening(start["child_port"])
+    stand_in.pool.unload(MODEL)
+    assert is_gone(start["port"]) and is_gone(start["child_port"])
+    loaded.log_thread.join(10)
+    written = next((tmp_path / "state" / "logs").iterdir()).read_text()
+    assert HIDDEN in written and start["key"] not in written + caplog.text
+    stand_in.load()
+    assert stand_in.start["key"] != start["key"]
+    stand_in.pool.shutdown()
+    assert is_gone(stand_in.start["child_port"])
+
+
+@pytest.mark.parametrize("fault, changes, message", [
+    (stand_in_runtime.NO_KEY, {}, "answers without its key"),
+    (stand_in_runtime.NO_CHAT, {}, "404"),
+    (stand_in_runtime.NEVER_READY, {"load_timeout_seconds": 4}, "did not finish loading within 4s"),
+])
+def test_a_program_that_breaks_a_rule_is_ended_and_the_normal_runtime_takes_over(tmp_path, monkeypatch, caplog, fault, changes, message):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2", fault, **changes)
+    assert stand_in.load().plan.runtime_name == "default" and message in stand_in.why_it_went_back
+    assert is_gone(stand_in.start["port"]) and is_gone(stand_in.start["child_port"])
+    assert caplog.text.count("went back to the normal runtime") == 1
+    stand_in.pool.shutdown()
+
+
+def test_a_program_that_other_machines_can_reach_is_ended(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner, "ANOTHER_OWN_ADDRESS", "127.0.0.1")
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-3")
+    assert stand_in.load().plan.runtime_name == "default" and "reached from outside" in stand_in.why_it_went_back
+    assert is_gone(stand_in.start["child_port"])
+    stand_in.pool.shutdown()
+
+
+def test_the_engine_starts_extra_runtimes_as_a_group_and_the_normal_one_as_before(tmp_path):
+    pool = RunnerPool(Config(state_dir=str(tmp_path)), ModelStore([]))
+    assert pool.launcher is subprocess.Popen and pool.extra_launcher is ProcessGroup
+
+
+def test_the_model_s_file_decides_which_runtimes_are_grey(tmp_path):
+    build_store(tmp_path / "other")
+    model = ModelStore([tmp_path / "other"]).get(MODEL)
+    extras = extras_with(tmp_path, "extra-1", extra_runtime_paths={})
+    entries = {entry["id"]: entry for entry in extras.listing(model=model)["runtimes"]}
+    own = extras.catalogue["extra-1"].reads[0]
+    assert entries["extra-1"]["can_run"] and entries["extra-1"]["greyed_out"] and own != GGUF
+    assert entries["extra-1"]["why_not"] == f"it reads .{own} files, and {MODEL} is a .gguf file"
+    assert not entries["extra-2"]["greyed_out"] and not entries["extra-3"]["greyed_out"]
+    assert entries[BY_HAND]["greyed_out"] and "converted weights" in entries[BY_HAND]["why_not"]
+    assert not extras.listing()["runtimes"][0]["greyed_out"]
+
+
+def test_a_model_is_not_given_to_a_runtime_that_cannot_read_it(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-1")
+    normal_file = stand_in.pool.store.get(MODEL)
+    with pytest.raises(ExtraError, match="cannot run qwen3:14b: it reads"):
+        stand_in.pool.extras.use("extra-1", normal_file)
+    stand_in.model = normal_file
+    assert stand_in.load().plan.runtime_name == "default" and "is a .gguf file" in stand_in.why_it_went_back
+    stand_in.pool.shutdown()
+
+
+def test_the_list_for_one_model_goes_through_the_api(tmp_path):
+    running = RunningEngine(tmp_path, {})
+    running.engine.pool.extras = extras_with(tmp_path, "extra-1", extra_runtime_paths={})
+    address = f"{running.url}/api/extra-runtimes"
+    assert not http_json(address)["runtimes"][0]["greyed_out"]
+    listing = http_json(f"{address}?model={MODEL}")
+    assert listing["runtimes"][0]["greyed_out"] and http_json(address, {"action": "check", "model": MODEL}) == listing
+    assert error_of(lambda: http_json(f"{address}?model=missing"))[0] == 404
+    running.close()
+
+
+@pytest.mark.parametrize("runtime_id, message", [
+    ("extra-1", "publishes no download with a checksum"), ("extra-2", "needs pinning"), ("extra-3", "needs pinning"),
+    (BY_HAND, "set up by hand"),
+])
+def test_nothing_shipped_is_installed_before_it_is_pinned(tmp_path, runtime_id, message):
+    extras = extras_with(tmp_path, "extra-1", extra_runtime_paths={})
+    entry = next(entry for entry in extras.listing()["runtimes"] if entry["id"] == runtime_id)
+    assert not entry["can_be_installed"] and message in entry["install_note"] and entry["download_mb"] is None
+    assert ("give its path under extra_runtime_paths" in entry["install_note"]) == (runtime_id != BY_HAND)
+    with pytest.raises(ExtraError, match=message):
+        extras.install(runtime_id, True)
+    assert extras.opener.asked == []
+
+
+@pytest.mark.parametrize("change", ["size_bytes", "sha256", "url"])
+def test_one_field_that_needs_pinning_is_enough_to_refuse(change):
+    entry = entry_of(packages=[package_of(b"x", **{change: NEEDS_PINNING})])
+    assert not entry.is_pinned(entry.packages[0]) and entry_of(packages=[package_of(b"x")]).packages[0].is_pinned
+
+
+def test_an_own_path_that_does_not_hold_the_program_is_named(tmp_path):
+    build_store(tmp_path / "other")
+    extras = extras_with(tmp_path, "extra-3")
+    extras.own_paths["extra-3"].unlink()
+    entry = extras.listing()["runtimes"][2]
+    assert not entry["installed"] and "is not a file" in entry["install_note"]
+    with pytest.raises(ExtraError, match="is not a file"):
+        extras.use("extra-3", ModelStore([tmp_path / "other"]).get(MODEL))
+
+
+def test_the_own_path_of_a_program_with_a_script_names_the_script(tmp_path):
+    extras = extras_with(tmp_path, "extra-3", extra_runtime_paths={"extra-3": str(tmp_path / "server.py")})
+    assert "must end in terminal/serve/server.py" in extras.listing()["runtimes"][2]["install_note"]
+
+
+@pytest.mark.parametrize("paths", [[], {"other": "/x"}, {"extra-1": 1}, {"extra-1": "relative/program"}])
+def test_the_own_paths_must_be_absolute_and_belong_to_an_extra_runtime(paths):
+    with pytest.raises(ValueError, match="extra_runtime_paths"):
+        Config(extra_runtime_paths=paths)
+
+
+def test_windows_must_be_new_enough():
+    entry = entry_of(requirements=[needs("windows_version", minimum="10.0.18362", words="Windows 10 version 1903")])
+    found = [check(entry, machine(**facts))[0].status for facts in (
+        {"system": "windows", "windows_version": "10.0.18362"}, {"system": "windows", "windows_version": "10.0.17763"},
+        {"system": "windows"}, {"system": "linux"})]
+    assert found == ["met", "not met", "not sure", "met"]
+
+
+def test_an_intel_card_is_never_taken_for_a_suitable_one_and_a_note_is_shown():
+    card = needs("card", words="an Intel Arc", note="pages disagree", any_of=[{"vendor": "Intel"}])
+    line = check(entry_of(requirements=[card]), machine(cards=(CardFacts("Intel graphics", "Intel"),)))[0]
+    assert line.status == "not sure" and line.needs == "an Intel Arc (pages disagree)"
+
+
+def test_an_installed_program_is_found_in_its_own_folder(tmp_path):
+    entry = entry_of(packages=[package_of(b"x")], launch=LAUNCH)
+    extras = extras_with(tmp_path, "extra-1", extra_runtime_paths={})
+    extras.catalogue = {entry.id: entry}
+    assert extras.server_of(entry) == extras.folder / "extra-1-1.0" / SERVER

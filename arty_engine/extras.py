@@ -1,14 +1,16 @@
 import json
 import logging
+import math
 import os
 import threading
 from pathlib import Path
 
 from .config import Config, Runtime, configured_for
-from .extracatalogue import ExtraRuntime, read_catalogue
+from .extracatalogue import GGUF, ExtraRuntime, Package, read_catalogue
 from .extracheck import can_run, check, why_not
 from .extrafacts import MachineFacts, free_disk_mb, hardware_marks, read_facts
 from .extrainstall import MB, folder_of, install, terms
+from .extrapath import folder_problem, program_problem
 from .runtime import RuntimeInstallError, open_url
 from .scrub import scrub
 from .store import Model
@@ -18,10 +20,16 @@ log = logging.getLogger("arty-engine.extras")
 
 SWITCH = "extra_runtimes"
 CHOICES_FILE = "extra-runtimes.json"
+TOKENS_PER_K = 1024
+KEY_ENDING, SETTINGS_ENDING = "key", "json"
 EXTRAS_FOLDER = "extra"
 SWITCHED_OFF = f"extra runtimes are switched off; set {SWITCH} to true in engine.json and restart the engine"
 NO_START = "this engine does not know how to start it yet, so no model can run on it"
-NO_PIN = "it can only be looked at here: this engine pins no version and checksum of it for this machine"
+PATHS = "extra_runtime_paths"
+NEEDS_PINNING_NOTE = "it needs pinning: this engine does not hold the size and the checksum of its download yet"
+NO_DOWNLOAD = "its project publishes no download with a checksum that this engine can take for this machine"
+OWN_PATH = f"install it yourself and give its path under {PATHS} in engine.json"
+FILES_MISSING = "its files are missing"
 NOTHING_FITS = "no extra runtime that can be installed from here fits this machine; the normal runtime stays the best choice"
 
 
@@ -48,6 +56,30 @@ def read_choices(path: Path) -> dict:
     return {name: value for name, value in saved["models"].items() if is_choice(value)}
 
 
+def install_note(entry: ExtraRuntime, package: Package | None) -> str:
+    if entry.is_pinned(package):
+        return ""
+    if entry.by_hand:
+        return entry.by_hand
+    note = NEEDS_PINNING_NOTE if package else NO_DOWNLOAD
+    return f"{note}; {OWN_PATH}" if entry.launch else note
+
+
+def start_note(entry: ExtraRuntime) -> str:
+    return "" if entry.launch and entry.launch.binary else entry.by_hand or NO_START
+
+
+def filled(value, values: dict):
+    if isinstance(value, dict):
+        return {name: filled(item, values) for name, item in value.items()}
+    return values.get(value, value) if isinstance(value, str) else value
+
+
+def start_values(plan, port: int, key: str) -> dict:
+    return {"{model}": str(plan.model.model_path), "{name}": plan.model.name, "{port}": port, "{context}": plan.ctx,
+            "{context_k}": f"{math.ceil(plan.ctx / TOKENS_PER_K)}k", "{key}": key}
+
+
 class ExtraRuntimes:
     def __init__(self, config: Config, catalogue: dict[str, ExtraRuntime] | None = None, reader=read_facts, marks=hardware_marks,
                  opener=open_url):
@@ -55,6 +87,7 @@ class ExtraRuntimes:
         self.catalogue = read_catalogue() if catalogue is None else catalogue
         self.taken_names = set(config.named_runtimes)
         self.folder = config.runtime_folder / EXTRAS_FOLDER
+        self.own_paths = {runtime_id: Path(path) for runtime_id, path in config.extra_runtime_paths.items()}
         self.path = Path(config.state_dir) / CHOICES_FILE
         self.reader, self.marks, self.opener = reader, marks, opener
         self.lock = threading.Lock()
@@ -81,44 +114,83 @@ class ExtraRuntimes:
         return runtime_name in self.catalogue and runtime_name not in self.taken_names
 
     def is_installed(self, entry: ExtraRuntime) -> bool:
+        if entry.id in self.own_paths:
+            return not self.problem_with(entry)
         return folder_of(entry, self.folder).is_dir()
 
-    def server_of(self, entry: ExtraRuntime) -> Path | None:
-        return folder_of(entry, self.folder) / entry.launch.binary if entry.launch else None
+    def _root_of(self, entry: ExtraRuntime) -> Path:
+        own = self.own_paths.get(entry.id)
+        return own.parents[len(Path(entry.launch.script).parts) - 1] if own else folder_of(entry, self.folder)
+
+    def server_of(self, entry: ExtraRuntime) -> Path:
+        own = self.own_paths.get(entry.id)
+        return own if own and not entry.launch.script else self._root_of(entry) / entry.launch.binary
+
+    def problem_with(self, entry: ExtraRuntime) -> str:
+        if start_note(entry):
+            return start_note(entry)
+        own, script = self.own_paths.get(entry.id), entry.launch.script
+        if own and script and own.parts[-len(Path(script).parts):] != Path(script).parts:
+            return f"its path must end in {script}"
+        problem = program_problem(own) if own else ""
+        server = self.server_of(entry)
+        if problem or not server.is_file() or not os.access(server, os.X_OK):
+            return problem or FILES_MISSING
+        try:
+            return folder_problem(server.parent) if own and script else ""
+        except OSError as error:
+            return f"{server.parent} could not be checked: {error}"
 
     def runtime(self, runtime_id: str) -> Runtime:
         return Runtime(runner_binary=str(self.server_of(self.catalogue[runtime_id])), library_path=[])
 
-    def arguments(self, plan, port: int, key_file: Path) -> list[str]:
-        values = {"{model}": str(plan.model.model_path), "{name}": plan.model.name, "{port}": str(port),
-                  "{context}": str(plan.ctx), "{key_file}": str(key_file)}
-        return [plan.runtime.runner_binary, *(values.get(argument, argument)
-                                              for argument in self.catalogue[plan.runtime_name].launch.arguments)]
+    def private_file(self, plan, port: int, key: str) -> tuple[str, str]:
+        settings = self.catalogue[plan.runtime_name].launch.settings
+        return (json.dumps(filled(settings, start_values(plan, port, key))), SETTINGS_ENDING) if settings else (key, KEY_ENDING)
 
-    def _describe(self, entry: ExtraRuntime, facts: MachineFacts) -> dict:
+    def arguments(self, plan, port: int, key: str, private_file: Path) -> list[str]:
+        entry = self.catalogue[plan.runtime_name]
+        values = {**start_values(plan, port, key), "{key_file}": private_file, "{settings_file}": private_file,
+                  "{script}": self._root_of(entry) / entry.launch.script}
+        return [plan.runtime.runner_binary, *(str(filled(argument, values)) for argument in entry.launch.arguments)]
+
+    def _unreadable(self, entry: ExtraRuntime, model: Model) -> str:
+        if entry.by_hand:
+            return entry.by_hand
+        own_formats = {name for one in self.catalogue.values() for name in one.reads}
+        ending = model.model_path.suffix.lstrip(".").lower()
+        found = ending if ending in own_formats else GGUF
+        if found in entry.reads:
+            return ""
+        return f"it reads {' and '.join(f'.{name}' for name in entry.reads)} files, and {model.name} is a .{found} file"
+
+    def _describe(self, entry: ExtraRuntime, facts: MachineFacts, model: Model | None) -> dict:
         lines, package = check(entry, facts), entry.package_for(facts.platform)
-        fits = can_run(lines)
+        fits, unreadable = can_run(lines), self._unreadable(entry, model) if model else ""
+        own_problem = self.problem_with(entry) if entry.id in self.own_paths else ""
         with self.lock:
             models = {name: choice["went_back"] for name, choice in self.choices.items() if choice["runtime"] == entry.id}
         return {"id": entry.id, "name": entry.display_name, "summary": entry.summary, "version": entry.version,
                 "licence": entry.licence, "licence_notice": entry.licence_notice, "official_project": entry.official_project,
-                "download_mb": round(package.size_bytes / MB) if package else None,
+                "download_mb": round(package.size_bytes / MB) if package and isinstance(package.size_bytes, int) else None,
                 "requirements": [line.describe() for line in lines], "not_stated": list(entry.not_stated),
-                "can_run": fits, "greyed_out": not fits, "why_not": "" if fits else why_not(lines),
+                "reads": list(entry.reads), "can_run": fits, "greyed_out": not fits or bool(unreadable),
+                "why_not": "; ".join(filter(None, ("" if fits else why_not(lines), unreadable))),
                 "can_be_installed": fits and entry.is_pinned(package), "installed": self.is_installed(entry),
-                "install_note": "" if entry.is_pinned(package) else NO_PIN, "start_note": "" if entry.launch else NO_START,
+                "install_note": f"the path given under {PATHS} cannot be used: {own_problem}" if own_problem else
+                                install_note(entry, package), "start_note": start_note(entry),
                 "models": sorted(name for name, went_back in models.items() if not went_back),
                 "went_back": {name: went_back for name, went_back in sorted(models.items()) if went_back}}
 
-    def listing(self, again: bool = False) -> dict:
+    def listing(self, again: bool = False, model: Model | None = None) -> dict:
         facts = self.machine(again)
-        entries = [self._describe(entry, facts) for entry in self.catalogue.values()]
+        entries = [self._describe(entry, facts, model) for entry in self.catalogue.values()]
         return {"switched_on": self.is_on, "switch_note": "" if self.is_on else SWITCHED_OFF, "read_at": facts.read_at,
                 "best_pick": self._best_pick(entries), "runtimes": entries}
 
     @staticmethod
     def _best_pick(entries: list[dict]) -> dict:
-        fitting = [entry for entry in entries if entry["can_be_installed"]]
+        fitting = [entry for entry in entries if entry["can_be_installed"] and not entry["greyed_out"]]
         best = min(fitting, key=lambda entry: bool(entry["start_note"]), default=None)
         if best is None:
             return {"id": None, "why": NOTHING_FITS}
@@ -139,7 +211,7 @@ class ExtraRuntimes:
         entry, facts = self._allowed(runtime_id)
         package = entry.package_for(facts.platform)
         if not entry.is_pinned(package):
-            raise ExtraError(409, f"{entry.id} was not installed: {NO_PIN}")
+            raise ExtraError(409, f"{entry.id} was not installed: {install_note(entry, package)}")
         if self.is_installed(entry):
             raise ExtraError(409, f"{entry.id} {entry.version} is already installed")
         if agreed is not True:
@@ -160,15 +232,20 @@ class ExtraRuntimes:
         return {"id": entry.id, "version": entry.version, "installed": True}
 
     def use(self, runtime_id, model) -> dict:
-        entry, _ = self._allowed(runtime_id)
+        entry, facts = self._allowed(runtime_id)
         if entry.id in self.taken_names:
             raise ExtraError(409, f"named_runtimes already uses the name {entry.id}; give that runtime another name first")
-        if entry.launch is None:
-            raise ExtraError(409, f"{entry.id}: {NO_START}")
-        if not self.is_installed(entry):
-            raise ExtraError(409, f"{entry.id} is not installed")
+        if start_note(entry):
+            raise ExtraError(409, f"{entry.id}: {start_note(entry)}")
+        if entry.id not in self.own_paths and not self.is_installed(entry):
+            note = install_note(entry, entry.package_for(facts.platform))
+            raise ExtraError(409, f"{entry.id} is not installed" + (f": {note}" if note else ""))
+        if problem := self.problem_with(entry):
+            raise ExtraError(409, f"{entry.id} cannot be started: {problem}")
         if not isinstance(model, Model) or model.is_embedding or model.projector_path or model.adapter_paths:
             raise ExtraError(409, f"{model.name} needs the normal runtime: extra runtimes only run plain chat models")
+        if unreadable := self._unreadable(entry, model):
+            raise ExtraError(409, f"{entry.id} cannot run {model.name}: {unreadable}")
         self._save(lambda choices: {**choices, model.name: {"runtime": entry.id, "went_back": ""}})
         return {"model": model.name, "runtime": entry.id}
 
@@ -188,9 +265,9 @@ class ExtraRuntimes:
         choice = configured_for(self.choices, model.name, resolve)
         if not choice or choice["went_back"] or not self.is_extra(choice["runtime"]):
             return ""
-        server = self.server_of(self.catalogue[choice["runtime"]])
-        if server is None or not server.is_file() or not os.access(server, os.X_OK):
-            self.go_back(model.name, choice["runtime"], "its files are missing", resolve)
+        entry = self.catalogue[choice["runtime"]]
+        if problem := self.problem_with(entry) or self._unreadable(entry, model):
+            self.go_back(model.name, entry.id, problem, resolve)
             return ""
         return choice["runtime"]
 

@@ -1,13 +1,19 @@
 import json
 import re
+import sys
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
+from .processor import SYSTEMS
+
 CATALOGUE_FILE = Path(__file__).with_name("extra_runtimes.json")
 SYSTEM, PROCESSOR, CARD, DRIVER, C_LIBRARY = "system", "processor", "card", "driver", "c_library"
 VIDEO_MEMORY, MEMORY, MEMORY_TOGETHER, DISK = "video_memory", "memory", "memory_together", "disk"
-KINDS = (SYSTEM, PROCESSOR, CARD, VIDEO_MEMORY, DRIVER, MEMORY, MEMORY_TOGETHER, DISK, C_LIBRARY)
+WINDOWS_VERSION = "windows_version"
+KINDS = (SYSTEM, PROCESSOR, CARD, VIDEO_MEMORY, DRIVER, MEMORY, MEMORY_TOGETHER, DISK, C_LIBRARY, WINDOWS_VERSION)
+GGUF = "gguf"
+NEEDS_PINNING = "needs pinning"
 ID = re.compile(r"extra-\d+")
 VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]*")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -18,14 +24,24 @@ ARCHIVES = (".zip", ".tar.gz")
 class Package:
     platform: str
     url: str
-    size_bytes: int
+    size_bytes: int | str
     sha256: str = ""
+
+    @property
+    def is_pinned(self) -> bool:
+        return isinstance(self.size_bytes, int) and self.sha256 not in ("", NEEDS_PINNING) and self.url != NEEDS_PINNING
 
 
 @dataclass(frozen=True)
 class Launch:
-    binary: str
+    binaries: dict
     arguments: tuple
+    script: str = ""
+    settings: dict | None = None
+
+    @property
+    def binary(self) -> str:
+        return self.binaries.get(SYSTEMS.get(sys.platform, ""), "")
 
 
 @dataclass(frozen=True)
@@ -41,12 +57,14 @@ class ExtraRuntime:
     packages: tuple = ()
     not_stated: tuple = ()
     launch: Launch | None = None
+    reads: tuple = (GGUF,)
+    by_hand: str = ""
 
     def package_for(self, platform: str) -> Package | None:
         return next((package for package in self.packages if package.platform == platform), None)
 
     def is_pinned(self, package: Package | None) -> bool:
-        return bool(package and self.version and package.sha256)
+        return bool(package and self.version and package.is_pinned)
 
 
 def is_inside(address, project: str) -> bool:
@@ -65,13 +83,13 @@ def check_requirement(label: str, requirement: dict, project: str) -> None:
 
 
 def check_package(label: str, package: Package, project: str) -> None:
-    if not is_inside(package.url, f"{project}/releases/download"):
+    if package.url != NEEDS_PINNING and not is_inside(package.url, f"{project}/releases/download"):
         raise ValueError(f"{label}: a package must be a release file of the official project")
-    if not package.url.endswith(ARCHIVES):
+    if package.url != NEEDS_PINNING and not package.url.endswith(ARCHIVES):
         raise ValueError(f"{label}: a package must be one of {', '.join(ARCHIVES)}")
-    if package.sha256 and not SHA256.fullmatch(package.sha256):
+    if package.sha256 not in ("", NEEDS_PINNING) and not SHA256.fullmatch(package.sha256):
         raise ValueError(f"{label}: the checksum must be a SHA-256 in small letters")
-    if not isinstance(package.size_bytes, int) or package.size_bytes <= 0:
+    if package.size_bytes != NEEDS_PINNING and (not isinstance(package.size_bytes, int) or package.size_bytes <= 0):
         raise ValueError(f"{label}: a package must say how big it is")
 
 
@@ -80,7 +98,8 @@ def read_entry(values: dict) -> ExtraRuntime:
     entry = ExtraRuntime(**{**values, "requirements": tuple(values["requirements"]),
                             "packages": tuple(Package(**package) for package in values.get("packages", [])),
                             "not_stated": tuple(values.get("not_stated", [])),
-                            "launch": Launch(launch["binary"], tuple(launch["arguments"])) if launch else None})
+                            "reads": tuple(values.get("reads", [GGUF])),
+                            "launch": Launch(**{**launch, "arguments": tuple(launch["arguments"])}) if launch else None})
     if not ID.fullmatch(entry.id):
         raise ValueError(f"{entry.id!r} is not an id such as extra-1")
     if entry.version and (not VERSION.fullmatch(entry.version) or ".." in entry.version):
