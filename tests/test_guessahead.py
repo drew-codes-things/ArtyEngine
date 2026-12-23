@@ -10,7 +10,7 @@ from dataclasses import replace
 import pytest
 
 from arty_engine import cli, guesstest
-from arty_engine.config import Config
+from arty_engine.config import DEFAULT_RUNTIME_NAME, Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.guessahead import Lookup, lookup_in_help, read_runtime_help
 from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
@@ -102,7 +102,20 @@ def make_pool(tmp_path, answers=None, help_text=HELP, setting=None, **settings):
     launcher = GuessingLauncher(answers or Answers())
     pool = RunnerPool(config, ModelStore(config.roots), launcher=launcher, memory=lambda: GpuMemory(12288, 0))
     fake_the_machine(pool, help_text)
+    if setting == "on":
+        pool.guesses.learn_lookup(default_runtime(pool))
     return pool, launcher
+
+
+def default_runtime(pool):
+    return pool._configured_runtime(DEFAULT_RUNTIME_NAME)
+
+
+def wait_until(is_true, seconds=5):
+    deadline = time.monotonic() + seconds
+    while not is_true() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert is_true()
 
 
 def load(pool, launcher, model=MODEL, cpu_only=False):
@@ -304,6 +317,97 @@ def move_the_runtime(pool):
     shutil.move(pool.config.runner_binary, f"{pool.config.runner_binary}.moved")
 
 
+@pytest.mark.parametrize("setting", ["on", None])
+@pytest.mark.parametrize("change", [another_runtime, move_the_runtime])
+@pytest.mark.time_limit(20)
+def test_a_changed_or_missing_runtime_never_takes_a_working_model_away(tmp_path, setting, change):
+    pool, launcher = make_pool(tmp_path, setting=setting)
+    if not setting:
+        measured(pool)
+    started = len(launcher.launched)
+    first, _ = pool.acquire(pool.store.get(MODEL), 1024)
+    assert GUESSING in launcher.launched[-1].arguments
+    change(pool)
+    beside, _ = pool.acquire(pool.store.get(MODEL), 1024)
+    pool.release(first, FOREVER)
+    pool.release(beside, FOREVER)
+    after, _ = pool.acquire(pool.store.get(MODEL), 1024)
+    assert first is beside is after and after.alive and len(launcher.launched) == started + 1
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("setting", ["on", None])
+def test_a_missing_runtime_is_named_as_the_reason(tmp_path, setting):
+    pool, launcher = make_pool(tmp_path, setting=setting)
+    if not setting:
+        measured(pool)
+    move_the_runtime(pool)
+    arguments, guess = load(pool, launcher)
+    assert GUESSING not in arguments and "not installed" in guess.why
+
+
+@pytest.mark.time_limit(20)
+def test_no_request_waits_for_the_help(tmp_path):
+    pool, launcher = make_pool(tmp_path, model_settings={MODEL: {"guess_ahead": "on"}})
+    may_finish = threading.Event()
+
+    def slow_help(binary, folders):
+        may_finish.wait(15)
+        return HELP
+
+    pool.guesses.read_help = slow_help
+    asked_at = time.monotonic()
+    arguments, guess = load(pool, launcher)
+    assert time.monotonic() - asked_at < 5
+    assert GUESSING not in arguments and "help has not been read yet" in guess.why
+    may_finish.set()
+    wait_until(lambda: not pool.guesses.lookup_for(default_runtime(pool))[1])
+    assert GUESSING in load(pool, launcher)[0]
+
+
+@pytest.mark.time_limit(20)
+def test_a_help_that_could_not_be_read_is_read_again_at_the_next_start(tmp_path):
+    pool, launcher = make_pool(tmp_path, model_settings={MODEL: {"guess_ahead": "on"}})
+    reads = []
+
+    def fails_once(binary, folders):
+        reads.append(binary)
+        if len(reads) == 1:
+            raise OSError("no help")
+        return HELP
+
+    pool.guesses.read_help = fails_once
+    assert GUESSING not in load(pool, launcher)[0]
+    wait_until(lambda: len(reads) == 1 and not pool.guesses.reading_help.locked())
+    load(pool, launcher)
+    wait_until(lambda: not pool.guesses.lookup_for(default_runtime(pool))[1])
+    assert GUESSING in load(pool, launcher)[0] and len(reads) == 2
+
+
+def test_the_help_is_read_once_and_kept_across_restarts(tmp_path):
+    pool, launcher = make_pool(tmp_path, model_settings={MODEL: {"guess_ahead": "on"}})
+    reads = []
+    pool.guesses.read_help = lambda binary, folders: reads.append(binary) or HELP
+    for _ in range(3):
+        pool.guesses.learn_lookup(default_runtime(pool))
+        assert GUESSING in load(pool, launcher)[0]
+    restarted, second_launcher = make_pool(tmp_path, model_settings={MODEL: {"guess_ahead": "on"}})
+    restarted.guesses.read_help = pool.guesses.read_help
+    assert GUESSING in load(restarted, second_launcher)[0] and len(reads) == 1
+
+
+def test_auto_never_reads_the_help(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    measured(pool)
+    reads = []
+    pool.guesses.read_help = lambda binary, folders: reads.append(binary) or HELP
+    os.remove(pool.guesses.lookups.path)
+    restarted, second_launcher = make_pool(tmp_path)
+    restarted.guesses.read_help = pool.guesses.read_help
+    assert GUESSING in load(restarted, second_launcher)[0]
+    assert "runtime-help" not in [thread.name for thread in threading.enumerate()] and reads == []
+
+
 def test_a_model_that_reads_pictures_is_left_out_of_auto(tmp_path):
     pool, launcher = make_pool(tmp_path)
     arguments, guess = load(pool, launcher, PICTURE_MODEL)
@@ -317,6 +421,7 @@ def test_a_model_that_reads_pictures_is_left_out_of_auto(tmp_path):
 
 def test_a_model_that_reads_pictures_can_be_switched_on(tmp_path):
     pool, launcher = make_pool(tmp_path, model_settings={PICTURE_MODEL: {"guess_ahead": "on"}})
+    pool.guesses.learn_lookup(default_runtime(pool))
     assert GUESSING in load(pool, launcher, PICTURE_MODEL)[0]
 
 
@@ -385,13 +490,25 @@ def test_a_request_stops_the_measurement_at_once(tmp_path):
 
 
 @pytest.mark.parametrize("saved", ["not json", "[]", '{"qwen3:14b": {"helps": "yes"}}',
-                                   '{"qwen3:14b": {"helps": true, "why": "used", "arguments": ["--spec-type", "ngram-mod"]}}'])
+                                   '{"qwen3:14b": {"helps": true, "why": "used", "arguments": ["--spec-type", "ngram-mod"]}}',
+                                   '{"qwen3:14b": {"helps": true, "why": "used", "identity": {}}}'])
 def test_a_broken_record_file_is_ignored(tmp_path, saved):
     (tmp_path / "state").mkdir()
     (tmp_path / "state" / "guess_ahead.json").write_text(saved)
     pool, launcher = make_pool(tmp_path)
     arguments, guess = load(pool, launcher)
     assert GUESSING not in arguments and guess.why.startswith("not measured")
+
+
+@pytest.mark.parametrize("arguments", ['["--spec-type"]', '"text"', "[1, 2]"])
+def test_a_broken_file_of_read_helps_is_ignored(tmp_path, arguments):
+    (tmp_path / "state").mkdir()
+    binary = runtime_binary(tmp_path)
+    found = binary.stat()
+    saved = f'{{"{binary}": {{"stamp": [{found.st_size}, {found.st_mtime_ns}], "arguments": {arguments}}}}}'
+    (tmp_path / "state" / "guess_lookups.json").write_text(saved)
+    pool, launcher = make_pool(tmp_path, setting="on")
+    assert GUESSING in load(pool, launcher)[0]
 
 
 def test_the_command_measures_and_the_status_says_why(tmp_path, capsys):

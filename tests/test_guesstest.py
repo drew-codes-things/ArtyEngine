@@ -1,5 +1,7 @@
 import random
 import re
+import threading
+from contextlib import suppress
 
 import pytest
 
@@ -201,6 +203,7 @@ def test_a_named_runtime_is_the_one_measured(tmp_path):
     pool.guesses.read_help = lambda binary, folders: helps_read.append(binary) or HELP
     assert measured(pool)["helps"]
     assert {process.arguments[0] for process in launcher.launched} == {str(named)} == set(helps_read)
+    assert GUESSING in load(pool, launcher)[0]
 
 
 def test_nothing_is_measured_when_the_card_or_the_runtime_cannot_be_told(tmp_path):
@@ -212,6 +215,52 @@ def test_nothing_is_measured_when_the_card_or_the_runtime_cannot_be_told(tmp_pat
     with pytest.raises(LoadTestRefused, match="not installed"):
         measured(pool)
     assert not launcher.launched
+
+
+def test_a_help_that_cannot_be_read_refuses_and_the_next_test_reads_it_again(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    read_help = pool.guesses.read_help
+
+    def no_help(binary, folders):
+        raise OSError("no help")
+    pool.guesses.read_help = no_help
+    with pytest.raises(LoadTestRefused, match="could not be read"):
+        measured(pool)
+    pool.guesses.read_help = read_help
+    assert not launcher.launched and measured(pool)["recorded"]
+
+
+@pytest.mark.time_limit(20)
+def test_a_request_is_served_while_the_test_reads_the_help(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    reading, may_finish = threading.Event(), threading.Event()
+
+    def slow_help(binary, folders):
+        reading.set()
+        may_finish.wait(15)
+        return HELP_WITHOUT_LOOKUP
+    pool.guesses.read_help = slow_help
+    served = threading.Event()
+
+    def measure_quietly():
+        with suppress(LoadTestRefused):
+            measured(pool)
+    testing = threading.Thread(target=measure_quietly, daemon=True)
+    testing.start()
+    assert reading.wait(5)
+    asking = threading.Thread(target=lambda: load(pool, launcher) and served.set(), daemon=True)
+    asking.start()
+    assert served.wait(5)
+    may_finish.set()
+    testing.join(5)
+
+
+def test_a_new_measurement_replaces_the_reason_in_the_status(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    load(pool, launcher)
+    assert pool.guesses.describe()[MODEL]["why"].startswith("not measured")
+    measured(pool)
+    assert pool.guesses.describe()[MODEL]["why"] == "decided at the next start"
 
 
 def test_the_trainer_is_told_about_a_measurement(tmp_path):

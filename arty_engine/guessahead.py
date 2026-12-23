@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import gpu, loadmode
+from .config import Runtime
 from .model_settings import GUESS_AHEAD
 from .runtime import SERVER, binary_in
 from .scrub import LIBRARY_WORD
@@ -24,7 +25,9 @@ VALUE_SEPARATORS = re.compile(r"[,|\[\]{}<>()]+")
 HAND_SET_FLAGS = ("--spec-", "--draft", "--model-draft", "-md")
 HAND_SET_VARIABLES = tuple(f"{LIBRARY_WORD.upper()}_ARG_{name}" for name in ("SPEC", "MODEL_DRAFT"))
 READS_PICTURES = "vision"
+FLAG_AND_VALUE = 2
 COMMAND = "arty-engine guess-test"
+LOOKUP_FILE = "guess_lookups.json"
 
 SET_OFF = "guess_ahead is off for this model"
 NOT_FOR_EMBEDDINGS = "an embedding model writes no text, so there is nothing to guess"
@@ -35,11 +38,13 @@ NOT_FOR_THE_PROCESSOR = "measured with the card, so it is not used for a load on
 NOT_FOR_PICTURES = "a model that reads pictures would be measured without them, so auto leaves it off"
 NO_RUNTIME = "the runtime is not installed where it is configured"
 NO_LOOKUP = "this runtime's help lists no lookup in the prompt, so nothing changes"
+HELP_UNREAD = "the runtime's help has not been read yet or could not be read; the next start of the model looks again"
 UNKNOWN_CARD = "the card or a file of the model cannot be told, so a measurement could not be voided when it changes"
 SET_ON = "switched on by the guess_ahead setting"
 DIFFERED = "the last measurement did not get the same answers with it"
 CHANGED_PARTS = {"model": "model", "model_file": "model file", "card": "card", "backend": "card", "runtime": "runtime version"}
 START_SETTINGS = "start settings"
+DECIDED_LATER = "decided at the next start"
 
 
 @dataclass(frozen=True)
@@ -102,6 +107,14 @@ def stamp(path: Path) -> list[int]:
     return [found.st_size, found.st_mtime_ns]
 
 
+def installed_server(runtime: Runtime) -> tuple[Path, list[int]] | None:
+    try:
+        binary = server_file(runtime.runner_binary)
+        return (binary, stamp(binary)) if binary else None
+    except OSError:
+        return None
+
+
 def set_by_hand(extra_args: list) -> bool:
     named = any(str(item).startswith(HAND_SET_FLAGS) for item in extra_args)
     return named or any(name.startswith(HAND_SET_VARIABLES) for name in os.environ)
@@ -109,23 +122,33 @@ def set_by_hand(extra_args: list) -> bool:
 
 def is_record(entry) -> bool:
     return (isinstance(entry, dict) and isinstance(entry.get("identity"), dict) and isinstance(entry.get("helps"), bool)
-            and isinstance(entry.get("why"), str))
+            and isinstance(entry.get("why"), str) and are_arguments(entry.get("arguments")))
+
+
+def is_read_help(entry) -> bool:
+    return (isinstance(entry, dict) and isinstance(entry.get("stamp"), list) and are_arguments(entry.get("arguments"))
+            and len(entry["arguments"]) in (0, FLAG_AND_VALUE))
+
+
+def are_arguments(value) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
 class GuessRecords:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, is_sound: Callable[[object], bool] = is_record):
         self.path = path
+        self.is_sound = is_sound
         self.lock = threading.Lock()
         self.models = self._read()
 
     def _read(self) -> dict:
         try:
             saved = json.loads(self.path.read_text())
-            return {name: entry for name, entry in saved.items() if is_record(entry)}
+            return {name: entry for name, entry in saved.items() if self.is_sound(entry)}
         except FileNotFoundError:
             return {}
         except (OSError, ValueError, AttributeError, RecursionError) as error:
-            log.warning("could not read the guessing measurements in %s (%s); starting with none", self.path, error)
+            log.warning("could not read what is saved about guessing in %s (%s); starting with none", self.path, error)
             return {}
 
     def get(self, name: str) -> dict | None:
@@ -145,7 +168,7 @@ class GuessRecords:
                 temporary.write_text(json.dumps(self.models))
                 temporary.replace(self.path)
             except OSError as error:
-                log.warning("could not save the guessing measurements to %s: %s", self.path, error)
+                log.warning("could not save what is known about guessing to %s: %s", self.path, error)
 
 
 class GuessAhead:
@@ -153,10 +176,11 @@ class GuessAhead:
         self.config = config
         self.backend = backend
         self.records = GuessRecords(path)
+        self.lookups = GuessRecords(path.with_name(LOOKUP_FILE), is_read_help)
         self.start_settings = start_settings
         self.read_help: Callable[[str, list], str] = read_runtime_help
         self.read_cards: Callable[[str], list] = read_card_names
-        self.lookups: dict = {}
+        self.reading_help = threading.Lock()
         self.cards: list = []
         self.decisions: dict[str, Guess] = {}
 
@@ -171,27 +195,37 @@ class GuessAhead:
         if off:
             return Guess(setting, off)
         record = self.records.get(plan.model.name)
-        if setting == AUTO:
-            if record is None:
-                return Guess(setting, f"{NOT_MEASURED}; run {COMMAND} {plan.model.name}")
-            if plan.cpu_only and not self.backend.runs_everything_on_the_cpu:
-                return Guess(setting, NOT_FOR_THE_PROCESSOR)
-        lookup, problem = self.lookup_for(plan)
-        if problem:
-            return Guess(setting, problem)
         if setting == ON:
-            differed = record is not None and record.get("same_text") is False
-            return Guess(setting, f"{SET_ON}; {DIFFERED}" if differed else SET_ON, lookup.arguments)
+            return self._switched_on(plan, record)
+        if record is None:
+            return Guess(setting, f"{NOT_MEASURED}; run {COMMAND} {plan.model.name}")
+        if plan.cpu_only and not self.backend.runs_everything_on_the_cpu:
+            return Guess(setting, NOT_FOR_THE_PROCESSOR)
+        return self._as_measured(plan, record)
+
+    def _switched_on(self, plan, record: dict | None) -> Guess:
+        lookup, problem = self.lookup_for(plan.runtime)
+        if problem == HELP_UNREAD:
+            threading.Thread(target=self.learn_lookup, args=(plan.runtime,), name="runtime-help", daemon=True).start()
+        if problem:
+            return Guess(ON, problem)
+        differed = record is not None and record.get("same_text") is False
+        return Guess(ON, f"{SET_ON}; {DIFFERED}" if differed else SET_ON, lookup.arguments)
+
+    def _as_measured(self, plan, record: dict) -> Guess:
+        if installed_server(plan.runtime) is None:
+            return Guess(AUTO, NO_RUNTIME)
         identity = self.identity(plan)
         if identity is None:
-            return Guess(setting, UNKNOWN_CARD)
-        changed = sorted({words for part, words in CHANGED_PARTS.items() if record["identity"].get(part) != identity[part]})
-        if not changed and record["identity"].get("start") != identity["start"]:
+            return Guess(AUTO, UNKNOWN_CARD)
+        measured = record["identity"]
+        changed = sorted({words for part, words in CHANGED_PARTS.items() if measured.get(part) != identity[part]})
+        if not changed and measured.get("start") != identity["start"]:
             changed = [START_SETTINGS]
         if changed:
-            return Guess(setting, f"the measurement is void because the {' and the '.join(changed)} changed; "
-                                  f"run {COMMAND} {plan.model.name}")
-        return Guess(setting, record["why"], lookup.arguments if record["helps"] else ())
+            return Guess(AUTO, f"the measurement is void because the {' and the '.join(changed)} changed; "
+                               f"run {COMMAND} {plan.model.name}")
+        return Guess(AUTO, record["why"], tuple(record["arguments"]) if record["helps"] else ())
 
     def ruled_out(self, plan, setting: str, resolve=None) -> str:
         if setting == OFF:
@@ -204,38 +238,46 @@ class GuessAhead:
             return ARGUMENTS_WIN
         return NOT_FOR_PICTURES if setting == AUTO and READS_PICTURES in plan.model.capabilities else ""
 
-    def lookup_for(self, plan) -> tuple[Lookup | None, str]:
-        try:
-            binary = server_file(plan.runtime.runner_binary)
-            if binary is None:
-                return None, NO_RUNTIME
-            key = (str(binary), *stamp(binary))
-        except OSError:
+    def lookup_for(self, runtime: Runtime) -> tuple[Lookup | None, str]:
+        found = installed_server(runtime)
+        if found is None:
             return None, NO_RUNTIME
-        if key not in self.lookups:
-            self.lookups[key] = self._read_lookup(binary, plan.runtime.library_path)
-        found = self.lookups[key]
-        return found, "" if found else NO_LOOKUP
+        binary, stamped = found
+        known = self.lookups.get(str(binary))
+        if known is None or known["stamp"] != stamped:
+            return None, HELP_UNREAD
+        return (Lookup(*known["arguments"]), "") if known["arguments"] else (None, NO_LOOKUP)
 
-    def _read_lookup(self, binary: Path, library_path: list) -> Lookup | None:
-        folders = [str(binary.resolve().parent), *library_path]
-        try:
-            return lookup_in_help(self.read_help(str(binary), folders))
-        except (OSError, subprocess.SubprocessError) as error:
-            log.warning("could not read the help of %s: %s", binary, error)
-            return None
+    def learn_lookup(self, runtime: Runtime) -> None:
+        with self.reading_help:
+            found = installed_server(runtime)
+            if found is None or self.lookup_for(runtime)[1] != HELP_UNREAD:
+                return
+            binary, stamped = found
+            folders = [str(binary.resolve().parent), *runtime.library_path]
+            try:
+                lookup = lookup_in_help(self.read_help(str(binary), folders))
+            except (OSError, subprocess.SubprocessError) as error:
+                log.warning("could not read the help of %s: %s", binary, error)
+                return
+            self.lookups.note(str(binary), {"stamp": stamped, "arguments": list(lookup.arguments) if lookup else []})
+
+    def note_measurement(self, name: str, entry: dict) -> None:
+        self.records.note(name, entry)
+        self.decisions.pop(name, None)
 
     def identity(self, plan) -> dict | None:
         card = ["processor"] if self.backend.runs_everything_on_the_cpu else self._card_names()
-        if not card:
+        found = installed_server(plan.runtime)
+        if not card or found is None:
             return None
+        binary, stamped = found
         try:
-            binary = server_file(plan.runtime.runner_binary)
             return {"model": plan.model.load_digest, "model_file": stamp(plan.model.model_path),
                     "card": [*card, plan.settings.get("devices"), plan.settings.get("main_gpu")], "backend": self.backend.name,
-                    "runtime": [loadmode.runtime_identity(plan.runtime_name, str(binary)), *stamp(binary)],
+                    "runtime": [loadmode.runtime_identity(plan.runtime_name, str(binary)), *stamped],
                     "start": self.start_settings(plan)}
-        except (OSError, TypeError, ValueError):
+        except (OSError, ValueError):
             return None
 
     def _card_names(self) -> list:
@@ -248,6 +290,6 @@ class GuessAhead:
         described = {}
         for name in sorted(set(records) | set(self.decisions)):
             decision = self.decisions.get(name)
-            current = decision.describe() if decision else {"setting": None, "on": None, "why": "decided at the next request"}
+            current = decision.describe() if decision else {"setting": None, "on": None, "why": DECIDED_LATER}
             described[name] = {**current, "measurement": records.get(name)}
         return described

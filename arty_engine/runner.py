@@ -181,7 +181,7 @@ class LaunchPlan:
     @property
     def key(self) -> tuple:
         return (self.model.load_digest, self.ctx, self.speculative.draft, self.speculative.spec_type, self.cpu_only,
-                json.dumps(self.load_options, sort_keys=True), self.runtime_name, self.guess.arguments)
+                json.dumps(self.load_options, sort_keys=True), self.runtime_name)
 
     @property
     def uses_named_runtime(self) -> bool:
@@ -458,7 +458,6 @@ class RunnerPool:
         leakers = {resolve(name) for name in self.leaker_names}
         plan.may_leak_thinking = may_leak_thinking(model, donor or model, leakers)
         plan.named_thinking_leaker = model.name in leakers
-        plan.guess = self.guesses.choose(plan, resolve)
         return plan
 
     @staticmethod
@@ -969,7 +968,7 @@ class RunnerPool:
         estimate = self.estimate_mb(plan)
         if not purpose:
             self._make_room(estimate, plan.model.name)
-        plan = replace(plan, thread_choice=self._thread_choice(plan))
+        plan = replace(plan, thread_choice=self._thread_choice(plan), guess=self.guesses.choose(plan, self.resolve_name))
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:

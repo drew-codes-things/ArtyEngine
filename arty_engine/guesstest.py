@@ -12,9 +12,9 @@ from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 
-from .config import load_config
+from .config import DEFAULT_RUNTIME_NAME, SpeculativeSettings, load_config
 from .guessahead import AUTO, UNKNOWN_CARD, Guess
-from .model_settings import RPC_ALWAYS, RPC_NEVER
+from .model_settings import RPC_ALWAYS, RPC_NEVER, RUNTIME_CHOICE
 from .rename import error_text
 from .runner import STOP_GRACE_SECONDS, TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool
 
@@ -233,6 +233,7 @@ def measure(pool: RunnerPool, model) -> dict:
     if not pool.test_lock.acquire(blocking=False):
         raise LoadTestRefused("a load test or guess test is already running")
     try:
+        read_help_without_the_load_lock(pool, model)
         if not pool.load_lock.acquire(timeout=STOP_GRACE_SECONDS):
             raise LoadTestRefused("a model is loading; start the guess test when it is done")
         try:
@@ -243,11 +244,18 @@ def measure(pool: RunnerPool, model) -> dict:
         pool.test_lock.release()
 
 
+def read_help_without_the_load_lock(pool: RunnerPool, model) -> None:
+    name = pool.config.settings_for(model.name, pool.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+    plan = LaunchPlan(model=model, ctx=0, speculative=SpeculativeSettings(), runtime=pool._configured_runtime(name),
+                      runtime_name=name)
+    pool.guesses.learn_lookup(pool._installed_runtime(plan) if plan.uses_named_runtime else plan.runtime)
+
+
 def _measure(pool: RunnerPool, model) -> dict:
     plan = pool.plan(model, None)
     if plan.uses_named_runtime:
         plan.runtime = pool._installed_runtime(plan)
-    lookup, problem = pool.guesses.lookup_for(plan)
+    lookup, problem = pool.guesses.lookup_for(plan.runtime)
     problem = pool.guesses.ruled_out(plan, AUTO, pool.resolve_name) or problem
     identity = None if problem else pool.guesses.identity(plan)
     if identity is None:
@@ -266,7 +274,8 @@ def _measure(pool: RunnerPool, model) -> dict:
         found = compared(arm, replace(plan, guess=Guess()), replace(plan, guess=Guess(arguments=lookup.arguments)))
     except LoadAborted as error:
         return {**result, "interrupted": str(error)}
-    pool.guesses.records.note(model.name, {"identity": identity, "measured_at": int(time.time()), **found})
+    pool.guesses.note_measurement(model.name, {"identity": identity, "arguments": list(lookup.arguments),
+                                               "measured_at": int(time.time()), **found})
     return {**result, **found, "recorded": True}
 
 
