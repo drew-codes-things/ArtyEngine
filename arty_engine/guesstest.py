@@ -13,7 +13,7 @@ from http.client import HTTPException
 from pathlib import Path
 
 from .config import load_config
-from .guessahead import UNKNOWN_CARD, Guess
+from .guessahead import AUTO, UNKNOWN_CARD, Guess
 from .model_settings import RPC_ALWAYS, RPC_NEVER
 from .rename import error_text
 from .runner import STOP_GRACE_SECONDS, TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool
@@ -247,7 +247,8 @@ def _measure(pool: RunnerPool, model) -> dict:
     plan = pool.plan(model, None)
     if plan.uses_named_runtime:
         plan.runtime = pool._installed_runtime(plan)
-    lookup, problem = pool.guesses.lookup_for(plan, pool.resolve_name)
+    lookup, problem = pool.guesses.lookup_for(plan)
+    problem = pool.guesses.ruled_out(plan, AUTO, pool.resolve_name) or problem
     identity = None if problem else pool.guesses.identity(plan)
     if identity is None:
         raise LoadTestRefused(f"there is nothing to measure for {model.name}: {problem or UNKNOWN_CARD}")

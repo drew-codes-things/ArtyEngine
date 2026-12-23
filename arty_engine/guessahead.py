@@ -22,7 +22,8 @@ PREFERRED_LOOKUPS = ("ngram-mod", "ngram-simple", "ngram-map-k", "ngram-map-k4v"
 OPTION_LINE = re.compile(r"^(?:-[\w-]+,\s+)*(--[\w-]+)\s+(\S+)")
 VALUE_SEPARATORS = re.compile(r"[,|\[\]{}<>()]+")
 HAND_SET_FLAGS = ("--spec-", "--draft", "--model-draft", "-md")
-HAND_SET_VARIABLE_PREFIX = f"{LIBRARY_WORD.upper()}_ARG_SPEC"
+HAND_SET_VARIABLES = tuple(f"{LIBRARY_WORD.upper()}_ARG_{name}" for name in ("SPEC", "MODEL_DRAFT"))
+READS_PICTURES = "vision"
 COMMAND = "arty-engine guess-test"
 
 SET_OFF = "guess_ahead is off for this model"
@@ -31,6 +32,7 @@ SPECULATIVE_WINS = "speculative is set for this model in the config, and what is
 ARGUMENTS_WIN = "a speculation setting in extra_args or the runtime's environment wins"
 NOT_MEASURED = "not measured on this machine yet"
 NOT_FOR_THE_PROCESSOR = "measured with the card, so it is not used for a load on the processor"
+NOT_FOR_PICTURES = "a model that reads pictures would be measured without them, so auto leaves it off"
 NO_RUNTIME = "the runtime is not installed where it is configured"
 NO_LOOKUP = "this runtime's help lists no lookup in the prompt, so nothing changes"
 UNKNOWN_CARD = "the card cannot be told, so a measurement could not be voided when it changes"
@@ -101,7 +103,7 @@ def stamp(path: Path) -> list[int]:
 
 def set_by_hand(extra_args: list) -> bool:
     named = any(str(item).startswith(HAND_SET_FLAGS) for item in extra_args)
-    return named or any(name.startswith(HAND_SET_VARIABLE_PREFIX) for name in os.environ)
+    return named or any(name.startswith(HAND_SET_VARIABLES) for name in os.environ)
 
 
 def is_record(entry) -> bool:
@@ -163,7 +165,7 @@ class GuessAhead:
 
     def _decide(self, plan, resolve) -> Guess:
         setting = plan.settings.get(GUESS_AHEAD, AUTO)
-        off = self._ruled_out(plan, setting, resolve)
+        off = self.ruled_out(plan, setting, resolve)
         if off:
             return Guess(setting, off)
         record = self.records.get(plan.model.name)
@@ -172,7 +174,7 @@ class GuessAhead:
                 return Guess(setting, f"{NOT_MEASURED}; run {COMMAND} {plan.model.name}")
             if plan.cpu_only and not self.backend.runs_everything_on_the_cpu:
                 return Guess(setting, NOT_FOR_THE_PROCESSOR)
-        lookup, problem = self.lookup_for(plan, resolve)
+        lookup, problem = self.lookup_for(plan)
         if problem:
             return Guess(setting, problem)
         if setting == ON:
@@ -187,19 +189,18 @@ class GuessAhead:
                                   f"run {COMMAND} {plan.model.name}")
         return Guess(setting, record["why"], lookup.arguments if record["helps"] else ())
 
-    def _ruled_out(self, plan, setting: str, resolve) -> str:
+    def ruled_out(self, plan, setting: str, resolve=None) -> str:
         if setting == OFF:
             return SET_OFF
         if plan.model.is_embedding:
             return NOT_FOR_EMBEDDINGS
         if self.config.speculative_for(plan.model.name, resolve).enabled:
             return SPECULATIVE_WINS
-        return ARGUMENTS_WIN if set_by_hand(plan.extra_args) else ""
+        if set_by_hand(plan.extra_args):
+            return ARGUMENTS_WIN
+        return NOT_FOR_PICTURES if setting == AUTO and READS_PICTURES in plan.model.capabilities else ""
 
-    def lookup_for(self, plan, resolve=None) -> tuple[Lookup | None, str]:
-        ruled_out = self._ruled_out(plan, AUTO, resolve)
-        if ruled_out:
-            return None, ruled_out
+    def lookup_for(self, plan) -> tuple[Lookup | None, str]:
         try:
             binary = server_file(plan.runtime.runner_binary)
             if binary is None:

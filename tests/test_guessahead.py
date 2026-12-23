@@ -13,6 +13,7 @@ from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.guessahead import Lookup, lookup_in_help, read_runtime_help
 from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
+from arty_engine.scrub import LIBRARY_WORD
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
 from fake_runner import FakeLauncher, FakeProcess
@@ -20,6 +21,7 @@ from fake_store import build_store
 
 MODEL = "qwen3:14b"
 EMBEDDER = "nomic-embed-text:latest"
+PICTURE_MODEL = "looker:9b"
 RELEASE_FOLDER = "runtime-b1-linux-x64"
 HELP = """--spec-draft-n-max N                    number of tokens to draft
 --spec-type none,draft-simple,ngram-simple,ngram-mod,ngram-cache
@@ -141,6 +143,7 @@ def test_on_passes_the_lookup_the_help_names(tmp_path):
     ({"help_text": HELP_WITHOUT_LOOKUP}, "lists no lookup"),
     ({"speculative": {MODEL: {"spec_type": "ngram-simple"}}}, "speculative is set"),
     ({"extra_args": {MODEL: ["--spec-type", "ngram-cache"]}}, "extra_args"),
+    ({"extra_args": {MODEL: ["-md", "/models/draft.gguf"]}}, "extra_args"),
 ])
 def test_on_says_why_it_changes_nothing(tmp_path, settings, why):
     with_setting, guess = load(*make_pool(tmp_path / "on", setting="on", **settings))
@@ -151,6 +154,13 @@ def test_on_says_why_it_changes_nothing(tmp_path, settings, why):
 
 def test_an_argument_that_only_starts_alike_is_not_a_speculation_setting(tmp_path):
     assert GUESSING in load(*make_pool(tmp_path, setting="on", extra_args={MODEL: ["--special"]}))[0]
+
+
+@pytest.mark.parametrize("name", ["SPEC_TYPE", "MODEL_DRAFT"])
+def test_a_runtime_variable_for_speculation_wins(tmp_path, monkeypatch, name):
+    monkeypatch.setenv(f"{LIBRARY_WORD.upper()}_ARG_{name}", "set by hand")
+    arguments, guess = load(*make_pool(tmp_path, setting="on"))
+    assert GUESSING not in arguments and "environment wins" in guess.why
 
 
 def test_an_embedding_model_never_guesses(tmp_path):
@@ -242,6 +252,22 @@ def test_a_change_voids_the_measurement(tmp_path, change, named):
 
 def move_the_runtime(pool):
     shutil.move(pool.config.runner_binary, f"{pool.config.runner_binary}.moved")
+
+
+def test_a_model_that_reads_pictures_is_left_out_of_auto(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    arguments, guess = load(pool, launcher, PICTURE_MODEL)
+    assert GUESSING not in arguments and "pictures" in guess.why
+    assert "pictures" in pool.guesses.describe()[PICTURE_MODEL]["why"]
+    launched = len(launcher.launched)
+    with pytest.raises(LoadTestRefused, match="pictures"):
+        measured(pool, PICTURE_MODEL)
+    assert len(launcher.launched) == launched
+
+
+def test_a_model_that_reads_pictures_can_be_switched_on(tmp_path):
+    pool, launcher = make_pool(tmp_path, model_settings={PICTURE_MODEL: {"guess_ahead": "on"}})
+    assert GUESSING in load(pool, launcher, PICTURE_MODEL)[0]
 
 
 def test_a_load_on_the_processor_does_not_use_the_card_s_measurement(tmp_path):
