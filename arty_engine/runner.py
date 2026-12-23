@@ -263,6 +263,7 @@ class Runner:
     latest_keep_alive: float | None = None
     latest_keep_alive_noted: bool = False
     process_memory: Callable[[], dict[int, int]] = gpu.memory_by_process
+    cards_at_launch: list[gpu.Card] = field(default_factory=list)
     api_key: str = ""
     log_thread: threading.Thread | None = None
     key_file: Path | None = None
@@ -611,7 +612,8 @@ class RunnerPool:
         staying = [runner for runner in alive if runner not in leaving]
         if shares:
             readings = self._read_cards()
-            returned = int(sum(self._mb_on_card(runner, share.id, readings) for runner in leaving for share in shares))
+            returned = int(sum(runner.estimate_mb if self._is_counted_in_full(runner, readings)
+                               else sum(self._mb_on_card(runner, share.id, readings) for share in shares) for runner in leaving))
         else:
             measured = self.process_memory() if leaving else {}
             returned = sum(measured.get(runner.process.pid) or runner.estimate_mb for runner in leaving)
@@ -1249,11 +1251,21 @@ class RunnerPool:
         by_card = readings.by_process.get(runner.process.pid)
         if by_card:
             return by_card.get(card_id, 0)
-        if runner.plan.card_shares:
-            return runner.estimate_mb * chosen_cards.share_on(runner.plan.card_shares, {card_id})
-        passed_on = [] if runner.plan.model.is_embedding else [str(item) for item in runner.plan.extra_args]
-        arguments = placement_arguments(runner.plan) + passed_on
-        return runner.estimate_mb * chosen_cards.fractions_by_arguments(arguments, readings.cards, self.backend, os.environ).get(card_id, 0)
+        fractions = self._fractions_on_cards(runner)
+        return runner.estimate_mb * (1 if fractions is None else fractions.get(card_id, 0))
+
+    def _fractions_on_cards(self, runner: Runner) -> dict[str, float] | None:
+        plan = runner.plan
+        if plan.card_shares:
+            return {share.id: chosen_cards.share_on(plan.card_shares, {share.id}) for share in plan.card_shares}
+        set_by_environment = any(name.startswith(RUNTIME_VARIABLE_PREFIX) for name in os.environ)
+        if plan.workers or plan.model.projector_path or set_by_environment:
+            return None
+        passed_on = [] if plan.model.is_embedding else [str(item) for item in plan.extra_args]
+        return chosen_cards.fractions_by_arguments(placement_arguments(plan) + passed_on, runner.cards_at_launch, self.backend, os.environ)
+
+    def _is_counted_in_full(self, runner: Runner, readings: CardReadings) -> bool:
+        return runner.process.pid not in readings.by_process and self._fractions_on_cards(runner) is None
 
     def _room_without(self, leaving: list[Runner], shares: tuple[CardShare, ...], readings: CardReadings) -> int | None:
         returned = {share.id: sum(self._mb_on_card(runner, share.id, readings) for runner in leaving) for share in shares}
@@ -1268,9 +1280,10 @@ class RunnerPool:
             raise LoadError(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, at least {least_mb} MiB "
                             f"of it on them, and even with every loaded model unloaded there is room for only {most_room} MiB "
                             "(other programs may use the rest)")
-        measured_there = [runner for runner in self.runners.values() if runner.process.pid in readings.by_process
+        unloaded_first = [runner for runner in self.runners.values()
+                          if (runner.process.pid in readings.by_process or self._is_counted_in_full(runner, readings))
                           and any(self._mb_on_card(runner, share.id, readings) for share in plan.card_shares)]
-        return max(least_mb, self._room_without(measured_there, plan.card_shares, readings)) if measured_there else least_mb
+        return max(least_mb, self._room_without(unloaded_first, plan.card_shares, readings)) if unloaded_first else least_mb
 
     @staticmethod
     def _is_held_to_its_cards(plan: LaunchPlan, needed_mb: int) -> bool:
@@ -1357,6 +1370,10 @@ class RunnerPool:
     def _log_path(self, name: str) -> Path:
         return self.state_dir / "logs" / f"{safe_file_name(name)}.log"
 
+    def _cards_to_split_over(self, plan: LaunchPlan) -> list[gpu.Card]:
+        is_beside_chosen_cards = any(card_shares(settings) for settings in self.config.model_settings.values())
+        return self.cards() if is_beside_chosen_cards and not plan.card_shares and not plan.cpu_only else []
+
     def _launch(self, plan: LaunchPlan, estimate: int, restores_prompt: bool = True) -> Runner:
         if self.closing:
             raise LoadAborted("the engine is stopping")
@@ -1383,10 +1400,11 @@ class RunnerPool:
         log.info("loading %s (ctx %d, ~%d MiB here%s): %s", plan.model.name, plan.ctx, estimate, on_workers, " ".join(arguments[1:]))
         runner = None
         try:
+            cards_at_launch = self._cards_to_split_over(plan)
             process = self.launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment,
                                     start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
-                            api_key=api_key, key_file=key_file)
+                            api_key=api_key, key_file=key_file, cards_at_launch=cards_at_launch)
             with self.state:
                 self.loading[id(runner)] = runner
             try:

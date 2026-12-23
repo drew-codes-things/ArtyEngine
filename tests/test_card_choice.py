@@ -5,7 +5,7 @@ from arty_engine.backend import Backend
 from arty_engine.cards import fractions_by_arguments
 from arty_engine.config import Config
 from arty_engine.gpu import Card, GpuMemory
-from arty_engine.runner import FOREVER, NO_ROOM, LoadError, RunnerPool
+from arty_engine.runner import FOREVER, NO_ROOM, RUNTIME_VARIABLE_PREFIX, LoadError, RunnerPool
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
 from fake_runner import FakeLauncher
@@ -470,7 +470,8 @@ def test_an_unmeasured_model_stays_when_its_share_of_the_card_would_not_make_the
 @pytest.mark.parametrize("settings, extra_args", [({"devices": ["CUDA0"]}, []), ({"split_mode": "none", "main_gpu": 0}, []),
                                                   ({"tensor_split": [1, 0]}, []), ({}, ["-dev", "CUDA0"])])
 def test_an_unmeasured_model_launched_on_another_card_is_never_unloaded_for_this_one(tmp_path, settings, extra_args):
-    pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}, "second": settings}, extra_args={"second": extra_args})
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}, "second": settings}, cards=alike_cards(24000),
+                               extra_args={"second": extra_args})
     elsewhere = load(pool, "second")
     pool.cards = alike_cards(least_on_card_mb(pool) - 1)
     with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
@@ -480,7 +481,7 @@ def test_an_unmeasured_model_launched_on_another_card_is_never_unloaded_for_this
 
 
 def test_an_unmeasured_model_is_unloaded_when_its_share_of_the_card_makes_the_load_fit(tmp_path):
-    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}})
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}}, cards=alike_cards(24000))
     auto = load(pool, "second")
     pool.cards = lambda: alike_cards(auto.estimate_mb // (2 if auto.alive else 1))()
     load(pool, "first")
@@ -501,11 +502,14 @@ def test_an_unmeasured_model_on_the_card_is_unloaded_for_a_larger_one_only_for_t
 
 TWINS = [a_card("GPU-a", "Twin", 24000), a_card("GPU-b", "Twin", 24000)]
 UNLIKE = [a_card("GPU-a", "Big", 24000), a_card("GPU-b", "Small", 8000)]
+ONE_BUSY = [a_card("GPU-a", "Twin", 24000), a_card("GPU-b", "Twin", 24000, 16000)]
 
 
 @pytest.mark.parametrize("cards, backend, limit, arguments, fractions", [
     (UNLIKE, "cuda", None, [], {"GPU-a": 0.75, "GPU-b": 0.25}),
-    (UNLIKE, "cuda", None, ["-dev", "CUDA0"], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (UNLIKE, "cuda", None, ["-dev", "CUDA0"], None),
+    (UNLIKE, "cuda", None, ["-ts", "1,1"], None),
+    (UNLIKE, "cuda", None, ["-sm", "none"], None),
     (UNLIKE, "rocm", None, ["-dev", "ROCm1"], {"GPU-b": 1}),
     (UNLIKE, "cuda", "GPU-b,GPU-a", ["-dev", "CUDA0"], {"GPU-b": 1}),
     (UNLIKE, "cuda", "GPU-b", [], {"GPU-b": 1}),
@@ -518,8 +522,16 @@ UNLIKE = [a_card("GPU-a", "Big", 24000), a_card("GPU-b", "Small", 8000)]
     (TWINS, "cuda", None, ["--tensor-split", "0,1"], {"GPU-b": 1}),
     (TWINS, "cuda", None, ["-ts", "0,0"], {"GPU-a": 0.5, "GPU-b": 0.5}),
     ([*TWINS, Card("", "No Id", GpuMemory(48000, 0))], "rocm", None, [], {"GPU-a": 0.25, "GPU-b": 0.25}),
-    ([Card("GPU-a", "Unreadable", None)], "cuda", None, [], {}),
-    ([], "cuda", None, [], {}),
+    (ONE_BUSY, "rocm", None, [], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (ONE_BUSY, "rocm", None, ["-ts", "1,1"], {"GPU-a": 0.5, "GPU-b": 0.5}),
+    ([a_card("GPU-a", "Full", 24000, 24000)], "rocm", None, [], None),
+    ([TWINS[0], Card("GPU-b", "Unreadable", None)], "rocm", None, [], None),
+    (TWINS, "cuda", None, ["-dev", "CUDA7"], None),
+    (TWINS, "cuda", None, ["-dev", "CUDA0,CUDA0"], None),
+    (TWINS, "cuda", None, ["-sm", "none", "-mg", "first"], None),
+    (TWINS, "cuda", None, ["-sm", "row"], None),
+    (TWINS, "cuda", None, ["-ot", "blk=CUDA1"], None),
+    ([], "cuda", None, [], None),
 ])
 def test_a_launch_uses_the_cards_its_arguments_name(cards, backend, limit, arguments, fractions):
     described = Backend(backend, "test", "/opt/runtime/server", ())
@@ -528,9 +540,65 @@ def test_a_launch_uses_the_cards_its_arguments_name(cards, backend, limit, argum
 
 
 def test_only_an_auto_model_s_share_of_the_chosen_card_is_credited(tmp_path):
-    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}}, cards=alike_cards(5000))
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}}, cards=alike_cards(24000))
     auto = load(pool, "second")
+    pool.cards = alike_cards(5000)
     assert pool.free_memory_for("first:latest", {"gpu": SMALL}, False).gpu_free_mb == (5000 + auto.estimate_mb // 2,)
+    pool.shutdown()
+
+
+BUSY_CARD_FREE_MB = 2000
+AUTO_MB, PINNED_MB = 20000, 17000
+
+
+def pool_with_an_auto_model_beside_a_busy_card(tmp_path, monkeypatch, pinned, extra_args=(), forgets_the_launch=False):
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": BIG, **pinned}}, backend="rocm", extra_args={"second": list(extra_args)})
+    monkeypatch.setattr(pool, "_cache_mb", lambda plan, model: {"first:latest": PINNED_MB, "second:latest": AUTO_MB}[plan.model.name]
+                        - OVERHEAD_MB)
+
+    def cards():
+        up = [process.poll() is None for process in launcher.launched] + [False, False]
+        on_big, on_small = 18500 * up[0] + PINNED_MB * up[1], 1500 * up[0]
+        return [a_card(BIG, "Twin", 24000, on_big), a_card(SMALL, "Twin", 24000, 24000 - BUSY_CARD_FREE_MB + on_small)]
+
+    pool.cards = cards
+    auto = load(pool, "second")
+    if forgets_the_launch:
+        auto.cards_at_launch = []
+    return pool, auto
+
+
+@pytest.mark.parametrize("forgets_the_launch", [False, True])
+@pytest.mark.parametrize("pinned", [{"gpu_layers": "all"}, {}])
+def test_an_unmeasured_model_split_beside_a_busy_card_makes_way(tmp_path, monkeypatch, pinned, forgets_the_launch):
+    pool, auto = pool_with_an_auto_model_beside_a_busy_card(tmp_path, monkeypatch, pinned, forgets_the_launch=forgets_the_launch)
+    load(pool, "first")
+    assert not auto.alive and loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+def test_an_unmeasured_model_split_no_one_knows_makes_way_before_a_model_larger_than_the_card(tmp_path, monkeypatch):
+    pool, auto = pool_with_an_auto_model_beside_a_busy_card(tmp_path, monkeypatch, {}, forgets_the_launch=True)
+    monkeypatch.setattr(pool, "_cache_mb", lambda plan, model: 30000)
+    load(pool, "first")
+    assert not auto.alive and loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("hides_the_split", ["workers", "projector", "environment"])
+def test_a_split_that_can_not_be_told_counts_in_full(tmp_path, monkeypatch, hides_the_split):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}}, cards=alike_cards(24000))
+    auto = load(pool, "second")
+    pool.cards = alike_cards(5000)
+    if hides_the_split == "workers":
+        auto.plan.workers = (object(),)
+    elif hides_the_split == "projector":
+        auto.plan.model.projector_path = tmp_path / "projector"
+    else:
+        monkeypatch.setenv(f"{RUNTIME_VARIABLE_PREFIX}TENSOR_SPLIT", "1,0")
+    assert pool.free_memory_for("first:latest", {"gpu": SMALL}, False).gpu_free_mb == (5000 + auto.estimate_mb,)
+    assert pool.free_memory_for("first:latest", {"gpu": split()}, False).gpu_free_mb == (24000 + auto.estimate_mb, 5000)
+    auto.plan.workers = ()
     pool.shutdown()
 
 

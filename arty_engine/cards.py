@@ -3,6 +3,7 @@ from .gpu import NVIDIA_BACKENDS, Card, GpuMemory, cards_by_uuid, named_devices,
 from .model_settings import LIST_SEPARATOR, NO_SPLIT, CardShare
 
 NO_DEVICE = "none"
+BY_LAYER = "layer"
 
 
 def listed_card_status(card: Card) -> dict:
@@ -28,26 +29,35 @@ def visible_in_order(cards: list[Card], backend: Backend, environment) -> tuple[
     return cards, alike or backend.name not in NVIDIA_BACKENDS
 
 
-def cards_by_position(cards: list[Card], arguments: list[str]) -> tuple[list[Card], list[float]]:
+def main_card(cards: list[Card], number: str) -> list[Card]:
+    return cards[int(number):][:1] if number.isdigit() else []
+
+
+def can_be_weighed(cards: list[Card]) -> bool:
+    return bool(cards) and len({card.id for card in cards if card.memory}) == len(cards)
+
+
+def fractions_by_arguments(arguments: list[str], cards: list[Card], backend: Backend, environment) -> dict[str, float] | None:
     devices = last_value(arguments, ("-dev", "--device"))
-    used = (devices and named_devices(cards, devices.split(LIST_SEPARATOR))) or cards
-    if last_value(arguments, ("-sm", "--split-mode")) == NO_SPLIT:
-        return used[int(last_value(arguments, ("-mg", "--main-gpu")) or 0):][:1], []
-    split = last_value(arguments, ("-ts", "--tensor-split"))
-    return used, [float(share) for share in split.split(LIST_SEPARATOR)][:len(used)] if split else []
-
-
-def fractions_by_arguments(arguments: list[str], cards: list[Card], backend: Backend, environment) -> dict[str, float]:
-    if last_value(arguments, ("-dev", "--device")) == NO_DEVICE:
+    if devices == NO_DEVICE:
         return {}
-    used, order_is_known = visible_in_order(cards, backend, environment)
-    weights = []
-    if order_is_known:
-        used, weights = cards_by_position(used, arguments)
+    mode = last_value(arguments, ("-sm", "--split-mode")) or BY_LAYER
+    split = last_value(arguments, ("-ts", "--tensor-split"))
+    used, order_is_known = visible_in_order(cards, backend, environment) if cards else ([], False)
+    goes_by_position = devices or split or mode == NO_SPLIT
+    if mode not in (BY_LAYER, NO_SPLIT) or last_value(arguments, ("-ot", "--override-tensor")) or (goes_by_position and not order_is_known):
+        return None
+    if devices:
+        used = named_devices(used, devices.split(LIST_SEPARATOR)) or []
+    if mode == NO_SPLIT:
+        used = main_card(used, last_value(arguments, ("-mg", "--main-gpu")) or "0")
+    if not can_be_weighed(used):
+        return None
+    weights = [float(share) for share in split.split(LIST_SEPARATOR)][:len(used)] if split else []
     if not any(weights):
-        weights = [card.memory.total_mb if card.memory else 0 for card in used]
+        weights = [card.memory.free_mb for card in used]
     whole = sum(weights)
-    return {card.id: weight / whole for card, weight in zip(used, weights) if weight and card.id}
+    return {card.id: weight / whole for card, weight in zip(used, weights) if weight and card.id} if whole > 0 else None
 
 
 def choosable_cards(cards: list[Card], backend: Backend, environment) -> tuple[list[Card], str]:
