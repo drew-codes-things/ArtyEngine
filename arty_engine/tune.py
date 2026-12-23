@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 
 from .config import load_config
+from .keys import client_headers
 from .rename import error_text
 from .tuning import CURRENT, DEFAULT_TOTAL_SECONDS, DEFAULT_TRY_SECONDS
 
@@ -13,7 +14,7 @@ SECONDS_TO_FINISH = 120
 
 def tuned(base_url: str, body: dict) -> dict:
     request = urllib.request.Request(f"{base_url.rstrip('/')}/api/tune", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=client_headers(), method="POST")
     with urllib.request.urlopen(request, timeout=body["total_seconds"] + SECONDS_TO_FINISH) as response:
         return json.loads(response.read())
 

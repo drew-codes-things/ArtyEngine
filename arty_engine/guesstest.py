@@ -14,6 +14,7 @@ from pathlib import Path
 
 from .config import load_config
 from .guessahead import AUTO, UNKNOWN_CARD, Guess
+from .keys import client_headers
 from .rename import error_text
 from .runner import GUESS_TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool, slots_of
 
@@ -272,7 +273,7 @@ def compared(arm, without: LaunchPlan, with_guessing: LaunchPlan) -> dict:
 
 def measured(base_url: str, model: str) -> dict:
     request = urllib.request.Request(f"{base_url.rstrip('/')}/api/guess-test", data=json.dumps({"model": model}).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=client_headers(), method="POST")
     with urllib.request.urlopen(request, timeout=WHOLE_TEST_TIMEOUT_SECONDS) as response:
         return json.loads(response.read())
 

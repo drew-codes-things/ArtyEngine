@@ -241,6 +241,15 @@ def test_the_commands_that_ask_the_engine_send_the_key_of_the_environment(runnin
     assert cli.run(rename) == 1 and "API key is needed" not in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("command", [["tune", CHAT], ["guess-test", CHAT], ["gpu-layout"]])
+def test_the_commands_that_measure_or_place_a_model_send_the_key_too(running, monkeypatch, capsys, command):
+    monkeypatch.setenv(keys.KEY_VARIABLE, "made-up-wrong-key")
+    assert cli.run([*command, "--engine", running.url]) == 1 and "API key is needed" in capsys.readouterr().err
+    monkeypatch.setenv(keys.KEY_VARIABLE, MANAGER)
+    cli.run([*command, "--engine", running.url])
+    assert "API key is needed" not in capsys.readouterr().err
+
+
 def test_every_method_counts_towards_the_requests_a_minute(tmp_path):
     counted = {name: {"hash": hash_of(name), "requests_per_minute": 1} for name in ("GET", "HEAD", "POST", "DELETE")}
     engine = RunningEngine(tmp_path, REPLIES, api_keys=counted)

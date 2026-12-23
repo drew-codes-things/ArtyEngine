@@ -12,6 +12,7 @@ from .cards import choosable_cards, listed_card_status
 from .config import load_config
 from .gguf import GgufError
 from .gpu import Card
+from .keys import client_headers
 from .model_settings import ANY_CARD, GPU_CHOICE, RPC_ALWAYS, SET_BY_POSITION
 from .rename import error_text
 from .runner import is_laid_out_on_the_cpu
@@ -137,7 +138,8 @@ def suggest(engine) -> dict:
 
 
 def asked_layout(base_url: str) -> dict:
-    with urllib.request.urlopen(f"{base_url.rstrip('/')}/api/gpu-layout", timeout=REQUEST_TIMEOUT_SECONDS) as response:
+    request = urllib.request.Request(f"{base_url.rstrip('/')}/api/gpu-layout", headers=client_headers())
+    with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.loads(response.read())
 
 
