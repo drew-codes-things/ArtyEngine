@@ -1,3 +1,4 @@
+import copy
 import json
 
 import pytest
@@ -85,6 +86,13 @@ def test_a_split_uses_no_more_cards_than_it_needs():
     assert [share["id"] for share in chosen(Need("huge", 25000), room=room)["huge"]] == [BIG, SMALL]
 
 
+def test_a_split_takes_its_share_of_the_room_left_on_each_card():
+    needs = [Need("main", 29900, is_main=True), Need("small", 9000)]
+    placed = placements(needs, ROOM, OVERHEAD_MB)
+    assert [share["id"] for share in placed[0].gpu] == [BIG, SMALL]
+    assert "takes turns" in placed[1].why
+
+
 def test_a_model_with_an_obstacle_stays_on_auto_and_says_why():
     placed, = placements([Need("model", obstacle="a reason")], ROOM, OVERHEAD_MB)
     assert (placed.gpu, placed.why) == ("auto", "a reason")
@@ -102,6 +110,23 @@ def test_the_engine_suggests_settings_its_own_config_accepts_and_loads_nothing(e
     assert answer["suggested_vram_budget_mb"] == usable_mb(24576) + usable_mb(12288)
     Config(model_settings=answer["model_settings"])
     assert answer["model_settings"]["qwen3:14b"] == {"gpu": SMALL} and running.launcher.launched == []
+
+
+def test_the_suggestion_does_not_depend_on_what_fills_the_cards_now(engine_for):
+    running = engine_for(two_cards)
+    empty = suggestion(running)
+    running.engine.pool.cards = lambda: [Card(card.id, card.name, GpuMemory(card.memory.total_mb, card.memory.total_mb))
+                                         for card in two_cards()]
+    full = suggestion(running)
+    assert full["model_settings"] == empty["model_settings"] != {}
+    assert full["suggested_vram_budget_mb"] == empty["suggested_vram_budget_mb"]
+
+
+def test_the_suggestion_leaves_the_running_config_as_it_was(engine_for):
+    running = engine_for(two_cards, model_settings={"qwen3:14b": {"parallel": 1}})
+    before = copy.deepcopy(running.engine.pool.config), copy.deepcopy(running.engine.config)
+    assert suggestion(running)["model_settings"]["qwen3:14b"] == {"gpu": SMALL}
+    assert (running.engine.pool.config, running.engine.config) == before
 
 
 def test_a_suggested_split_loads_without_unloading_on_the_cards_it_was_made_for(engine_for):

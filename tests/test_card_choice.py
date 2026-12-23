@@ -268,6 +268,16 @@ def test_a_model_keeps_its_old_copy_when_its_card_has_no_room_for_the_new_one(tm
     pool.shutdown()
 
 
+def test_a_model_keeps_its_old_copy_when_its_card_is_gone(tmp_path):
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}})
+    old = load(pool, "first")
+    pool.cards = lambda: two_cards()[:1]
+    with pytest.raises(LoadError, match="finds no card"):
+        load(pool, "first", ctx=CTX // 2)
+    assert old.alive and loaded(pool) == ["first:latest"] and len(launcher.launched) == 1
+    pool.shutdown()
+
+
 def test_a_load_test_unloads_nothing_when_the_chosen_card_is_full(tmp_path, monkeypatch):
     pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 2 * each)
     second = load(pool, "second")
@@ -323,6 +333,14 @@ def test_a_model_on_another_card_stays_when_freeing_the_chosen_card_also_frees_t
     pool.config.vram_budget_mb = 2 * each
     load(pool, "first")
     assert elsewhere.alive and loaded(pool) == ["first:latest", "second:latest"]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("small_free_mb, runs_on_the_processor", [(1, True), (12000, False)])
+def test_the_processor_check_counts_only_the_chosen_card(tmp_path, small_free_mb, runs_on_the_processor):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}})
+    pool.cards = lambda: [a_card(BIG, "Big", 24576), a_card(SMALL, "Small", small_free_mb)]
+    assert pool._runs_on_the_processor(pool.plan(pool.store.get("first"), CTX)) is runs_on_the_processor
     pool.shutdown()
 
 
