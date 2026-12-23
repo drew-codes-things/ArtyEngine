@@ -235,6 +235,11 @@ The engine does not assume what the runtime calls this. It reads the runtime's `
 of values holds `ngram-` types, choosing `ngram-mod` when it is listed. With a runtime that lists none, nothing is added
 to its command line and the status says so.
 
+Whether a model guesses is decided when it starts, and nothing waits for the help. With `on` and a runtime whose help is
+not known yet, the model starts without guessing, the help is read beside it, and the next start uses it; a help that could
+not be read is tried again at the next start. What was read is kept in `state_dir/guess_lookups.json` until the runtime
+changes. A runtime that is replaced or moved never unloads a model that is running.
+
 ### Measuring
 
 Nothing is measured until the owner asks:
@@ -244,32 +249,38 @@ python -m arty_engine guess-test <model>
 curl -s localhost:11438/api/guess-test -d '{"model": "<model>"}'
 ```
 
-The test unloads every idle model, then loads this one twice, without and with guessing, and asks both the same things
-at temperature 0 with the same seed: a code edit, a rewrite and a free question, three times each, in short answers. It
+The test unloads every idle model, then loads this one twelve times, by turns without and with guessing, and asks at
+temperature 0 with the same seed: a code edit, a rewrite and a free question, in short answers. Each pair of loads gets
+prompts of its own, of the same length and kind, so no runtime is asked the same thing twice, and the first answer after
+each load is thrown away. The runs make two separate measurements of three runs each way, judged on their medians. It
 saves for each kind the tokens per second both ways and the share of guesses the runtime accepted, the extra card memory
 and the extra memory of the runtime process (read on Linux only; `null` where it cannot be read). Like the load test,
 it takes requests only from the engine's own machine, is refused while a model is answering or loading, and stops at once,
 recording nothing, when a request needs the engine.
 
-`auto` switches guessing on only when one kind gains at least 10% and none loses more than 3%, and the answers were the
-same text with and without it. The same comparison is made for a structured answer, a grammar, and, where the model has
+`auto` switches guessing on only when one kind gains at least 10% in both measurements and none loses more than 3% over all
+runs, and the answers were the same text with and without it. The same comparison is made for a structured answer, a grammar, and, where the model has
 them, a tool call and a thinking answer, and with `parallel` above 1 for requests running together. A difference or a
 failure in any of these keeps `auto` off for the model, with the reason in the status. `on` is the owner's own choice
 and stays on; the status then says that the answers differed.
 
-A result belongs to the model file, the card and the runtime version it was measured with. When one of them changes it
-is void, guessing is off again and the status says which changed. Results are kept in `state_dir/guess_ahead.json`.
+A result belongs to the model file, the card, the runtime version and the settings the runtime was started with (such as
+`parallel`, `kv_cache_type`, `gpu_layers`, rope scaling, `extra_args`, the context settings and the runtime's own environment
+variables). When one of them changes it is void, guessing is off again from the next start and the status says which changed.
+A request's own options, such as `num_gpu`, count for the load they cause; its context length does not. Results are kept in
+`state_dir/guess_ahead.json`.
 
 ### What wins, and where it is off
 
 - A model with an entry in `speculative`, a speculation argument in `extra_args`, or the runtime's own environment
   variable for it, keeps exactly that; `guess_ahead` adds nothing.
 - Embedding models never guess.
+- A model that reads pictures would be measured without them, so `auto` leaves it off and it cannot be measured; `on` works.
 - A result measured with the card is not used by `auto` for a request that runs on the processor (`num_gpu: 0`).
 - A model that is spread over RPC workers cannot be measured.
 
 `/api/ps` and `/api/status` show `guess_ahead` for each loaded model: `setting`, `on` and `why` in words. `/api/status`
-also lists under `guess_ahead` every measured or recently requested model with its `measurement`.
+also lists under `guess_ahead` every measured or started model with its `measurement`.
 
 ## Load modes and load times
 
