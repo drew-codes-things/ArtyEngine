@@ -57,6 +57,12 @@ def test_a_process_is_measured_on_each_card_it_uses(tools):
     assert gpu.memory_by_process_and_card("rocm") == {}
 
 
+@pytest.mark.parametrize("unreadable", ["[N/A]", "", "[Not Supported]"])
+def test_a_process_row_without_a_card_id_is_not_counted_as_a_card(tools, unreadable):
+    tools({"nvidia-smi": f"41, 700, {unreadable}\n42, 500, GPU-b\n42, 100, {unreadable}\n"})
+    assert gpu.memory_by_process_and_card("cuda") == {42: {"GPU-b": 500}}
+
+
 def test_the_measured_card_is_the_one_card_memory_reads():
     small, large = gpu.Card("GPU-a", "Small", GpuMemory(8, 0)), gpu.Card("GPU-b", "Large", GpuMemory(16, 0))
     cards = [small, gpu.Card("GPU-c", "Unreadable", None), large]

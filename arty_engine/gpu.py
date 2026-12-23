@@ -456,5 +456,6 @@ def memory_by_process_and_card(backend: str = "cuda") -> dict[int, dict[str, int
             pid, used_mb, card_id = int(row[0]), int(row[1]), row[2]
         except (ValueError, IndexError):
             continue
-        usage.setdefault(pid, {})[card_id] = used_mb
+        if card_id.startswith(UUID_PREFIX):
+            usage.setdefault(pid, {})[card_id] = used_mb
     return usage
