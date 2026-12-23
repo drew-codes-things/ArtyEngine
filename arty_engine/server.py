@@ -22,7 +22,7 @@ from urllib.parse import urlsplit
 from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
-from .capabilities import CapabilityRecord, capability_record
+from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
@@ -186,6 +186,21 @@ class Engine:
     def shown_record(self, model) -> dict:
         record = self.record_of(model)
         return {"capability_record": record.describe()} if record else {}
+
+    def refuse_unserved_chat(self, model, request: dict) -> list[str] | None:
+        record = self.record_of(model)
+        if record is None:
+            return None
+        refusal = chat_refusal(model, record, request)
+        if refusal:
+            raise translate.RequestError(refusal)
+        return record.chat_capabilities()
+
+    def refuse_unserved_embedding(self, model) -> None:
+        record = self.record_of(model)
+        refusal = embedding_refusal(model, record) if record else ""
+        if refusal:
+            raise translate.RequestError(refusal)
 
     def is_installed(self, name: str) -> bool:
         parsed = parse_name(name)
@@ -872,7 +887,7 @@ def make_handler(engine: Engine):
         def _render_only(self, request: dict, model, keep_alive):
             self._check_chat_model(model)
             refuse_remote(model, "a remote server's prompt template isn't known, so it can't be rendered")
-            body = translate.render_body(request, model)
+            body = translate.render_body(request, model, engine.refuse_unserved_chat(model, request))
             options = translate.merged_options(model.params, request.get("options"))
             rendered = engine.with_runner(model, options, keep_alive, lambda runner, load_seconds: post_json(
                 f"{runner.base_url}/apply-template", body, headers=runner.headers))
@@ -915,6 +930,7 @@ def make_handler(engine: Engine):
             refuse_remote(model, "raw and fill-in-the-middle prompts need the model itself, which a remote server doesn't share")
             if request.get("images"):
                 raise ApiError(501, "raw prompts with images aren't supported: send the images through /api/chat instead")
+            engine.refuse_unserved_chat(model, request)
             stream = request.get("stream", True) is not False
             fill_in = bool(request.get("suffix"))
             body = translate.infill_body(request, model, stream) if fill_in else translate.raw_completion_body(request, model, stream)
@@ -944,7 +960,7 @@ def make_handler(engine: Engine):
         def _run_chat(self, request: dict, model, keep_alive, generate: bool, marked: list | None = None):
             self._check_chat_model(model)
             stream = request.get("stream", True) is not False
-            body = translate.chat_body(request, model, stream)
+            body = translate.chat_body(request, model, stream, engine.refuse_unserved_chat(model, request))
             if remote.is_remote(model):
                 body = remote.without_tools_beside_a_format(body)
             options = translate.merged_options(model.params, request.get("options"))
@@ -1025,6 +1041,7 @@ def make_handler(engine: Engine):
             model = engine.runnable_model(request.get("model"))
             if not model.is_embedding:
                 raise ApiError(400, f'"{model.name}" does not support embeddings')
+            engine.refuse_unserved_embedding(model)
             keep_alive = engine.keep_alive(request, model)
             result = {}
 

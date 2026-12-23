@@ -11,6 +11,10 @@ SOUND_KEYS = ("clip.has_audio_encoder", "clip.has_gen_audio_encoder")
 TOOL_TEMPLATE_KEY = "tokenizer.chat_template.tool_use"
 GUESSED_FILE_TYPE = 1024
 LATER_FILE_TYPES = {39: "NVFP4", 40: "Q1_0", 42: "F8_E4M3", 143: "PTQ1_0"}
+IMAGES, AUDIO, IMAGES_OR_AUDIO = "images", "audio", "images or audio"
+IMAGE_PARTS = ("image_url", "input_image", "image")
+AUDIO_PARTS = ("input_audio", "audio_url", "audio")
+FIELDS_WITH_PARTS = ("messages", "input", "prompt")
 
 
 @dataclass(frozen=True)
@@ -28,6 +32,9 @@ class CapabilityRecord:
 
     def describe(self) -> dict:
         return asdict(self)
+
+    def chat_capabilities(self) -> list[str]:
+        return ["completion", *(name for name in ("vision", "tools", "thinking") if getattr(self, name))]
 
 
 def capability_record(store: ModelStore, model: Model) -> CapabilityRecord:
@@ -79,3 +86,42 @@ def quantization_of(facts: GgufInfo) -> str:
         file_type &= ~GUESSED_FILE_TYPE
         return LATER_FILE_TYPES.get(file_type) or quantization_name(file_type)
     return quantization_name(file_type)
+
+
+def media_in(request: dict) -> set[str]:
+    found = set()
+    pending = [request.get(field) for field in FIELDS_WITH_PARTS]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, list):
+            pending.extend(item)
+        elif isinstance(item, dict):
+            if item.get("images") or item.get("type") in IMAGE_PARTS:
+                found.add(IMAGES)
+            if item.get("type") in AUDIO_PARTS:
+                found.add(AUDIO)
+            if item.get("multimodal_data"):
+                found.add(IMAGES_OR_AUDIO)
+            pending += [item.get("content"), item.get("output")]
+    return found
+
+
+def chat_refusal(model: Model, record: CapabilityRecord, request: dict) -> str:
+    if record.embedding or record.reranker:
+        return f'"{model.name}" does not support chat: it is {"a reranking" if record.reranker else "an embedding"} model'
+    if is_speech_model(model):
+        return f'"{model.name}" does not support chat: it is a speech model ({model.architecture})'
+    if request.get("tools") and not record.tools:
+        return f"{model.name} does not support tools: its model file has no chat template that takes tools"
+    media = media_in(request)
+    if IMAGES in media and not record.vision:
+        return f"{model.name} does not support images: it has no part that reads pictures"
+    if AUDIO in media and not record.speech:
+        return f"{model.name} does not support audio: it has no part that handles sound"
+    if IMAGES_OR_AUDIO in media and not (record.vision or record.speech):
+        return f"{model.name} does not support images or audio: it has no part that reads either"
+    return ""
+
+
+def embedding_refusal(model: Model, record: CapabilityRecord) -> str:
+    return f'"{model.name}" does not support embeddings: it is a reranking model' if record.reranker else ""

@@ -489,6 +489,7 @@ class CompatRoutes:
             return
         if model.is_embedding:
             raise RelayError(400, f'"{model.name}" does not support chat')
+        self.engine.refuse_unserved_chat(model, request)
         body = with_model_defaults(request, model)
         body["messages"] = chat_messages(request.get("messages"), model)
         self._relay(model, request, keep_alive, "/v1/chat/completions", body, marked)
@@ -499,6 +500,7 @@ class CompatRoutes:
         self._refuse_remote(model)
         if model.is_embedding:
             raise RelayError(400, f'"{model.name}" does not support completions')
+        self.engine.refuse_unserved_chat(model, request)
         self._relay(model, request, keep_alive, "/v1/completions", with_model_defaults(request, model, "prompt"))
 
     def v1_embeddings(self):
@@ -507,6 +509,7 @@ class CompatRoutes:
         self._refuse_remote(model)
         if not model.is_embedding:
             raise RelayError(400, f'"{model.name}" does not support embeddings')
+        self.engine.refuse_unserved_embedding(model)
         body = {key: value for key, value in request.items() if key not in ("keep_alive", "options")}
         self._relay(model, request, keep_alive, "/v1/embeddings", {**body, "model": model.name})
 
@@ -523,10 +526,12 @@ class CompatRoutes:
         if remote.is_remote(model):
             raise RelayError(501, f"{model.name}: a remote model only answers chats")
 
-    def _runner_post(self, path: str) -> None:
+    def _runner_post(self, path: str, writes_text: bool = False) -> None:
         request = self._body()
         model, keep_alive = self._openai_model(request)
         self._refuse_remote(model)
+        if writes_text:
+            self.engine.refuse_unserved_chat(model, request)
         body = {key: value for key, value in request.items() if key not in ("model", "keep_alive", "options")}
         self._relay(model, request, keep_alive, path, body)
 
@@ -534,6 +539,7 @@ class CompatRoutes:
         request = self._body()
         model, keep_alive = self._openai_model(request)
         self._refuse_remote(model)
+        self.engine.refuse_unserved_chat(model, request)
         body = {**{key: value for key, value in request.items() if key not in ("keep_alive", "options")}, "model": model.name}
 
         def run(runner, load_seconds):
@@ -589,13 +595,14 @@ class CompatRoutes:
         request = self._body()
         model, keep_alive = self._openai_model(request)
         self._refuse_remote(model)
+        self.engine.refuse_unserved_chat(model, request)
         body = {"messages": chat_messages(request.get("messages") or [], model)}
         if request.get("tools"):
             body["tools"] = request["tools"]
         self._relay(model, request, keep_alive, "/apply-template", body)
 
     def infill(self):
-        self._runner_post("/infill")
+        self._runner_post("/infill", writes_text=True)
 
     def _named_model(self, request: dict | None = None):
         name = (request or {}).get("model") or self._query().get("model")

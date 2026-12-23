@@ -269,9 +269,9 @@ def thinking_fields(think, thinking_capable: bool) -> dict:
     return {"chat_template_kwargs": {THINKING_SWITCH: think}}
 
 
-def chat_body(request: dict, model, stream: bool) -> dict:
+def chat_body(request: dict, model, stream: bool, capabilities: list[str] | None = None) -> dict:
     options = merged_options(model.params, request.get("options"))
-    capabilities = model.capabilities
+    capabilities = model.capabilities if capabilities is None else capabilities
     tools = request.get("tools")
     if tools is not None and not isinstance(tools, list):
         raise RequestError("tools must be a list")
@@ -616,8 +616,8 @@ def generate_reply_from_chat(chat: dict) -> dict:
     return chat
 
 
-def render_body(request: dict, model) -> dict:
-    body = chat_body(request, model, stream=False)
+def render_body(request: dict, model, capabilities: list[str] | None = None) -> dict:
+    body = chat_body(request, model, stream=False, capabilities=capabilities)
     body.pop("stream", None)
     return body
 

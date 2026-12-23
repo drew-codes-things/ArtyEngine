@@ -25,7 +25,7 @@
 | `load_timeout_seconds` | `600` | How long a model may take to load |
 | `main_model` | empty | A model the engine keeps loaded ([below](#the-main-model-and-idle-models)); empty for none |
 | `prompt_disk_mb` | `2048` | The most disk all saved fixed prompts together may take ([below](#the-fixed-prompt-on-disk)); `0` turns saving off for every model |
-| `capability_records` | `false` | `true` shows what each model can do in the model lists and the status ([how](api.md#what-a-model-can-do)) |
+| `capability_records` | `false` | `true` shows what each model can do in the model lists and the status, and refuses requests a model cannot serve ([how](api.md#what-a-model-can-do)) |
 | `trainer_url` | empty | A controller that gets `/busy` and `/done` around GPU requests; empty for none |
 | `pull_rate_bytes` | `4000000` | Download cap for pulls in bytes per second; `0` for no cap |
 | `pull_keep_free_mb` | `2048` | A pull is refused (507) before it downloads anything when it would leave less than this free on the store's disk |
