@@ -977,6 +977,7 @@ def make_handler(engine: Engine):
                                       "done": True})
                 return True
             if keep_alive == 0:
+                self._refuse_without_manage(f"unload {model.name}")
                 engine.pool.unload(model.name)
                 self._send_json(200, {"model": model.name, "created_at": translate.now_iso(), **reply, "done_reason": "unload", "done": True})
                 return True

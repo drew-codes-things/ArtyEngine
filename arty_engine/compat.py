@@ -377,6 +377,10 @@ class CompatRoutes:
         if self.key and self.key.models and not any(self._names(listed, model) for listed in self.key.models):
             raise RelayError(403, f"the key {self.key.name} may not use {model.name}")
 
+    def _refuse_without_manage(self, action: str) -> None:
+        if self.key and not self.key.manage:
+            raise RelayError(403, f"the key {self.key.name} may not {action}; that needs a key with manage")
+
     def _names(self, listed: str, model) -> bool:
         return self.engine.resolved_name(listed) == model.name
 

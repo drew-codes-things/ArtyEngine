@@ -255,3 +255,37 @@ def test_every_method_counts_towards_the_requests_a_minute(tmp_path):
 def test_asking_whether_a_blob_is_there_needs_a_managing_key(running):
     path = f"/api/blobs/sha256:{'0' * 64}"
     assert ask(running, path, PLAIN, method="HEAD")[0] == 403 and ask(running, path, MANAGER, method="HEAD")[0] == 404
+
+
+@pytest.mark.parametrize("path,body", [("/api/generate", {}), ("/api/generate", {"prompt": ""}), ("/api/chat", {}), ("/api/chat", {"messages": []})])
+@pytest.mark.parametrize("keep_alive", [0, "0s"])
+def test_only_a_managing_key_cuts_the_answer_of_another_key_short(tmp_path, path, body, keep_alive):
+    started, may_finish, answers = threading.Event(), threading.Event(), []
+
+    def slow(body):
+        started.set()
+        may_finish.wait(20)
+        return REPLIES["/v1/chat/completions"]
+    engine = RunningEngine(tmp_path, {"/v1/chat/completions": slow}, api_keys=KEYS, default_keep_alive="-1", drain_seconds=600)
+    chat = {"model": CHAT, "messages": MESSAGES, "stream": False}
+    unload = {"model": CHAT, "keep_alive": keep_alive, **body}
+    asking = threading.Thread(target=lambda: answers.append(ask(engine, "/api/chat", MANAGER, chat)))
+    try:
+        asking.start()
+        assert started.wait(20)
+        runner = engine.engine.pool.loaded()[0]
+        status, answer = ask(engine, path, PLAIN, unload)
+        assert status == 403 and "may not unload qwen3:14b; that needs a key with manage" in answer["error"]
+        assert not runner.unload_requested and runner.cancel_at is None
+        assert ask(engine, path, MANAGER, unload)[0] == 200 and runner.cancel_at is not None
+        may_finish.set()
+        asking.join(20)
+        assert answers[0][0] == 200
+    finally:
+        may_finish.set()
+        engine.close()
+
+
+def test_a_key_without_manage_still_says_how_long_its_own_answer_keeps_the_model(running):
+    chat = {"model": CHAT, "messages": MESSAGES, "stream": False, "keep_alive": 0}
+    assert ask(running, "/api/chat", PLAIN, chat)[0] == 200 and ask(running, "/api/generate", PLAIN, {"model": CHAT})[0] == 200
