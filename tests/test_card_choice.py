@@ -354,6 +354,58 @@ def test_a_model_keeps_its_old_copy_when_its_card_has_no_room_for_the_new_one(tm
     pool.shutdown()
 
 
+def test_unloading_never_counts_as_more_room_than_the_card_has(tmp_path):
+    pool, launcher = make_pool(tmp_path, ALL_ON_SMALL)
+    second = load(pool, "second")
+    total = least_on_card_mb(pool) - 1
+    pool.cards = lambda: [a_card(SMALL, "Small", total, 100)]
+    with pytest.raises(LoadError, match=f"no room for first:latest on its chosen cards.*only {total} MiB"):
+        load(pool, "first")
+    assert second.alive and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_model_whose_runtime_died_is_not_counted_as_room_to_free(tmp_path):
+    pool, launcher = make_pool(tmp_path, ALL_ON_SMALL)
+    dead = load(pool, "second")
+    dead.process.terminate()
+    pool.cards = lambda: [a_card(SMALL, "Small", 12000, 11000)]
+    with pytest.raises(LoadError, match="no room for first:latest on its chosen cards.*only 1000 MiB"):
+        load(pool, "first")
+    assert pool.evictions == 0 and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_model_s_own_busy_copy_is_not_one_of_the_models_in_its_way(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: each)
+    own, _ = pool.acquire(pool.store.get("first"), CTX)
+    with pytest.raises(LoadError, match="still answering another request with different settings"):
+        load(pool, "first", ctx=CTX // 2)
+    assert own.alive and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_model_over_the_budget_still_loads_on_its_card_when_nothing_is_busy(tmp_path, monkeypatch):
+    pool, _, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: each)
+    pool.config.vram_budget_mb = each - 1
+    load(pool, "first")
+    assert loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+def test_the_card_is_checked_again_once_the_old_copy_is_gone(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 4 * each)
+    old, idle = load(pool, "first"), load(pool, "third")
+    busy, _ = pool.acquire(pool.store.get("second"), CTX)
+    read = pool.cards
+    pool.cards = lambda: [a_card(card.id, card.name, card.memory.total_mb,
+                                 card.memory.used_mb + (0 if old.alive else 2 * each)) for card in read()]
+    with pytest.raises(LoadError, match="models in its way are busy"):
+        load(pool, "first", ctx=2 * CTX)
+    assert not old.alive and idle.alive and busy.alive and len(launcher.launched) == 3
+    pool.shutdown()
+
+
 def test_a_model_keeps_its_old_copy_when_its_card_is_gone(tmp_path):
     pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}})
     old = load(pool, "first")
