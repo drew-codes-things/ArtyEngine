@@ -113,3 +113,38 @@ def test_any_card_memory_tries_nvidia_then_amd(tools):
     usage = {"total_vram": "2048 MB", "used_vram": "48 MB"}
     tools({"amd-smi": json.dumps([{"mem_usage": usage}])})
     assert gpu.any_card_memory() == GpuMemory(total_mb=2048, used_mb=48, source="amd-smi")
+
+
+def test_the_nvidia_listing_gives_each_card_its_id_name_and_memory(tools):
+    fake = tools({"nvidia-smi": "GPU-aa11-22, 24576, 1000, Test Card 24\nGPU-bb33-44, 12288, 300, Test Card, 12\n"})
+    assert gpu.listed_cards("cuda") == [gpu.Card("GPU-aa11-22", "Test Card 24", GpuMemory(24576, 1000, "nvidia-smi")),
+                                        gpu.Card("GPU-bb33-44", "Test Card, 12", GpuMemory(12288, 300, "nvidia-smi"))]
+    assert len(fake.calls) == 1
+
+
+def test_a_card_whose_memory_or_id_cannot_be_read_is_still_listed(tools):
+    tools({"nvidia-smi": "GPU-aa11, [N/A], [N/A], Shared Memory Card\n[N/A], 8192, 0, No Id Card\nbroken\n"})
+    assert gpu.listed_cards("cuda") == [gpu.Card("GPU-aa11", "Shared Memory Card", None),
+                                        gpu.Card("", "No Id Card", GpuMemory(8192, 0, "nvidia-smi"))]
+
+
+def test_the_amd_listing_builds_ids_from_the_unique_id_in_sysfs(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu, "driver_name", lambda device: gpu.AMD_DRIVER)
+    monkeypatch.setattr(gpu, "DRM_FOLDER", tmp_path)
+    described = {"card0": {"unique_id": "AB12CD34EF56AB12", "product_name": "Test Radeon", "mem_info_vram_total": 16 * GIB,
+                           "mem_info_vram_used": GIB},
+                 "card1": {"unique_id": "0000000000000000", "device": "0x744c"}, "card2": {}}
+    for card, files in described.items():
+        (tmp_path / card / "device").mkdir(parents=True)
+        for name, value in files.items():
+            (tmp_path / card / "device" / name).write_text(f"{value}\n")
+    listed = [gpu.Card("GPU-ab12cd34ef56ab12", "Test Radeon", GpuMemory(16384, 1024, "sysfs card0")),
+              gpu.Card("", "AMD card 0x744c", None), gpu.Card("", "AMD card", None)]
+    assert gpu.listed_cards("rocm") == gpu.listed_cards("vulkan") == listed
+
+
+def test_a_machine_without_a_readable_card_lists_none(tools):
+    fake = tools({})
+    assert gpu.listed_cards("cuda") == []
+    calls = len(fake.calls)
+    assert gpu.listed_cards("cpu") == [] and len(fake.calls) == calls

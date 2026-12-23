@@ -668,6 +668,7 @@ def make_handler(engine: Engine):
             self._send_json(200, {"version": VERSION, "gpu_backend": backend.name,
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
+                                  "cards": [listed_card_status(card) for card in engine.pool.cards()],
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
@@ -1184,6 +1185,11 @@ def card_status(memory: gpu.GpuMemory | None) -> dict | None:
     if memory is None:
         return None
     return {"free_mb": memory.free_mb, "total_mb": memory.total_mb, "source": memory.source}
+
+
+def listed_card_status(card: gpu.Card) -> dict:
+    return {"id": card.id or None, "name": card.name, "free_mb": card.memory.free_mb if card.memory else None,
+            "total_mb": card.memory.total_mb if card.memory else None}
 
 
 def describe_memory(memory: gpu.GpuMemory | None) -> str:

@@ -1,4 +1,5 @@
 import json
+import re
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,6 +20,7 @@ ROCM_SMI_USED = "VRAM Total Used Memory (B)"
 AMD_SMI_UNITS = ("MB", "MiB")
 NVIDIA_BACKENDS = ("cuda",)
 AMD_BACKENDS = ("rocm", "vulkan")
+AMD_UNIQUE_ID = re.compile(r"[0-9a-f]{16}")
 
 
 @dataclass
@@ -30,6 +32,13 @@ class GpuMemory:
     @property
     def free_mb(self) -> int:
         return self.total_mb - self.used_mb
+
+
+@dataclass(frozen=True)
+class Card:
+    id: str
+    name: str
+    memory: GpuMemory | None
 
 
 def _output(command: list[str]) -> str | None:
@@ -62,6 +71,17 @@ def nvidia_uuids() -> list[str]:
 
 def nvidia_names() -> list[str]:
     return [row[0] for row in _query(["--query-gpu=name"]) if row]
+
+
+def nvidia_listed_cards() -> list[Card]:
+    listed = []
+    for row in _query(["--query-gpu=uuid,memory.total,memory.used,name"]):
+        if len(row) < 4:
+            continue
+        uuid, total, used, *name = row
+        memory = GpuMemory(int(total), int(used), "nvidia-smi") if total.isdigit() and used.isdigit() else None
+        listed.append(Card(uuid if uuid.startswith(UUID_PREFIX) else "", ", ".join(name), memory))
+    return listed
 
 
 def nvidia_compute_capabilities() -> list[tuple[int, int]]:
@@ -182,14 +202,35 @@ def _sysfs_number(path: Path) -> int | None:
         return None
 
 
+def _sysfs_card_memory(card: Path) -> GpuMemory | None:
+    total = _sysfs_number(card / "device" / "mem_info_vram_total")
+    used = _sysfs_number(card / "device" / "mem_info_vram_used")
+    if not total or used is None:
+        return None
+    return GpuMemory(total_mb=total // MIB, used_mb=used // MIB, source=f"sysfs {card.name}")
+
+
 def sysfs_cards(drm: Path | None = None) -> list[GpuMemory]:
-    cards = []
-    for card in amd_cards(drm):
-        total = _sysfs_number(card / "device" / "mem_info_vram_total")
-        used = _sysfs_number(card / "device" / "mem_info_vram_used")
-        if total and used is not None:
-            cards.append(GpuMemory(total_mb=total // MIB, used_mb=used // MIB, source=f"sysfs {card.name}"))
-    return cards
+    return [memory for memory in map(_sysfs_card_memory, amd_cards(drm)) if memory]
+
+
+def _amd_card_id(card: Path) -> str:
+    unique_id = _text(card / "device" / "unique_id").lower()
+    return f"{UUID_PREFIX}{unique_id}" if AMD_UNIQUE_ID.fullmatch(unique_id) and int(unique_id, 16) else ""
+
+
+def amd_listed_cards(drm: Path | None = None) -> list[Card]:
+    return [Card(_amd_card_id(card),
+                 _text(card / "device" / "product_name") or f"AMD card {_text(card / 'device' / 'device')}".rstrip(),
+                 _sysfs_card_memory(card)) for card in amd_cards(drm)]
+
+
+def listed_cards(backend: str = "cuda") -> list[Card]:
+    if backend in NVIDIA_BACKENDS:
+        return nvidia_listed_cards()
+    if backend in AMD_BACKENDS:
+        return amd_listed_cards()
+    return []
 
 
 def sysfs_memory(drm: Path | None = None) -> GpuMemory | None:
