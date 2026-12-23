@@ -72,7 +72,8 @@ file and the chat template the engine uses for it:
 The engine then answers 400, before loading anything, to a request the model cannot serve: pictures, sound or tools to
 a model without them, text requests to an embedding, reranking or speech model, and embeddings from a reranking model.
 This covers the `/api` and `/v1` routes, `/completion`, `/infill` and `/apply-template`. Remote models have no record and
-are not checked.
+are not checked. A projector or chat template given through `extra_args` is not read either, so leave the setting off when
+a model gets one that way.
 
 `tools/model_matrix.py` is the check to run before a release. It asks a running engine for a short answer of every kind
 each installed model can give, checks that pictures and tools it cannot take are refused, prints one line per model and
