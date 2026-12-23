@@ -223,7 +223,7 @@ def test_the_start_log_says_what_models_on_the_processor_get(tmp_path, monkeypat
         def serve_forever(self):
             pass
 
-    monkeypatch.setattr(server, "ThreadingHTTPServer", ServesNothing)
+    monkeypatch.setattr(server, "EngineServer", ServesNothing)
     monkeypatch.setattr(server.signal, "signal", lambda *arguments: None)
     monkeypatch.setattr(runner_module, "read_processor", hybrid)
     config = Config(listen="127.0.0.1:0", store=str(build_store(tmp_path / "own")), state_dir=str(tmp_path / "state"),

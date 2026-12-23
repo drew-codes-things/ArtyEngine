@@ -54,6 +54,7 @@ EXTERNAL_RUNTIME = "external"
 PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 SUCCESS = {"status": "success"}
+LISTEN_BACKLOG = 1024
 
 
 class ApiError(Exception):
@@ -95,6 +96,10 @@ class TrainerClient:
             self._post("/done", request_id, TRAINER_DONE_TIMEOUT_SECONDS)
         except (urllib.error.URLError, OSError, ValueError) as error:
             log.warning("couldn't tell the trainer controller a request finished: %s", error)
+
+
+class EngineServer(ThreadingHTTPServer):
+    request_queue_size = LISTEN_BACKLOG
 
 
 class Engine:
@@ -1277,7 +1282,7 @@ def serve(config: Config) -> None:
     engine.warm.start()
     engine.remotes.start_checks()
     host, port = config.listen.rsplit(":", 1)
-    server = ThreadingHTTPServer((host, int(port)), make_handler(engine))
+    server = EngineServer((host, int(port)), make_handler(engine))
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, exit_on_terminate)
     try:
