@@ -1,6 +1,9 @@
+import copy
 import logging
 from collections import deque
 from pathlib import Path
+
+from .scrub import HIDDEN
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 MOST_LINES = 5000
@@ -17,6 +20,18 @@ def lines_in(raw: bytes) -> list[str]:
     return [line.rstrip(b"\r").decode("utf-8", errors="replace") for line in raw.split(LINE_END)]
 
 
+class NotForTheApi(str):
+    pass
+
+
+def for_the_api(record: logging.LogRecord) -> logging.LogRecord:
+    if not isinstance(record.args, tuple):
+        return record
+    shown = copy.copy(record)
+    shown.args = tuple(HIDDEN if isinstance(value, NotForTheApi) else value for value in record.args)
+    return shown
+
+
 class RecentLog(logging.Handler):
     def __init__(self):
         super().__init__()
@@ -26,7 +41,7 @@ class RecentLog(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            lines = self.format(record).splitlines()
+            lines = self.format(for_the_api(record)).splitlines()
         except Exception:
             self.handleError(record)
             return

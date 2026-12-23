@@ -1,6 +1,7 @@
 import http.client
 import json
 import logging
+import socket
 import threading
 import time
 import urllib.request
@@ -9,12 +10,13 @@ import pytest
 
 from arty_engine import logs, server
 from arty_engine.logs import LogFileReader, RecentLog, RecentLogReader
-from arty_engine.scrub import CUT, MOST_LINE_CHARS, capped, hide_secrets, scrub
+from arty_engine.scrub import CUT, MOST_LINE_CHARS, capped, hide_secrets, line_to_show, scrub
 from engine_harness import RunningEngine, error_of, http_json
 
 MODEL = "qwen3:14b"
 WAIT_SECONDS = 20
 MEGABYTE = 1024 * 1024
+SHORT, LONG = "m4deUpX", "m4deUp" * 7
 MOST_SCRUB_SECONDS = 10
 RUNTIME_WORD = "ll" + "ama"
 
@@ -187,10 +189,12 @@ def test_a_slow_reader_of_the_engine_log_gets_what_is_still_kept(monkeypatch):
                                    "authorization", "authorization:", "authorization: bearer ", "bearer ", "cookie", "x-a", "key ", "key=",
                                    "secret", "password", "prompt", "a", "A1", "a.", "eyJ", "sk-", "ghp_", "-----BEGIN ", "PRIVATE KEY",
                                    f"{RUNTIME_WORD}-", f"{RUNTIME_WORD} ", f"{RUNTIME_WORD}:", RUNTIME_WORD, f"lib{RUNTIME_WORD}"])
-def test_a_hostile_line_of_a_megabyte_is_scrubbed_in_linear_time(piece):
+def test_a_hostile_line_of_a_megabyte_is_scrubbed_in_linear_time(piece, monkeypatch):
     line = "/" + piece * (MEGABYTE // len(piece)) + "\n"
     started = time.perf_counter()
     hide_secrets(scrub(line))
+    monkeypatch.setattr("arty_engine.scrub.MOST_LINE_CHARS", 2 * MEGABYTE)
+    line_to_show(line)
     assert time.perf_counter() - started < MOST_SCRUB_SECONDS
 
 
@@ -214,3 +218,57 @@ def test_a_long_line_is_cut_before_the_word_that_does_not_fit():
     assert capped(fits) == fits and capped("b " + fits) == "b" + CUT
     cut = capped("some words " * MOST_LINE_CHARS)
     assert len(cut) <= MOST_LINE_CHARS and cut.endswith("words" + CUT) and capped(cut) == cut
+
+
+@pytest.mark.parametrize("line", [
+    f"Authorization: Token {SHORT}", f"Authorization: Bearer {SHORT}", f"Authorization: Basic {SHORT}", f"Authorization: {SHORT}",
+    f'Authorization: Digest username="bob", response="{SHORT}"', f"Proxy-Authorization: Basic {SHORT}", f'{{"authorization": "Token {SHORT}"}}',
+    f"('Authorization', 'Token {SHORT}')", f"authorization=ApiKey {SHORT}", f"bearer {SHORT}{SHORT}", f"X-Api-Key: {SHORT}",
+    f"x-auth-token: {SHORT}", f"Cookie: a=1; session={SHORT}", f"Set-Cookie: sid={SHORT}; Path=/", f"{{'cookie': 'a={SHORT}'}}",
+    f'{{"token":"{SHORT}"}}', f'{{\\"token\\": \\"{SHORT}\\"}}', f"token={SHORT}", f"token: {SHORT}", f"id_token={SHORT}",
+    f"access_token={SHORT}", f"refresh_token: {SHORT}", f"HF_TOKEN={SHORT}", f"api_key={SHORT}", f"apiKey: {SHORT}", f'"api-key": "{SHORT}"',
+    f"aws_secret_access_key={SHORT}", f"aws_access_key_id={SHORT}", f"AKIA{SHORT}{SHORT}", f"client_secret={SHORT}", f"private_key: {SHORT}",
+    f"password={SHORT}", f'password = "two words {SHORT}"', f"PGPASSWORD={SHORT}", f"passphrase: {SHORT}", f"--api-key {SHORT}",
+    f"--hf-token {SHORT}", f"--password '{SHORT}'", f"gho_{SHORT}{SHORT}", f"ghp_{SHORT}{SHORT}", f"github_pat_{SHORT}{SHORT}",
+    f"glpat-{SHORT}{SHORT}", f"xoxb-{SHORT}{SHORT}", f"sk-{SHORT}{SHORT}", f"hf_{SHORT}{SHORT}", f"eyJ{SHORT}.eyJ{SHORT}.{SHORT}",
+    f"-----BEGIN PRIVATE KEY-----\\n{SHORT}\\n-----END PRIVATE KEY-----", f"https://bob:{SHORT}@files.example/a", f"sent {LONG} on",
+])
+def test_no_part_of_a_secret_is_shown(line):
+    shown = line_to_show(f"the runtime said {line}")
+    assert SHORT not in shown and shown.startswith("the runtime said ") and "(hidden)" in shown
+
+
+@pytest.mark.parametrize("line,shown", [
+    ("GET /api/tags?name=bob&x=%20y HTTP/1.1", "GET /api/tags?(hidden) HTTP/1.1"),
+    ("Cookie: theme=dark; user=bob", "Cookie: (hidden)"), ("User-Agent: a browser of bob", "User-Agent: (hidden)"),
+    ("Invalid header value b'two words'", "Invalid header value (hidden)"),
+    ('request: {"model": "a", "messages": [{"content": "dear diary"}]}', "request: (hidden)"),
+    ('{"model": "a", "prompt": "dear diary"}', '{"model": "a", "prompt": (hidden)'),
+    ("formatted_prompt: dear diary", "formatted_prompt: (hidden)"), ("prompt 'dear diary'", "prompt '(hidden)"),
+    ("a <|im_start|>user dear diary", "a <|im_start|>(hidden)"),
+])
+def test_queries_headers_and_prompts_are_dropped_whole(line, shown):
+    assert line_to_show(line) == shown
+
+
+@pytest.mark.parametrize("line", [
+    "2026-12-23 06:55:23,123 WARNING arty-engine.promptdisk the fixed prompt of a:1 is kept", "eos_token = 151645", "tokens: 12",
+    "slot print_timing: prompt eval time = 32.5 ms / 12 tokens", "new prompt, n_ctx_slot = 4096", "print_info: EOS token = 151645",
+    "llm_load: n_ctx_context: 4096", "system_info: n_threads = 8", "loaded a:1 in 3.2s on port 4000", "is it there? yes",
+])
+def test_lines_that_say_how_the_engine_does_are_shown_whole(line):
+    assert line_to_show(line) == line
+
+
+def test_the_engine_log_never_takes_in_a_query_or_a_header(running, caplog):
+    caplog.set_level(logging.DEBUG, logger="arty-engine")
+    asked_for, header = "made-up-query", "made-up-header"
+    assert asked(running, {"Host": f"{header}.example"}, f"/api/tags?a={asked_for}")[0] == 403
+    assert asked(running, {"Host": "localhost", "Origin": f"http://{header}.example"}, f"/api/tags?a={asked_for}")[0] == 403
+    assert asked(running, {"Host": "localhost", "Cookie": header}, f"/no/such/route?a={asked_for}")[0] == 404
+    with socket.create_connection(running.http.server_address, timeout=WAIT_SECONDS) as connection:
+        connection.sendall(f"GET /a?b=c {asked_for} HTTP/1.1\r\n\r\n".encode())
+        assert b"400" in connection.recv(MEGABYTE)
+    shown = json.dumps(http_json(f"{running.url}/api/logs"))
+    assert asked_for not in shown + caplog.text and header not in shown
+    assert shown.count("refused GET /api/tags (allowed_hosts, allowed_origins): (hidden)") == 2 and "GET /no/such/route: 404" in shown

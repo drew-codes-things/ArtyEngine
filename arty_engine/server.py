@@ -27,7 +27,7 @@ from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
 from .keys import KeyLimitReached, KeyRing, presented_key
-from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, RecentLog, RecentLogReader
+from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, NotForTheApi, RecentLog, RecentLogReader
 from .model_settings import LOADS_WITH
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
@@ -36,7 +36,7 @@ from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
-from .scrub import capped, hide_secrets, scrub
+from .scrub import line_to_show, scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
 from .warm import WarmKeeper
 
@@ -557,8 +557,14 @@ def make_handler(engine: Engine):
         server_version = f"arty-engine/{VERSION}"
         engine = None
 
-        def log_message(self, format, *args):
-            log.debug("%s", format % args)
+        def _path_without_query(self) -> str:
+            return getattr(self, "path", "").partition("?")[0]
+
+        def log_request(self, code="-", size="-"):
+            log.debug("%s %s: %d", self.command, self._path_without_query(), code)
+
+        def log_error(self, format, *args):
+            log.debug("a request could not be read or was not finished in time")
 
         def _send_json(self, status: int, payload: dict) -> None:
             data = json.dumps(payload).encode()
@@ -621,7 +627,7 @@ def make_handler(engine: Engine):
             try:
                 refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
                 if refusal:
-                    log.warning("refused %s %s: %s", self.command, path, refusal)
+                    log.warning("refused %s %s (allowed_hosts, allowed_origins): %s", self.command, path, NotForTheApi(refusal))
                     raise ApiError(403, refusal)
                 with self._key_in_use(path):
                     if handler is None:
@@ -673,7 +679,7 @@ def make_handler(engine: Engine):
             try:
                 self._send_json(status, openai_error(status, message) if self._wants_openai_errors() else {"error": message})
             except (BrokenPipeError, ConnectionResetError):
-                log.info("client went away before the %d answer to %s %s", status, self.command, self.path)
+                log.info("client went away before the %d answer to %s %s", status, self.command, self._path_without_query())
 
         def do_GET(self):
             self._dispatch({"/": self.root, "/api/tags": self.tags, "/api/ps": self.ps, "/api/version": self.version,
@@ -686,7 +692,7 @@ def make_handler(engine: Engine):
             path = urlsplit(self.path).path
             refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
             if refusal:
-                log.warning("refused HEAD %s: %s", path, refusal)
+                log.warning("refused HEAD %s (allowed_hosts, allowed_origins): %s", path, NotForTheApi(refusal))
                 status = 403
             elif engine.keys.keys and path not in PATHS_WITHOUT_A_KEY and engine.keys.find(presented_key(self.headers)) is None:
                 log.warning("refused HEAD %s from %s: no valid API key", path, self.client_address[0])
@@ -787,7 +793,7 @@ def make_handler(engine: Engine):
 
         def _safe_lines(self, lines: list[str]) -> list[str]:
             keys = engine.pool.runner_keys() if lines else set()
-            return [hide_secrets(scrub(capped(line)), keys) for line in lines]
+            return [line_to_show(line, keys) for line in lines]
 
         def _follow_log(self, reader, count: int) -> None:
             self._start_stream()
