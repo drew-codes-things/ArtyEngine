@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import signal
 import subprocess
 from dataclasses import dataclass
@@ -11,7 +12,8 @@ DXG_DEVICE = "dev/dxg"
 KFD_DEVICE = "dev/kfd"
 ROCM, CUDA = "rocm", "cuda"
 LABEL = "AMD card through WSL"
-ROCMINFO = ("rocminfo",)
+ROCMINFO = "rocminfo"
+ROCM_FOLDER_VARIABLE, USUAL_ROCM_FOLDER = "ROCM_PATH", "/opt/rocm"
 TOOL_TIMEOUT_SECONDS = 20
 KIB_PER_MIB = 1024
 LIBRARY_PATH = "LD_LIBRARY_PATH"
@@ -61,6 +63,11 @@ def output_of(command) -> str | None:
     return output if process.returncode == 0 else None
 
 
+def rocminfo_program() -> str:
+    rocm_folder = os.environ.get(ROCM_FOLDER_VARIABLE) or USUAL_ROCM_FOLDER
+    return shutil.which(ROCMINFO) or shutil.which(ROCMINFO, path=f"{rocm_folder}/bin") or ROCMINFO
+
+
 def field_of(agent: str, name: str) -> str:
     found = re.search(rf"^ *{name}:[ \t]*(.*?)[ \t]*$", agent, re.M)
     return found.group(1) if found else ""
@@ -82,7 +89,7 @@ def cards_in(listing: str) -> list[WslCard]:
 
 @lru_cache(maxsize=1)
 def fitted_cards() -> tuple[WslCard, ...]:
-    return tuple(cards_in(output_of(ROCMINFO) or ""))
+    return tuple(cards_in(output_of((rocminfo_program(),)) or ""))
 
 
 def cards(root: Path | None = None) -> list[WslCard]:

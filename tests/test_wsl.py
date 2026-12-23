@@ -1,5 +1,6 @@
 import json
 import time
+from pathlib import Path
 
 import pytest
 
@@ -12,7 +13,7 @@ from arty_engine.hardware import read_hardware
 from arty_engine.runner import RunnerPool
 from arty_engine.store import ModelStore
 from fake_machines import (BIG_CARD, INTEGRATED_CARD, ROCM_RUNTIMES, VULKAN_RUNTIMES, WSL_LIBRARIES, amd_smi_usage, engine_on,
-                           on_wsl, tool)
+                           on_wsl, printing, rocminfo_listing, tool)
 from fake_runner import FakeLauncher
 from fake_store import build_store
 
@@ -160,6 +161,38 @@ def test_a_hanging_rocminfo_is_given_up_once_and_not_asked_again(tmp_path, monke
     started = time.monotonic()
     assert resolved(root).name == "cpu" and Machine(root=root).wsl_cards() == [] and gpu.card_memory("rocm") is None
     assert time.monotonic() - started < 10 and (tmp_path / "asked").read_text() == "asked\n"
+
+
+def is_running(pid: int) -> bool:
+    try:
+        return (Path("/proc") / str(pid) / "stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def test_a_hanging_rocminfo_leaves_none_of_its_own_programs_behind(tmp_path, monkeypatch):
+    root = on_wsl(tmp_path, monkeypatch)
+    tool(tmp_path / "wsl-tools", "rocminfo", f"sleep 30 &\necho $! > {tmp_path}/helper\nwait")
+    monkeypatch.setattr(wsl, "TOOL_TIMEOUT_SECONDS", 1)
+    assert Machine(root=root).wsl_cards() == []
+    helper = int((tmp_path / "helper").read_text())
+    deadline = time.monotonic() + 5
+    while is_running(helper) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not is_running(helper)
+
+
+@pytest.mark.parametrize("variable", ["ROCM_PATH", ""], ids=["the image's folder", "the usual folder"])
+def test_rocminfo_outside_the_path_is_found_in_the_rocm_folder(tmp_path, monkeypatch, variable):
+    root, rocm = on_wsl(tmp_path, monkeypatch), tmp_path / "rocm"
+    tool(rocm / "bin", "rocminfo", printing(rocminfo_listing(BIG_CARD)))
+    monkeypatch.delenv("ROCM_PATH", raising=False)
+    if variable:
+        monkeypatch.setenv(variable, str(rocm))
+    else:
+        assert wsl.USUAL_ROCM_FOLDER == "/opt/rocm"
+        monkeypatch.setattr(wsl, "USUAL_ROCM_FOLDER", str(rocm))
+    assert [card.target for card in Machine(root=root).wsl_cards()] == ["gfx1100"]
 
 
 def test_a_failing_rocminfo_shows_no_card(tmp_path, monkeypatch):
