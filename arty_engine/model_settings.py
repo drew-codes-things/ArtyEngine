@@ -1,4 +1,5 @@
 import math
+import sys
 
 from .durations import parse_keep_alive
 from .store import ModelNotFound, parse_name
@@ -29,9 +30,11 @@ def whole(lowest: int = 0):
     return check
 
 
-def positive_number(value, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+def positive_number(value, name: str, most: float = sys.float_info.max) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not value > 0:
         raise ValueError(f"{name} must be a number above 0")
+    if value > most:
+        raise ValueError(f"{name} must be at most {most}")
     return value
 
 

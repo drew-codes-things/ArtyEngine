@@ -117,8 +117,7 @@ class Limits:
 
     def __post_init__(self):
         for name, longest in (("try_seconds", LONGEST_TRY_SECONDS), ("total_seconds", LONGEST_TOTAL_SECONDS)):
-            if positive_number(getattr(self, name), name) > longest:
-                raise ValueError(f"{name} must be at most {longest}")
+            positive_number(getattr(self, name), name, longest)
 
 
 @dataclass(frozen=True)

@@ -296,6 +296,11 @@ def test_limits_out_of_bounds_are_refused(limits):
         Limits(**limits)
 
 
+def test_a_number_too_large_for_a_float_is_refused_in_the_config_as_well():
+    with pytest.raises(ValueError, match="rope_scale must be at most"):
+        Config(model_settings={MODEL: {"rope_scale": 10 ** 400}})
+
+
 def test_a_value_that_needs_more_memory_than_is_free_is_never_launched(tmp_path):
     pool, launcher = make_pool(tmp_path, tensors=ONLY_DENSE, ram_mb=None, free_mb=512 + 10 + WEIGHTS_MB + 12)
     result = tuned(pool)
@@ -719,6 +724,12 @@ def test_the_route_tunes_and_the_state_routes_show_the_winner(running):
 def test_the_route_refuses_what_it_cannot_tune(running, body, status):
     assert error_of(lambda: ask_for_a_tuning(running, **body))[0] == status
     assert running.launcher.launched == []
+
+
+@pytest.mark.parametrize("name, longest", [("try_seconds", 900), ("total_seconds", 7200)])
+def test_the_route_says_the_longest_time_for_a_number_too_large_for_a_float(running, name, longest):
+    status, answer = error_of(lambda: ask_for_a_tuning(running, **{name: 10 ** 400}))
+    assert status == 400 and answer["error"] == f"{name} must be at most {longest}"
 
 
 def test_only_the_engine_s_own_machine_starts_a_tuning(running, monkeypatch):
