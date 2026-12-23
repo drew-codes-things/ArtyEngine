@@ -125,6 +125,7 @@ class Call:
         self.text = text
         self.result = None
         self.error = None
+        self.begun = threading.Event()
         body = {"model": model, "stream": False, "messages": [{"role": "user", "content": text}], **body}
         if priority:
             body["priority"] = priority
@@ -135,7 +136,9 @@ class Call:
         request = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
         try:
             with urllib.request.urlopen(request, timeout=WAIT_SECONDS * 2) as response:
-                self.result = response.read().decode()
+                first_line = response.readline()
+                self.begun.set()
+                self.result = (first_line + response.read()).decode()
         except urllib.error.HTTPError as error:
             self.error = (error.code, json.loads(error.read()))
         except OSError as error:
@@ -786,6 +789,7 @@ def stopped_after_its_last_piece(start, script: tuple, **asked) -> Call:
     engine, runtime = start(stop_background_for_urgent=True)
     runtime.scripts["scripted"] = script
     background = hold(engine, runtime, "scripted", "background", stream=True, **asked)
+    assert background.begun.wait(WAIT_SECONDS), "the first piece never arrived"
     voice = Call(engine, "voice", "voice")
     until(lambda: any(turn.stopped for turn in engine.engine.turns.running), "the background answer was not stopped")
     runtime.gate("scripted").set()
