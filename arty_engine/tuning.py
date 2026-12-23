@@ -42,6 +42,7 @@ WINNER_OUT_OF_BOUNDS = "the saved tuning names more threads or layers than there
 WINNER_SET_BY_HAND = "every tuned setting is set by hand"
 WINNER_LEFT_OUT = "it does not fit now where the settings without a tuning fit; the engine log has the details"
 WINNER_DID_NOT_LOAD = "the saved tuning did not load, so the model runs without it; the engine log has the details"
+WINNER_FAILED_EARLIER = "the saved tuning did not load earlier, so it is not used until the model is tuned again"
 BY_HAND = "it is set by hand"
 UNREADABLE_MEMORY = "the free memory could not be read"
 NO_MEMORY = "it needs more memory than is free"
@@ -345,6 +346,8 @@ def is_beyond(settings: dict, cores: int, layers: int) -> bool:
 def is_winner(entry) -> bool:
     if not isinstance(entry, dict) or not isinstance(entry.get("model"), str) or not isinstance(entry.get("why"), str):
         return False
+    if not isinstance(entry.get("failed", ""), str):
+        return False
     settings = entry.get("settings")
     return isinstance(settings, dict) and all(is_tuned_value(key, value) for key, value in settings.items())
 
@@ -392,6 +395,13 @@ class TuningRecords:
             winners = dict([*kept, (key, entry)][-KEPT_WINNERS:])
             write_json(self.path, {"winners": winners})
             self.winners = winners
+
+    def note_failure(self, key: str, why: str) -> None:
+        with self.lock:
+            if key not in self.winners:
+                return
+            self.winners = {**self.winners, key: {**self.winners[key], "failed": why}}
+            write_json(self.path, {"winners": self.winners})
 
     def describe(self) -> list[dict]:
         with self.lock:

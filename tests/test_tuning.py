@@ -12,7 +12,7 @@ from arty_engine.autoctx import MARGIN_FLOOR_MB, KvShape, MemoryReading, SizingI
 from arty_engine.config import Config
 from arty_engine.gpu import MIB, GpuMemory
 from arty_engine.processor import LINUX, Core, Processor
-from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
+from arty_engine.runner import FOREVER, LoadError, LoadTestRefused, RunnerPool
 from arty_engine.store import ModelStore
 from arty_engine.tuning import Limits, Speeds, TuningRecords
 from engine_harness import RunningEngine, error_of, http_json
@@ -487,6 +487,49 @@ def test_a_winner_that_does_not_load_is_loaded_without(tmp_path):
     pool.shutdown()
 
 
+def fails_with_big_batches(arguments):
+    return value_of(arguments, "-ub") == "2048"
+
+
+def test_a_winner_that_did_not_load_is_not_used_again_until_a_new_tuning(tmp_path):
+    pool, launcher = make_pool(tmp_path, TimedRuntime(fails=fails_with_big_batches))
+    save_winner(pool, {"batch": 2048, "ubatch": 2048})
+    load_once(pool)
+    pool.unload(MODEL)
+    assert load_once(pool).plan.tuned.describe() == {"settings": {}, "why": tuning.WINNER_FAILED_EARLIER}
+    assert [value_of(command, "-ub") for command in launcher.commands] == ["2048", "512", "512"]
+    assert "exited" in pool.tuning.describe()[0]["failed"]
+    pool.shutdown()
+    again, launcher = make_pool(tmp_path, TimedRuntime(reads_fast_with_big_batches))
+    load_once(again)
+    assert [value_of(command, "-ub") for command in launcher.commands] == ["512"]
+    again.unload(MODEL)
+    tuned(again)
+    assert load_once(again).plan.tuned.settings == {"batch": 2048, "ubatch": 2048}
+    again.shutdown()
+
+
+def test_a_winner_is_kept_when_the_model_does_not_load_without_it_either(tmp_path):
+    pool, launcher = make_pool(tmp_path, TimedRuntime(fails=lambda arguments: True))
+    save_winner(pool, {"batch": 2048, "ubatch": 2048})
+    with pytest.raises(LoadError):
+        load_once(pool)
+    launcher.fails = lambda arguments: False
+    assert load_once(pool).plan.tuned.why == tuning.WINNER_USED
+    pool.shutdown()
+
+
+def test_a_failed_winner_that_cannot_be_written_down_is_still_not_used_again(tmp_path):
+    pool, launcher = make_pool(tmp_path, TimedRuntime(fails=fails_with_big_batches))
+    save_winner(pool, {"batch": 2048, "ubatch": 2048})
+    (tmp_path / "state" / "tuning.json.partial").mkdir()
+    assert load_once(pool).alive
+    pool.unload(MODEL)
+    load_once(pool)
+    assert [value_of(command, "-ub") for command in launcher.commands] == ["2048", "512", "512"]
+    pool.shutdown()
+
+
 def test_a_fault_while_the_winner_is_read_loads_without_it(tmp_path):
     pool, launcher = make_pool(tmp_path)
     save_winner(pool, {"batch": 2048, "ubatch": 2048})
@@ -587,7 +630,7 @@ GOOD = {"model": MODEL, "settings": {"batch": 2048, "ubatch": 2048}, "why": "mad
                                  {**GOOD, "settings": {"batch": 10 ** 12, "ubatch": 2048}},
                                  {**GOOD, "settings": {"batch": 2048, "ubatch": 10 ** 12}},
                                  {**GOOD, "settings": {"batch": 2048.0}}, {**GOOD, "settings": {"gpu_layers": 10 ** 12}},
-                                 {**GOOD, "settings": {"fit": True}}, {**GOOD, "settings": {"threads": 0}}])
+                                 {**GOOD, "settings": {"fit": True}}, {**GOOD, "settings": {"threads": 0}}, {**GOOD, "failed": 1}])
 def test_a_bad_saved_winner_is_dropped_alone(tmp_path, bad):
     path = tmp_path / "tuning.json"
     path.write_text(json.dumps({"winners": {"bad": bad, "good": GOOD}}))

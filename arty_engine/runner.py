@@ -1144,6 +1144,8 @@ class RunnerPool:
         winner = self.tuning.winner(self._tuning_key(plan))
         if winner is None or not runs_a_pinned_release(plan.runtime.runner_binary):
             return TunedChoice()
+        if "failed" in winner:
+            return TunedChoice(tuning.WINNER_FAILED_EARLIER)
         if not winner["settings"]:
             return TunedChoice(tuning.NOTHING_FASTER)
         layers = whole_number(plan.model.gguf.arch_value("block_count"))
@@ -1222,7 +1224,16 @@ class RunnerPool:
             raise
         except LoadError as error:
             log.warning("%s did not load with its saved tuning (%s); loading it without", plan.model.name, error)
-        return self._launch_as_chosen(replace(plan, tuned=TunedChoice(tuning.WINNER_DID_NOT_LOAD)), purpose, estimate)
+            failure = str(error)
+        runner = self._launch_as_chosen(replace(plan, tuned=TunedChoice(tuning.WINNER_DID_NOT_LOAD)), purpose, estimate)
+        self._note_failed_winner(plan, failure)
+        return runner
+
+    def _note_failed_winner(self, plan: LaunchPlan, failure: str) -> None:
+        try:
+            self.tuning.note_failure(self._tuning_key(plan), failure)
+        except Exception:
+            log.exception("could not write down that the saved tuning of %s did not load", plan.model.name)
 
     def _launch_as_chosen(self, plan: LaunchPlan, purpose: str, estimate: int) -> Runner:
         plan = replace(plan, thread_choice=self._thread_choice(plan))
