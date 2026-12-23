@@ -10,7 +10,8 @@ import pytest
 
 from arty_engine import logs, server
 from arty_engine.logs import LogFileReader, RecentLog, RecentLogReader
-from arty_engine.scrub import CUT, MOST_LINE_CHARS, capped, hide_secrets, line_to_show, scrub
+from arty_engine.runner import last_lines
+from arty_engine.scrub import CUT, MOST_LINE_CHARS, LaterPromptLines, capped, hide_secrets, line_to_show, scrub
 from engine_harness import RunningEngine, error_of, http_json
 
 MODEL = "qwen3:14b"
@@ -68,6 +69,66 @@ def test_a_model_s_log_is_shown_by_any_name_with_its_unfinished_last_line(runnin
     model_log(running, "one\r\ntwo\nthree\nlast words")
     assert http_json(f"{running.url}/api/logs?model=library/qwen3:14b&lines=2") == {"model": MODEL, "lines": ["three", "last words"]}
     assert http_json(f"{running.url}/api/logs?model={MODEL}&lines=0")["lines"] == []
+
+
+TAGGED = "I srv  update_slots: all slots are idle"
+DIARY = ["dear diary", "", "I was happy: very", "slot machine: no luck"]
+PROMPT_LINES = ["before", "prompt: '<|im_start|>user", *DIARY, TAGGED, "after"]
+SHOWN_LINES = ["before", "prompt: (hidden)", *["(hidden)"] * len(DIARY), TAGGED, "after"]
+
+
+@pytest.mark.parametrize("asked_for", range(1, len(PROMPT_LINES) + 1))
+def test_the_later_lines_of_a_prompt_are_hidden_however_many_lines_are_asked_for(running, asked_for):
+    model_log(running, "\n".join(PROMPT_LINES) + "\n")
+    lines = http_json(f"{running.url}/api/logs?model={MODEL}&lines={asked_for}")["lines"]
+    assert lines == SHOWN_LINES[-asked_for:]
+
+
+def test_following_hides_the_later_lines_of_a_prompt_that_come_one_by_one(running):
+    with urllib.request.urlopen(f"{running.url}/api/logs?model={MODEL}&follow=true&lines=0", timeout=WAIT_SECONDS) as response:
+        for line, shown in zip(PROMPT_LINES, SHOWN_LINES):
+            model_log(running, line + "\n")
+            assert json.loads(response.readline()) == {"line": shown}
+
+
+def test_the_later_lines_of_a_prompt_in_the_engine_log_are_hidden_until_the_next_entry(running):
+    server.log.warning("the request was {'prompt': 'dear\ndiary'}")
+    server.log.warning("the next entry")
+    lines = http_json(f"{running.url}/api/logs")["lines"]
+    assert lines[-2] == "(hidden)" and lines[-1].endswith("the next entry") and "diary" not in json.dumps(lines)
+
+
+@pytest.mark.parametrize("line", ["I cmn          init: threads = 2", "0.00.123.456 W srv  server_setup: no key", "slot print_timing: id 0",
+                                  "srv    operator(): done", TAGGED])
+def test_a_line_of_the_runtime_ends_a_prompt(line):
+    assert LaterPromptLines().hide(["prompt: dear", "diary", line, "more"]) == ["prompt: dear", "(hidden)", line, "more"]
+
+
+def test_a_prompt_that_began_before_the_part_that_is_read_stays_hidden(tmp_path, monkeypatch):
+    monkeypatch.setattr(logs, "READ_BYTES", 40)
+    path = tmp_path / "a.log"
+    path.write_bytes(b"x\n" * 40 + b"prompt: dear\n" + b"diary\n" * 9)
+    assert set(LogFileReader(path).last(99, with_unfinished=True)) == {"(hidden)"}
+    path.write_bytes(b"prompt: dear\n" + b"diary\n" * 90)
+    assert set(LogFileReader(path).last(99, with_unfinished=True)) == {"(hidden)"}
+
+
+def test_the_tail_of_an_unfinished_line_longer_than_one_read_is_not_followed(tmp_path, monkeypatch):
+    monkeypatch.setattr(logs, "READ_BYTES", 40)
+    path = tmp_path / "a.log"
+    path.write_bytes(b"first\nprompt: " + b"dear " * 20)
+    reader = LogFileReader(path)
+    assert reader.last(9, with_unfinished=False) == []
+    with open(path, "ab") as handle:
+        handle.write(b"diary\nsecret page\n" + TAGGED.encode() + b"\nnext\n")
+    seen = [line for _ in range(4) for line in reader.fresh()]
+    assert seen == ["(hidden)", TAGGED, "next"]
+
+
+def test_the_last_lines_of_a_runtime_that_stopped_hold_no_later_line_of_a_prompt(tmp_path):
+    path = tmp_path / "a.log"
+    path.write_text("\n".join(["prompt: dear", *["diary"] * 9, TAGGED, "gone"]))
+    assert last_lines(path, 4) == f"(hidden) | (hidden) | {TAGGED} | gone"
 
 
 def test_a_model_never_loaded_has_an_empty_log_and_an_unknown_one_is_not_found(running):

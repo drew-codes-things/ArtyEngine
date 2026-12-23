@@ -118,7 +118,8 @@ one as it is written, until the client closes it or the engine stops. An empty l
 At most 8 requests follow at once (429).
 
 A line longer than 2,000 characters is cut. What follows a `?` in a path or link, the value of a header, a cookie and what
-follows a prompt or message field is left out and shows as `(hidden)`. So do keys, passwords, tokens, logins in links
+follows a prompt or message field is left out and shows as `(hidden)`. The lines after a prompt show as `(hidden)` too,
+until the runtime or the engine writes a line of its own. So do keys, passwords, tokens, logins in links
 and every run of 20 or more letters, digits and `-_./+=`, which takes long file paths and model names with it. This goes
 by how such text is usually written, so an unusual form can still get through, and a log can hold other private details. It
 is therefore only served to a request from the engine's own machine, under a localhost address, that no proxy passed on. With

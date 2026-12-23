@@ -2291,7 +2291,4 @@ def safe_file_name(name: str) -> str:
 
 
 def last_lines(path: Path, count: int = 8) -> str:
-    try:
-        return " | ".join(path.read_text(errors="replace").strip().splitlines()[-count:])
-    except OSError:
-        return "(no log)"
+    return " | ".join(LogFileReader(path).last(count, with_unfinished=True)) or "(no log)"

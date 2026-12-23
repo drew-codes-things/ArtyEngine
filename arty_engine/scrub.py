@@ -45,6 +45,7 @@ PROMPT_TEXT = re.compile(r"((?:(?:prompt|messages|content|(?<!con)text|input|ins
                          r"(?:[\\\"']*\s*[=:]|\s+[\"'])|(?:request|response|body)\s*[=:]\s*(?=[\[{\"'])"
                          r"|<\|(?:im_start|start_header_id|system|user|assistant)\|>|<start_of_turn>|\[INST\])\s*).*", re.IGNORECASE)
 PRIVATE_KEY = re.compile(r"(-----BEGIN ).*")
+RUNTIME_LINE_START = re.compile(r"(?:\d[\d.]* )?(?:[DIWE] )?\w{2}[\w ]{2} (?=[\w() ]{12,}:) *[\w()]+: ")
 QUERY_STRING = re.compile(r"(\?)\S+")
 LINK_LOGIN = re.compile(r"(://)[^/\s@]+(?=@)")
 LINK_SECRET = re.compile(r"([?&](?:token|key|sig|signature|policy|x-amz-[a-z-]+)=)[^&\s\"']+", re.IGNORECASE)
@@ -94,6 +95,22 @@ def line_to_show(line: str, known: set[str] = frozenset()) -> str:
     for private in (HEADER_VALUE, PROMPT_TEXT, PRIVATE_KEY, QUERY_STRING):
         text = with_hidden(private, text)
     return hide_secrets(text, known)
+
+
+class LaterPromptLines:
+    def __init__(self, inside: bool = False):
+        self.inside = inside
+
+    def hide(self, lines: list[str]) -> list[str]:
+        return [self._shown(line) for line in lines]
+
+    def _shown(self, line: str) -> str:
+        if RUNTIME_LINE_START.match(line):
+            self.inside = False
+        if self.inside:
+            return HIDDEN
+        self.inside = bool(PROMPT_TEXT.search(line) or PRIVATE_KEY.search(line))
+        return line
 
 
 def scrub_strings(value):

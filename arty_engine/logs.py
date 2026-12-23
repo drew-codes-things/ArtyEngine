@@ -3,7 +3,7 @@ import logging
 from collections import deque
 from pathlib import Path
 
-from .scrub import HIDDEN, MOST_LINE_CHARS, capped
+from .scrub import HIDDEN, MOST_LINE_CHARS, LaterPromptLines, capped
 
 LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s %(message)s"
 MOST_LINES = 5000
@@ -18,7 +18,7 @@ def newest(lines: list[str], count: int) -> list[str]:
 
 
 def lines_in(raw: bytes) -> list[str]:
-    return [capped(line.rstrip(b"\r").decode("utf-8", errors="replace")) for line in raw.split(LINE_END)]
+    return [line.rstrip(b"\r").decode("utf-8", errors="replace") for line in raw.split(LINE_END)]
 
 
 def bytes_in(line: str) -> int:
@@ -47,7 +47,7 @@ class RecentLog(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            lines = self.format(for_the_api(record)).splitlines()
+            lines = LaterPromptLines().hide(self.format(for_the_api(record)).splitlines())
         except Exception:
             self.handleError(record)
             return
@@ -81,24 +81,37 @@ class LogFileReader:
         self.path = path
         self.offset = 0
         self.inside_a_cut_line = False
+        self.prompts = LaterPromptLines()
 
     def last(self, count: int, with_unfinished: bool) -> list[str]:
         size = self._size()
         start = max(0, size - READ_BYTES)
         raw = self._read(start)
         if start:
-            raw = raw.partition(LINE_END)[2]
+            cut_line, end, raw = raw.partition(LINE_END)
+            self.inside_a_cut_line = not end
+            self.prompts = self._prompts_until(start, cut_line)
         finished, end, unfinished = raw.rpartition(LINE_END)
         self.offset = size - len(unfinished)
-        lines = lines_in(finished) if end else []
+        lines = self._shown(finished) if end else []
         if with_unfinished and unfinished:
-            lines += lines_in(unfinished)
+            lines += self._shown(unfinished)
         return newest(lines, count)
+
+    def _prompts_until(self, position: int, rest_of_line: bytes) -> LaterPromptLines:
+        start = max(0, position - READ_BYTES)
+        prompts = LaterPromptLines(inside=start > 0)
+        prompts.hide(lines_in(self._read(start)[:position - start] + rest_of_line))
+        return prompts
+
+    def _shown(self, raw: bytes) -> list[str]:
+        return [capped(line) for line in self.prompts.hide(lines_in(raw))]
 
     def fresh(self) -> list[str]:
         if self._size() < self.offset:
             self.offset = 0
             self.inside_a_cut_line = False
+            self.prompts = LaterPromptLines()
         raw = self._read(self.offset)
         finished, end, _ = raw.rpartition(LINE_END)
         if not end:
@@ -106,7 +119,7 @@ class LogFileReader:
                 return []
             finished = raw
         self.offset += len(finished) + len(end)
-        lines = lines_in(finished)[1 if self.inside_a_cut_line else 0:]
+        lines = self._shown(finished)[1 if self.inside_a_cut_line else 0:]
         self.inside_a_cut_line = not end and (self.inside_a_cut_line or len(raw) > MOST_LINE_CHARS)
         return lines
 
