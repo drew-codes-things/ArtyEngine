@@ -689,21 +689,24 @@ def make_handler(engine: Engine):
 
         def do_HEAD(self):
             self.close_connection = True
-            path = urlsplit(self.path).path
-            refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
-            if refusal:
-                log.warning("refused HEAD %s (allowed_hosts, allowed_origins): %s", path, NotForTheApi(refusal))
-                status = 403
-            elif engine.keys.keys and path not in PATHS_WITHOUT_A_KEY and engine.keys.find(presented_key(self.headers)) is None:
-                log.warning("refused HEAD %s from %s: no valid API key", path, self.client_address[0])
-                status = 401
-            else:
-                found = not path.startswith(BLOBS_PREFIX) or recipes.has_blob(engine.store, path[len(BLOBS_PREFIX):])
-                status = 200 if found else 404
-            self.send_response(status)
+            self.send_response(self._head_status(urlsplit(self.path).path))
             self.send_header("Connection", "close")
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _head_status(self, path: str) -> int:
+            refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
+            if refusal:
+                log.warning("refused HEAD %s (allowed_hosts, allowed_origins): %s", path, NotForTheApi(refusal))
+                return 403
+            try:
+                with self._key_in_use(path):
+                    found = not path.startswith(BLOBS_PREFIX) or recipes.has_blob(engine.store, path[len(BLOBS_PREFIX):])
+                    return 200 if found else 404
+            except ApiError as error:
+                return error.status
+            except KeyLimitReached:
+                return 429
 
         def do_POST(self):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,

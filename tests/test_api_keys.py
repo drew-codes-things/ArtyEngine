@@ -239,3 +239,19 @@ def test_the_commands_that_ask_the_engine_send_the_key_of_the_environment(runnin
     assert cli.run(rename) == 1 and "API key is needed" in capsys.readouterr().err
     monkeypatch.setenv(keys.KEY_VARIABLE, MANAGER)
     assert cli.run(rename) == 1 and "API key is needed" not in capsys.readouterr().err
+
+
+def test_every_method_counts_towards_the_requests_a_minute(tmp_path):
+    counted = {name: {"hash": hash_of(name), "requests_per_minute": 1} for name in ("GET", "HEAD", "POST", "DELETE")}
+    engine = RunningEngine(tmp_path, REPLIES, api_keys=counted)
+    try:
+        for method in counted:
+            assert ask(engine, "/no/such/route", method, method=method)[0] != 429
+            assert [ask(engine, "/api/version", method, method=again)[0] for again in counted] == [429] * len(counted)
+    finally:
+        engine.close()
+
+
+def test_asking_whether_a_blob_is_there_needs_a_managing_key(running):
+    path = f"/api/blobs/sha256:{'0' * 64}"
+    assert ask(running, path, PLAIN, method="HEAD")[0] == 403 and ask(running, path, MANAGER, method="HEAD")[0] == 404
