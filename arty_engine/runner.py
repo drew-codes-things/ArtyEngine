@@ -374,7 +374,7 @@ def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) 
 class RunnerPool:
     def __init__(self, config: Config, store: ModelStore, launcher=subprocess.Popen, memory=None, backend: Backend | None = None,
                  prober=rpc.probe, memories=None, ram=None, processor: Processor | None = None, disks=loadmode.disk_of,
-                 lock_limit=loadmode.lock_limit_bytes, drop_cache=None):
+                 lock_limit=loadmode.lock_limit_bytes, drop_cache=None, card_metrics=None):
         self.backend = backend or resolve_backend(config)
         self.runtime_folder = config.runtime_folder
         self.config = replace(config, runner_binary=locate_binary(self.backend.runner_binary, SERVER),
@@ -390,6 +390,7 @@ class RunnerPool:
         self.launcher = launcher
         self.memory = memory or partial(gpu.card_memory, self.backend.name)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.name))
+        self.card_metrics = card_metrics or partial(gpu.card_metrics, self.backend.name)
         self.ram = ram or gpu.host_memory_available_mb
         self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)

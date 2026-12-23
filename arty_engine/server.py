@@ -713,7 +713,12 @@ def make_handler(engine: Engine):
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
-                                  "saved_prompts": engine.pool.prompts.describe()})
+                                  "saved_prompts": engine.pool.prompts.describe(), **self._cards_asked_for()})
+
+        def _cards_asked_for(self) -> dict:
+            if not self._query_switch("gpu"):
+                return {}
+            return {"gpus": [{"index": index, **card.describe()} for index, card in enumerate(engine.pool.card_metrics())]}
 
         def show(self):
             request = self._body()

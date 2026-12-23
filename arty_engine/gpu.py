@@ -1,4 +1,5 @@
 import json
+import math
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,6 +18,9 @@ ROCM_SMI_MEMORY = ["rocm-smi", "--showmeminfo", "vram", "--json"]
 ROCM_SMI_TOTAL = "VRAM Total Memory (B)"
 ROCM_SMI_USED = "VRAM Total Used Memory (B)"
 AMD_SMI_UNITS = ("MB", "MiB")
+NVIDIA_METRICS = "name,memory.total,memory.used,utilization.gpu,temperature.gpu,power.draw"
+MILLIDEGREES = 1000
+MICROWATTS = 1_000_000
 NVIDIA_BACKENDS = ("cuda",)
 AMD_BACKENDS = ("rocm", "vulkan")
 
@@ -30,6 +34,23 @@ class GpuMemory:
     @property
     def free_mb(self) -> int:
         return self.total_mb - self.used_mb
+
+
+@dataclass
+class CardMetrics:
+    name: str
+    total_mb: int | None = None
+    used_mb: int | None = None
+    utilization_percent: int | None = None
+    temperature_c: int | None = None
+    power_watts: float | None = None
+    source: str = ""
+
+    def describe(self) -> dict:
+        free = None if self.total_mb is None or self.used_mb is None else self.total_mb - self.used_mb
+        return {"name": self.name, "total_mb": self.total_mb, "used_mb": self.used_mb, "free_mb": free,
+                "utilization_percent": self.utilization_percent, "temperature_c": self.temperature_c,
+                "power_watts": self.power_watts, "source": self.source}
 
 
 def _output(command: list[str]) -> str | None:
@@ -209,6 +230,57 @@ def card_memories(backend: str = "cuda") -> list[GpuMemory]:
         return nvidia_cards()
     if backend in AMD_BACKENDS:
         return amd_cards_memory()
+    return []
+
+
+def _reading(cell: str) -> float | None:
+    try:
+        value = float(cell)
+    except ValueError:
+        return None
+    return value if math.isfinite(value) else None
+
+
+def _whole_reading(cell: str) -> int | None:
+    value = _reading(cell)
+    return None if value is None else int(value)
+
+
+def nvidia_metrics() -> list[CardMetrics]:
+    cards = []
+    for row in _query([f"--query-gpu={NVIDIA_METRICS}"]):
+        if len(row) != len(NVIDIA_METRICS.split(",")):
+            return []
+        name, total, used, busy, temperature, power = row
+        cards.append(CardMetrics(name, _whole_reading(total), _whole_reading(used), _whole_reading(busy), _whole_reading(temperature),
+                                 _reading(power), "nvidia-smi"))
+    return cards
+
+
+def _sensor(device: Path, *names: str) -> int | None:
+    readings = (_sysfs_number(path) for name in names for path in sorted(device.glob(f"hwmon/hwmon*/{name}")))
+    return next((reading for reading in readings if reading is not None), None)
+
+
+def sysfs_metrics(drm: Path | None = None) -> list[CardMetrics]:
+    cards = []
+    for card in amd_cards(drm):
+        device = card / "device"
+        total, used = _sysfs_number(device / "mem_info_vram_total"), _sysfs_number(device / "mem_info_vram_used")
+        temperature, power = _sensor(device, "temp1_input"), _sensor(device, "power1_average", "power1_input")
+        cards.append(CardMetrics(card.name, None if total is None else total // MIB, None if used is None else used // MIB,
+                                 _sysfs_number(device / "gpu_busy_percent"),
+                                 None if temperature is None else temperature // MILLIDEGREES,
+                                 None if power is None else power / MICROWATTS, f"sysfs {card.name}"))
+    return cards
+
+
+def card_metrics(backend: str = "cuda") -> list[CardMetrics]:
+    if backend in NVIDIA_BACKENDS:
+        return nvidia_metrics()
+    if backend in AMD_BACKENDS:
+        return sysfs_metrics() or [CardMetrics(f"card{index}", card.total_mb, card.used_mb, source=card.source)
+                                   for index, card in enumerate(amd_cards_memory())]
     return []
 
 

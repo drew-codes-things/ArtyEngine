@@ -53,6 +53,7 @@ PRIVATE_PROPS = ("build_info", "model_path")
 LONGEST_SLOT_FILE_NAME = 100
 SLOT_FILE_NAME = re.compile(rf"[A-Za-z0-9][A-Za-z0-9._-]{{0,{LONGEST_SLOT_FILE_NAME - 1}}}")
 MOST_SLOT_FILES = 64
+SWITCH_ON, SWITCH_OFF = ("true", "1"), ("false", "0")
 
 
 class RelayError(Exception):
@@ -368,6 +369,12 @@ class CompatRoutes:
 
     def _query(self) -> dict:
         return {key: values[-1] for key, values in parse_qs(urlsplit(self.path).query).items()}
+
+    def _query_switch(self, name: str) -> bool:
+        asked = self._query().get(name, SWITCH_OFF[0])
+        if asked not in SWITCH_ON + SWITCH_OFF:
+            raise RelayError(400, f"{name} must be true or false")
+        return asked in SWITCH_ON
 
     def _wants_openai_errors(self) -> bool:
         return urlsplit(self.path).path.startswith(OPENAI_PREFIX)
