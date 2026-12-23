@@ -17,7 +17,6 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
-from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -35,7 +34,7 @@ from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, 
 from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
-from .turns import Preempted, Turn, TurnQueue, TurnRefused, client_gone, kind_of, open_stoppable
+from .turns import ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
 from .warm import WarmKeeper
 
 log = logging.getLogger("arty-engine")
@@ -578,7 +577,8 @@ def make_handler(engine: Engine):
             self.wfile.flush()
 
         def _turn(self, request: dict, may_stop: bool = True) -> Turn:
-            return Turn(kind_of(request), partial(client_gone, self.connection), may_stop)
+            client = ClientWatch(self.connection, takes_interim_answers=self.request_version != "HTTP/1.0")
+            return Turn(kind_of(request), client.gone, may_stop)
 
         def _body(self) -> dict:
             try:

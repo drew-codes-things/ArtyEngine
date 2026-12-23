@@ -232,6 +232,62 @@ def test_a_client_that_goes_away_leaves_the_queue_at_once(start):
     assert runtime.order == ["held first"]
 
 
+def half_closed(engine, text: str, version: str = "1.1") -> socket.socket:
+    address = urlsplit(engine.url)
+    body = json.dumps({"model": MAIN, "stream": False, "messages": [{"role": "user", "content": text}]}).encode()
+    connection = socket.create_connection((address.hostname, address.port), timeout=WAIT_SECONDS)
+    connection.sendall(b"POST /api/chat HTTP/%s\r\nHost: 127.0.0.1\r\nContent-Length: %d\r\n\r\n%s"
+                       % (version.encode(), len(body), body))
+    connection.shutdown(socket.SHUT_WR)
+    return connection
+
+
+def everything_from(connection: socket.socket) -> bytes:
+    with connection, connection.makefile("rb") as answer:
+        return answer.read()
+
+
+def test_a_client_that_only_closed_its_sending_side_is_answered_when_a_slot_is_free(start):
+    engine, _ = start()
+    answer = everything_from(half_closed(engine, "one way"))
+    assert answer.startswith(b"HTTP/1.1 200 ") and b"echo one way" in answer
+    assert_nothing_is_left(engine)
+
+
+@pytest.mark.parametrize("version, interim", [("1.1", b"HTTP/1.1 100 Continue\r\n\r\n"), ("1.0", b"")])
+def test_a_client_that_only_closed_its_sending_side_keeps_its_place_in_the_queue(start, version, interim):
+    engine, runtime = start()
+    first = hold(engine, runtime)
+    connection = half_closed(engine, "one way", version)
+    until(lambda: waiting(engine) == 1, "the request never queued")
+    time.sleep(0.5)
+    assert waiting(engine) == 1
+    runtime.gate("held first").set()
+    first.done()
+    answer = everything_from(connection)
+    assert answer.startswith(interim + b"HTTP/1.1 200 ") and b"echo one way" in answer
+    assert_nothing_is_left(engine)
+
+
+def test_a_client_that_left_just_before_its_turn_is_not_answered():
+    queue = full_queue(Turn(), 10, [])
+    del queue._wait
+    leaver = Turn(gone=lambda: leaver.granted.is_set())
+    refused = []
+
+    def enter():
+        try:
+            queue.enter(leaver, MAIN)
+        except ConnectionResetError as error:
+            refused.append(error)
+    thread = threading.Thread(target=enter, daemon=True)
+    thread.start()
+    until(lambda: leaver in queue.waiting, "the turn never queued")
+    queue.leave(queue.running[0])
+    thread.join(WAIT_SECONDS)
+    assert len(refused) == 1 and not queue.running and not queue.waiting
+
+
 def test_the_status_counts_each_kind_and_the_longest_wait_without_request_text(start):
     engine, runtime = start()
     calls = [hold(engine, runtime, "held secret words", "background"), queue_up(engine, "more secret words", "voice"),

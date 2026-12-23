@@ -21,6 +21,9 @@ HANDOVER_SECONDS = 2.0
 STARTS_AHEAD_OF_A_SWAP = 4
 QUEUE_FULL_STATUS = 429
 UNAVAILABLE_STATUS = 503
+INTERIM_ANSWER = b"HTTP/1.1 100 Continue\r\n\r\n"
+RESET_WAIT_SECONDS = 0.05
+RESET_POLL_SECONDS = 0.005
 
 
 class TurnRefused(Exception):
@@ -101,7 +104,7 @@ class TurnQueue:
         self._check_still_wanted(turn)
 
     def _check_still_wanted(self, turn: Turn) -> None:
-        if turn.gone():
+        if turn.waited and turn.gone():
             raise ConnectionResetError("the client went away while its request was waiting")
         if self.pool.closing:
             raise TurnRefused(UNAVAILABLE_STATUS, "the engine is stopping; ask again")
@@ -214,11 +217,37 @@ def readable(connection: socket.socket, timeout: float) -> bool:
         return bool(selector.select(timeout))
 
 
-def client_gone(connection: socket.socket) -> bool:
-    try:
-        return readable(connection, 0) and not connection.recv(1, socket.MSG_PEEK)
-    except (OSError, ValueError):
+class ClientWatch:
+    def __init__(self, connection: socket.socket, takes_interim_answers: bool):
+        self.connection = connection
+        self.takes_interim_answers = takes_interim_answers
+        self.probed = False
+        self.left = False
+
+    def gone(self) -> bool:
+        try:
+            self.left = self.left or self._stopped_sending() and self.takes_interim_answers and self._refuses_an_answer()
+        except (OSError, ValueError):
+            self.left = True
+        return self.left
+
+    def _stopped_sending(self) -> bool:
+        return readable(self.connection, 0) and not self.connection.recv(1, socket.MSG_PEEK)
+
+    def _refuses_an_answer(self) -> bool:
+        if self.probed:
+            return self._was_reset()
+        self.connection.sendall(INTERIM_ANSWER)
+        self.probed = True
+        deadline = time.monotonic() + RESET_WAIT_SECONDS
+        while not self._was_reset():
+            if time.monotonic() > deadline:
+                return False
+            time.sleep(RESET_POLL_SECONDS)
         return True
+
+    def _was_reset(self) -> bool:
+        return self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0
 
 
 def open_stoppable(url: str, data: bytes, headers: dict, turn: Turn, timeout: float):
