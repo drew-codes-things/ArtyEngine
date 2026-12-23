@@ -1,4 +1,5 @@
 import socket
+import threading
 import time
 
 import pytest
@@ -131,6 +132,27 @@ def test_a_load_that_only_takes_too_long_is_not_tried_again_with_fewer_slots(tmp
     with pytest.raises(LoadError, match="did not finish loading"):
         pool.acquire(pool.store.get("auto:latest"), None)
     assert [slots_asked(process) for process in launcher.launched] == [4]
+
+
+@pytest.mark.parametrize("most_that_load, tried", [(4, [4]), (1, [4, 2, 1])])
+def test_a_request_stops_a_warm_load_whatever_slots_it_tries(tmp_path, most_that_load, tried):
+    pool, launcher = auto_engine(tmp_path, 24000, load_timeout_seconds=10)
+    launcher.fail_when = lambda arguments: int(arguments[arguments.index("-np") + 1]) > most_that_load
+    launcher.loading_when = lambda arguments: arguments[arguments.index("-a") + 1] == "auto:latest"
+    stopped = []
+
+    def warm():
+        with pytest.raises(LoadError) as error:
+            pool.warm_load(pool.store.get("auto:latest"))
+        stopped.append(str(error.value))
+    warming = threading.Thread(target=warm, daemon=True)
+    warming.start()
+    while warming.is_alive() and [slots_asked(process) for process in launcher.launched] != tried:
+        time.sleep(0.005)
+    pool.acquire(pool.store.get("untemplated:latest"), None)
+    warming.join(20)
+    assert len(stopped) == 1 and "a request needed the engine" in stopped[0]
+    pool.shutdown()
 
 
 def test_a_fixed_slot_count_is_never_lowered(tmp_path):
