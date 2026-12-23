@@ -481,6 +481,84 @@ def test_an_interrupted_check_is_never_a_pass(rig):
     assert result_line(rig) == "result: INCOMPLETE (interrupted; only the steps below ran)" and rig.leftover_work() == []
 
 
+def wait_until(happened, seconds: int = SCRIPT_TIMEOUT_SECONDS) -> None:
+    deadline = time.monotonic() + seconds
+    while not happened():
+        assert time.monotonic() < deadline
+        time.sleep(0.05)
+
+
+def test_a_dropped_connection_does_not_stop_the_check(rig):
+    amd_with_rocm(rig)
+    check = rig.start("--stop-after", "download", FAKE_CURL_SLOW="1")
+    wait_until(rig.curl_calls)
+    check.stdout.close()
+    os.killpg(check.pid, signal.SIGHUP)
+    assert check.wait(timeout=SCRIPT_TIMEOUT_SECONDS) == 0
+    assert rig.steps()["devices"].startswith("PASS") and "stopped after download as asked" in result_line(rig)
+    assert rig.leftover_work() == []
+
+
+def test_the_reports_are_whole_and_up_to_date_after_every_step(rig):
+    amd_through_wsl(rig)
+    json_file = rig.root / "report.json"
+    check = rig.start("--json", str(json_file), FAKE_ENGINE_LAYERS=json.dumps(ALL_ON_THE_CARD), FAKE_ENGINE_SLOW="/api/embed")
+    seen = []
+    try:
+        wait_until(rig.report.exists)
+
+        def reached_the_slow_step() -> bool:
+            seen.append(rig.report.read_text())
+            return "PASS offload-chat-cpu-only" in seen[-1] and "offload-chat-cpu-only" in json_file.read_text()
+        wait_until(reached_the_slow_step)
+        assert result_line(rig).startswith("result: INCOMPLETE (still running")
+        assert json.loads(json_file.read_text())["result"] == "INCOMPLETE" and "PASS detect" in seen[-1]
+        assert all("\nsteps:\n  " in text for text in seen)
+    finally:
+        os.killpg(check.pid, signal.SIGTERM)
+        check.communicate(timeout=SCRIPT_TIMEOUT_SECONDS)
+
+
+def test_a_second_start_goes_on_with_the_files_a_killed_check_left(rig):
+    amd_with_rocm(rig)
+    downloads = rig.root / "downloads"
+    unfinished = downloads / "amd-check-unfinished.gone"
+    unfinished.mkdir(parents=True)
+    (downloads / f"{ROCM_KIND}.zip.part").write_bytes((rig.root / "runtime.zip").read_bytes()[:300])
+    program(rig.bin, "curl", DROPPING_CURL)
+    first = rig.run("--stop-after", "config", "--downloads", "downloads", FAKE_DROPS="0", FAKE_LDD_MISSING="1", PIP_NO_CACHE_DIR="1")
+    assert first.returncode == 0 and rig.steps()["download"].startswith("PASS"), first.stdout
+    assert not unfinished.exists() and f"downloads kept in {downloads}" in rig.steps()["cleanup"]
+    assert len(rig.curl_calls()) == 1 and "--no-cache-dir" not in rig.pip_calls()[0]
+    assert rig.pip_calls()[0].endswith(f"PIP_CACHE_DIR={downloads}/pip-cache")
+    second = rig.run("--stop-after", "config", "--downloads", "downloads", "--keep", FAKE_DROPS="0")
+    assert second.returncode == 0 and len(rig.curl_calls()) == 1, second.stdout
+    [kept] = downloads.glob("amd-check.*")
+    assert json.loads((kept / "engine.json").read_text())["store"] == str(downloads / "models")
+
+
+def test_a_kept_runtime_that_is_damaged_is_thrown_away(rig):
+    amd_with_rocm(rig)
+    kept = rig.root / "downloads" / f"{ROCM_KIND}.zip"
+    kept.parent.mkdir()
+    kept.write_text("damaged")
+    arguments = ("--stop-after", "download", "--downloads", str(kept.parent))
+    assert rig.run(*arguments).returncode == EXIT_FAILED and not kept.exists()
+    assert rig.run(*arguments).returncode == 0
+
+
+def test_a_second_check_on_the_same_downloads_is_refused_and_leaves_the_report_alone(rig):
+    amd_with_rocm(rig)
+    arguments = ("--stop-after", "download", "--downloads", str(rig.root / "downloads"))
+    check = rig.start(*arguments, FAKE_CURL_SLOW="3")
+    wait_until(rig.curl_calls)
+    report = rig.report.read_text()
+    second = rig.run(*arguments)
+    assert second.returncode == EXIT_FAILED and "still uses" in second.stderr and rig.report.read_text() == report
+    check.communicate(timeout=SCRIPT_TIMEOUT_SECONDS)
+    assert check.returncode == 0
+
+
 def test_the_temporary_folder_defaults_to_a_disk_backed_place(rig):
     finished = rig.run("--dry-run", TMPDIR="")
     assert "temporary folder under /var/tmp" in finished.stdout

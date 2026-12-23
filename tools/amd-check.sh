@@ -21,6 +21,7 @@ WORK_PARENT=${TMPDIR:-/var/tmp}
 ENGINE_START_SECONDS=60
 STOP_SECONDS=30
 TOOL_SECONDS=20
+VERSION_SECONDS=8
 DEVICE_LIST_SECONDS=60
 KILL_SECONDS=5
 MINUTE_SECONDS=${AMD_CHECK_MINUTE_SECONDS:-60}
@@ -62,6 +63,7 @@ MEASURED=""
 MACHINE="not known"
 THROUGH_WSL=false
 SHOWN_CARDS=$NO_CARD_CHOICE
+DOWNLOADS=""
 WORK=""
 LOGS=""
 ENGINE_PID=""
@@ -77,6 +79,9 @@ FAILED=false
 PARTLY=false
 INTERRUPTED=false
 REACHED_END=false
+ENDING=false
+AMD_SMI_VERSION=""
+VULKAN_VERSION=""
 NOT_CHECKED=""
 RESULTS=()
 
@@ -84,13 +89,14 @@ usage() {
   cat >&2 <<EOF
 usage: $0 [--dry-run] [--backend rocm|vulkan] [--stop-after detect|download|config|start]
           [--engine-url URL] [--report FILE] [--json FILE] [--keep] [--no-rocm-wheels] [--allow-unpinned]
-          [--max-minutes N] [--speed] [--tune] [--big-model MODEL]
+          [--downloads FOLDER] [--max-minutes N] [--speed] [--tune] [--big-model MODEL]
   --dry-run          print the plan and change nothing
   --backend          use this backend instead of the one the card suggests
   --stop-after       stop after that step (then clean up and write the report)
   --engine-url       check an engine that is already running instead of starting one
   --report           where the report goes (default: ./amd-check-report.txt)
   --json             also write the report as JSON to this file
+  --downloads        keep the downloads in this folder and go on with the ones already there
   --max-minutes      stop after this many whole minutes, clean up and write the report
   --speed            also measure tokens per second, reading and writing, on the card and on the CPU
   --tune             also run the engine's own settings tuning once for the chat model, with the speeds before and after
@@ -114,6 +120,7 @@ parse_arguments() {
       --tune) TUNE=true ;;
       --big-model) [ $# -ge 2 ] || usage; BIG_MODEL=$2; shift ;;
       --json) [ $# -ge 2 ] || usage; JSON_REPORT=$2; shift ;;
+      --downloads) [ $# -ge 2 ] && [ -n "$2" ] || usage; DOWNLOADS=$2; shift ;;
       --max-minutes) [ $# -ge 2 ] || usage; MAX_MINUTES=${2:-none}; shift ;;
       --backend) [ $# -ge 2 ] || usage; BACKEND=$2; shift ;;
       --stop-after) [ $# -ge 2 ] || usage; STOP_AFTER=$2; shift ;;
@@ -171,12 +178,18 @@ $(asset_url $VULKAN_ASSET_KIND)
 EOF
 }
 
+say() {
+  (echo "$*") 2>/dev/null
+  return 0
+}
+
 record() {
   local status=$1 step=$2 detail=$3
   RESULTS+=("$status $step: $detail")
-  echo "$status $step: $detail"
+  say "$status $step: $detail"
   [ "$status" != FAIL ] || FAILED=true
   [ "$status" != PARTLY ] || PARTLY=true
+  write_report
 }
 
 ran_out_of_time() {
@@ -225,7 +238,7 @@ try_downloading() {
     if [ $status -eq 0 ] || was_cut_off $status || [ $attempt -ge $DOWNLOAD_TRIES ]; then
       return $status
     fi
-    echo "  try $attempt of $DOWNLOAD_TRIES stopped with code $status, trying again in $RETRY_SECONDS s"
+    say "  try $attempt of $DOWNLOAD_TRIES stopped with code $status, trying again in $RETRY_SECONDS s"
     limited sleep "$RETRY_SECONDS" || return
   done
 }
@@ -233,7 +246,7 @@ try_downloading() {
 with_progress() {
   local label=$1 status
   shift
-  python3 "$STEPS" progress "$label" "$WORK" &
+  python3 "$STEPS" progress "$label" "${DOWNLOADS:-$WORK}" &
   PROGRESS_PID=$!
   "$@"
   status=$?
@@ -405,21 +418,28 @@ pinned_digest() {
   fi
 }
 
+fetch_runtime() {
+  with_progress "model runtime" try_downloading limited curl -fL -C - --connect-timeout $TOOL_SECONDS \
+    --speed-limit 1 --speed-time $STALLED_SECONDS -sS -o "$2.part" "$1" || return
+  mv "$2.part" "$2"
+}
+
 download_runtime() {
-  local kind=$ROCM_ASSET_KIND url published actual pinned second_check status
+  local kind=$ROCM_ASSET_KIND archive url published actual pinned second_check status
   [ "$BACKEND" = vulkan ] && kind=$VULKAN_ASSET_KIND
   url=$(asset_url "$kind")
   ASSET=${url##*/}
   BUILD="release $RELEASE, $kind build"
-  with_progress "model runtime" try_downloading limited curl -fL -C - --connect-timeout $TOOL_SECONDS --speed-limit 1 --speed-time $STALLED_SECONDS -sS \
-    -o "$WORK/runtime.zip" "$url" || {
+  archive=${DOWNLOADS:-$WORK}/$kind.zip
+  [ -f "$archive" ] || fetch_runtime "$url" "$archive" || {
     status=$?
     record_failure $status download "could not download $url"
     return 1
   }
-  actual=$(sha256sum "$WORK/runtime.zip" | cut -d' ' -f1)
+  actual=$(sha256sum "$archive" | cut -d' ' -f1)
   pinned=$(pinned_digest "$kind")
   if [ -n "$pinned" ] && [ "$actual" != "$pinned" ]; then
+    rm -f "$archive"
     record FAIL download "$BUILD has sha256 $actual, but this kit pins $pinned, so it will not be run"
     return 1
   fi
@@ -436,13 +456,14 @@ download_runtime() {
     fi
     second_check="the release listing could not be read as a second check"
   elif [ "$actual" != "$published" ]; then
+    rm -f "$archive"
     record FAIL download "$BUILD has sha256 $actual, but the release lists $published"
     return 1
   else
     second_check="the release listing agrees"
   fi
   mkdir -p "$WORK/$RELEASE-$kind" && ln -s "$RELEASE-$kind" "$WORK/runtime"
-  python3 "$STEPS" unpack "$WORK/runtime.zip" "$WORK/runtime" >/dev/null || { record FAIL download "could not unpack the $BUILD"; return 1; }
+  python3 "$STEPS" unpack "$archive" "$WORK/runtime" >/dev/null || { record FAIL download "could not unpack the $BUILD"; return 1; }
   RUNNER=$(find "$WORK/runtime/" -maxdepth 1 -type f -name 'arty-runtime-server' | head -1)
   [ -n "$RUNNER" ] || { record FAIL download "no arty-runtime-server in the $BUILD"; return 1; }
   if [ -n "$pinned" ]; then
@@ -484,15 +505,17 @@ installed_device_packages() {
 }
 
 install_rocm_wheels() {
-  local package status
+  local package status cache_choice=(--no-cache-dir)
+  [ -z "$DOWNLOADS" ] || cache_choice=()
   if [ -z "$GFX" ] || ! in_list "$GFX" "$ROCM_BUILD_TARGETS"; then
     WHEEL_PROBLEM="AMD has no kernel package for card target ${GFX:-not readable} that the ROCm build can use"
     return 1
   fi
   package="rocm[libraries,device-$GFX]==$ROCM_WHEEL_VERSION"
   mkdir -p "$WORK/pip-tmp"
-  echo "installing AMD's $package into $WORK/rocm-libs (a large download)"
-  with_progress "AMD's packages" try_downloading limited env -u PYTHONPATH PIP_CACHE_DIR="$WORK/pip-cache" TMPDIR="$WORK/pip-tmp" "$WORK/rocm-libs/bin/pip" install -q --no-cache-dir --no-compile \
+  say "installing AMD's $package into $WORK/rocm-libs (a large download)"
+  with_progress "AMD's packages" try_downloading limited env -u PYTHONPATH -u PIP_NO_CACHE_DIR \
+    PIP_CACHE_DIR="${DOWNLOADS:-$WORK}/pip-cache" TMPDIR="$WORK/pip-tmp" "$WORK/rocm-libs/bin/pip" install -q "${cache_choice[@]}" --no-compile \
     --disable-pip-version-check --index-url "$ROCM_WHEEL_INDEX" "$package" || {
     status=$?
     WHEEL_PROBLEM="AMD's ROCm packages did not install"
@@ -558,8 +581,8 @@ write_config() {
   for folder in ${LIBRARIES//:/ }; do
     library_arguments+=(--library "$folder")
   done
-  detail=$(python3 "$STEPS" write-config --out "$WORK/engine.json" --work "$WORK" --port "$port" --backend "$BACKEND" \
-    --runner "$RUNNER" "${library_arguments[@]}") || { record FAIL config "$detail"; return 1; }
+  detail=$(python3 "$STEPS" write-config --out "$WORK/engine.json" --work "$WORK" --store "${DOWNLOADS:-$WORK}/models" \
+    --port "$port" --backend "$BACKEND" --runner "$RUNNER" "${library_arguments[@]}") || { record FAIL config "$detail"; return 1; }
   record PASS config "$detail"
   $THROUGH_WSL && [ "$BACKEND" = rocm ] || return 0
   detail=$(python3 "$STEPS" recognise "$WORK/engine.json") || { record FAIL recognise "$detail"; return 1; }
@@ -683,6 +706,19 @@ first_line_or() {
   echo "${line:-$fallback}"
 }
 
+read_tool_versions() {
+  local TOOL_SECONDS=$VERSION_SECONDS
+  [ -z "$AMD_SMI_VERSION" ] || return 0
+  AMD_SMI_VERSION=$(first_line_or 'not installed' amd-smi version)
+  VULKAN_VERSION=$(ask_tool vulkaninfo --summary | grep -m1 'Vulkan Instance Version' | sed 's/.*: *//')
+}
+
+rocminfo_path() {
+  local in_rocm_folder=${ROCM_PATH:-/opt/rocm}/bin/rocminfo
+  command -v rocminfo && return
+  $THROUGH_WSL && [ -x "$in_rocm_folder" ] && echo "$in_rocm_folder"
+}
+
 versions() {
   echo "  kernel: $(uname -r)"
   echo "  os: $(first_line_or unknown sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tr -d '"')"
@@ -696,9 +732,9 @@ versions() {
   echo "  engine: $(first_line_or 'not a git checkout' git -C "$REPO" rev-parse --short HEAD)"
   echo "  runtime: ${BUILD:-release $RELEASE (not downloaded)}"
   echo "  ROCm libraries: $ROCM_LIBRARIES"
-  echo "  amd-smi: $(first_line_or 'not installed' amd-smi version)"
-  echo "  rocminfo: $(command -v rocminfo || echo 'not installed')"
-  echo "  vulkaninfo: $(ask_tool vulkaninfo --summary | grep -m1 'Vulkan Instance Version' | sed 's/.*: *//')"
+  echo "  amd-smi: $AMD_SMI_VERSION"
+  echo "  rocminfo: $(rocminfo_path || echo 'not installed')"
+  echo "  vulkaninfo: $VULKAN_VERSION"
 }
 
 overall_result() {
@@ -708,6 +744,8 @@ overall_result() {
     echo "INCOMPLETE (interrupted; only the steps below ran)"
   elif $TIME_UP; then
     echo "INCOMPLETE (stopped at the limit of $MAX_MINUTES minutes; only the steps below ran)"
+  elif ! $ENDING; then
+    echo "INCOMPLETE (still running, or ended without a chance to say so; only the steps below ran)"
   elif ! $REACHED_END; then
     echo "INCOMPLETE (the check ended before its last step)"
   elif [ -n "$STOP_AFTER" ]; then
@@ -722,20 +760,20 @@ overall_result() {
 }
 
 write_report() {
-  local overall line
-  overall=$(overall_result)
+  local line
+  read_tool_versions
   {
     echo "ArtyEngine AMD check, $(date -u '+%Y-%m-%d %H:%M UTC')"
-    echo "result: $overall"
+    echo "result: $(overall_result)"
     echo "machine: $MACHINE"
     echo "versions:"
     versions
     echo "steps:"
     for line in "${RESULTS[@]}"; do echo "  $line"; done
-  } >"$REPORT"
-  echo "report: $REPORT ($overall)"
+  } >"$REPORT.part" && mv -f "$REPORT.part" "$REPORT"
   [ -n "$JSON_REPORT" ] || return 0
-  python3 "$STEPS" json-report "$REPORT" "$JSON_REPORT" --measured "$MEASURED" || echo "the JSON report could not be written" >&2
+  [ ! -d "$WORK/numbers" ] || MEASURED=$(python3 "$STEPS" numbers "$WORK/numbers")
+  python3 "$STEPS" json-report "$REPORT" "$JSON_REPORT" --measured "$MEASURED" >/dev/null || echo "the JSON report could not be written" >&2
 }
 
 stop_engine() {
@@ -752,23 +790,26 @@ stop_engine() {
 }
 
 clean_up() {
-  local status=$1
+  local status=$1 kept=""
   trap - EXIT INT TERM
+  ENDING=true
   if $TIME_UP && ! $FAILED; then status=$EXIT_TIME_UP; fi
   stop_progress
   stop_engine
   [ -z "$WORK" ] || pkill -f "$WORK/rocm-libs/" 2>/dev/null
   [ ! -d "$WORK/numbers" ] || MEASURED=$(python3 "$STEPS" numbers "$WORK/numbers")
+  [ -z "$DOWNLOADS" ] || kept=", downloads kept in $DOWNLOADS"
   if [ -n "$WORK" ]; then
     if $KEEP; then
       record INFO cleanup "engine stopped, kept $WORK"
     elif rm -rf "$WORK"; then
-      record PASS cleanup "engine stopped, temporary folder removed"
+      record PASS cleanup "engine stopped, temporary folder removed$kept"
     else
       record FAIL cleanup "could not remove $WORK"
     fi
   fi
   write_report
+  say "report: $REPORT ($(overall_result))"
   exit "$status"
 }
 
@@ -787,19 +828,42 @@ require_tools() {
   [ -z "$missing" ] || { record FAIL tools "missing:$missing (see docs/amd-check.md)"; return 1; }
 }
 
+claim_downloads() {
+  [ -n "$DOWNLOADS" ] || return 0
+  command -v flock >/dev/null || { echo "--downloads needs the flock program (the util-linux package)" >&2; return 1; }
+  mkdir -p "$DOWNLOADS" && DOWNLOADS=$(cd "$DOWNLOADS" && pwd) && exec 9>"$DOWNLOADS/lock" || return 1
+  flock -n 9 || {
+    echo "another check, or a program it left behind, still uses $DOWNLOADS: follow its log, or end it with: pkill -f $DOWNLOADS" >&2
+    return 1
+  }
+}
+
+make_work_folder() {
+  local name=amd-check
+  if [ -n "$DOWNLOADS" ]; then
+    WORK_PARENT=$DOWNLOADS
+    rm -rf "$DOWNLOADS"/amd-check-unfinished.*
+    $KEEP || name=amd-check-unfinished
+  fi
+  WORK=$(mktemp -d "$WORK_PARENT/$name.XXXXXX")
+}
+
 main() {
   parse_arguments "$@"
   if $DRY_RUN; then
     print_plan
     exit 0
   fi
+  claim_downloads || exit $EXIT_FAILED
+  trap '' HUP
+  say "running as process $$"
   [ -z "$MAX_MINUTES" ] || DEADLINE=$((SECONDS + MAX_MINUTES * MINUTE_SECONDS))
   trap 'clean_up $?' EXIT
   trap 'INTERRUPTED=true; exit $EXIT_INTERRUPTED' INT TERM
   require_tools || exit $EXIT_FAILED
   detect_gpu || exit $EXIT_NO_AMD
   stops_after detect && finish
-  WORK=$(mktemp -d "$WORK_PARENT/amd-check.XXXXXX") || { record FAIL work "no temporary folder in $WORK_PARENT"; exit $EXIT_FAILED; }
+  make_work_folder || { record FAIL work "no temporary folder in $WORK_PARENT"; exit $EXIT_FAILED; }
   if [ -z "$ENGINE_URL" ]; then
     make_rocm_venv || exit $EXIT_FAILED
     download_runtime && check_libraries && check_devices || exit $EXIT_FAILED

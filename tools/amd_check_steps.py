@@ -104,10 +104,10 @@ def budget_mb(memory: gpu.GpuMemory | None) -> int:
     return max(memory.total_mb - BUDGET_HEADROOM_MB, SMALLEST_BUDGET_MB)
 
 
-def write_config(out: Path, port: int, work: Path, backend: str, runner: str, libraries: list[str]) -> dict:
+def write_config(out: Path, port: int, work: Path, store: Path, backend: str, runner: str, libraries: list[str]) -> dict:
     settings = {
         "listen": f"127.0.0.1:{port}",
-        "store": str(work / "models"),
+        "store": str(store),
         "state_dir": str(work / "state"),
         "gpu_backend": backend,
         "runtimes": {backend: {"runner_binary": runner, "library_path": libraries}},
@@ -470,7 +470,7 @@ def parser() -> argparse.ArgumentParser:
     unpacking.add_argument("archive", type=Path)
     unpacking.add_argument("folder", type=Path)
     config = steps.add_parser("write-config")
-    for name in ("out", "work"):
+    for name in ("out", "work", "store"):
         config.add_argument(f"--{name}", type=Path, required=True)
     config.add_argument("--port", type=int, required=True)
     config.add_argument("--backend", required=True, choices=("rocm", "vulkan"))
@@ -529,7 +529,8 @@ def run(arguments: argparse.Namespace) -> str:
         unpack(arguments.archive, arguments.folder)
         return str(arguments.folder)
     if step == "write-config":
-        settings = write_config(arguments.out, arguments.port, arguments.work, arguments.backend, arguments.runner, arguments.library)
+        settings = write_config(arguments.out, arguments.port, arguments.work, arguments.store, arguments.backend,
+                                arguments.runner, arguments.library)
         return f"{arguments.out} (listen {settings['listen']}, vram_budget_mb {settings['vram_budget_mb']})"
     if step == "wait":
         return wait_for_engine(arguments.url, arguments.seconds)
@@ -562,7 +563,9 @@ def run(arguments: argparse.Namespace) -> str:
     if step == "numbers":
         return numbers_in(arguments.folder)
     if step == "json-report":
-        arguments.out.write_text(json.dumps(json_report(arguments.report, arguments.measured), indent=2) + "\n")
+        beside = arguments.out.with_name(arguments.out.name + ".part")
+        beside.write_text(json.dumps(json_report(arguments.report, arguments.measured), indent=2) + "\n")
+        beside.replace(arguments.out)
         return str(arguments.out)
     return card_memory(arguments.backend)
 
