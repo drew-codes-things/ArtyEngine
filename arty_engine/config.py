@@ -5,7 +5,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .aliases import alias_targets
-from .model_settings import RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
+from .model_settings import LOADS_WITH, RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
 from .remote import check_remote_models, is_remote_name
 from .rpc import RpcWorker, parse_workers
 from .store import parse_name
@@ -152,6 +152,7 @@ class Config:
         named = [*self.model_settings, *self.speculative, *self.extra_args, *self.internal_models, *self.thinking_leakers,
                  *self.model_aliases, *self.alias_targets().values(), self.main_model]
         named += [settings.get("draft", "") for settings in self.speculative.values() if isinstance(settings, dict)]
+        named += [listed for settings in self.model_settings.values() for listed in settings.get(LOADS_WITH, [])]
         return {display for display in (display_or_empty(name) for name in named) if display}
 
     def alias_targets(self) -> dict[str, str]:

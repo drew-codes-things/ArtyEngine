@@ -18,6 +18,7 @@ WITH_WORKERS = "with_workers"
 RUNTIME_CHOICE = "runtime"
 IDLE_SETTING = "keep_alive"
 PROMPT_ON_DISK = "prompt_on_disk"
+LOADS_WITH = "loads_with"
 LIST_SEPARATOR = ","
 
 
@@ -120,7 +121,18 @@ def idle_time(value, name: str):
     return value
 
 
-CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name, IDLE_SETTING: idle_time, PROMPT_ON_DISK: switch}
+def model_names(value, name: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError(f"{name} must be a list of model names, empty for none")
+    for listed in value:
+        try:
+            parse_name(listed)
+        except (ModelNotFound, TypeError, AttributeError) as error:
+            raise ValueError(f"{name}: {listed!r} is not a model name") from error
+    return value
+
+
+CHOICE_CHECKS = {RUNTIME_CHOICE: runtime_name, IDLE_SETTING: idle_time, PROMPT_ON_DISK: switch, LOADS_WITH: model_names}
 LARGEST_CONTEXT = 2 ** 31 - 1
 
 

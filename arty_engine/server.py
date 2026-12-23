@@ -25,6 +25,7 @@ from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
+from .model_settings import LOADS_WITH
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
 from .processor import cpu_load_choice, read_processor, summary
@@ -264,7 +265,10 @@ class Engine:
                     "main_model": list(filter(None, [self.config.main_model]))}
         drafts = [f"speculative.{model}.draft: {values.get('draft')}" for model, values in self.config.speculative.items()
                   if isinstance(values, dict) and names_model(values.get("draft"), old)]
-        return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] + drafts
+        beside = [f"model_settings.{model}.{LOADS_WITH}: {listed}" for model, values in self.config.model_settings.items()
+                  for listed in values.get(LOADS_WITH, []) if names_model(listed, old)]
+        return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] \
+            + drafts + beside
 
     def is_internal_name(self, name: str) -> bool:
         return self.is_internal(self.resolved_name(name))
