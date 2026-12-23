@@ -2,8 +2,8 @@ import pytest
 
 from arty_engine.capabilities import media_in
 from engine_harness import error_of, http_json
-from every_model_type import PLAIN, PLAIN_TEMPLATE, TENSORS, engine_with_every_type
-from fake_store import add_model
+from every_model_type import PICTURE_PROJECTOR, PLAIN, PLAIN_TEMPLATE, TENSORS, engine_with_every_type
+from fake_store import GO_TEMPLATE, add_model
 
 CHAT_REPLY = {"json": {"choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}]}}
 REPLIES = {"/v1/chat/completions": CHAT_REPLY, "/apply-template": {"json": {"prompt": "hi"}},
@@ -13,8 +13,10 @@ REPLIES = {"/v1/chat/completions": CHAT_REPLY, "/apply-template": {"json": {"pro
            "/v1/rerank": {"json": {"results": []}},
            "/v1/embeddings": {"json": {"data": [{"index": 0, "embedding": [0.1, 0.2]}]}}}
 TOOL = {"type": "function", "function": {"name": "calculate", "parameters": {"type": "object"}}}
+UNSHARED_TEMPLATE = GO_TEMPLATE + "{{ .Prompt }}"
 HELLO = [{"role": "user", "content": "hello"}]
 SOUND = {"type": "input_audio", "input_audio": {"data": "aGk=", "format": "wav"}}
+SOUND_PARTS = [SOUND, {"type": "audio_url", "audio_url": {"url": "data:audio/wav;base64,aGk="}}, {"type": "audio", "source": {}}]
 
 
 def saying(*parts) -> list:
@@ -84,8 +86,9 @@ def test_a_model_that_only_hears_gets_no_pictures(checking):
         assert "hears:1 does not support images" in refusal(checking, path, "hears:1", body)
 
 
-def test_sound_reaches_only_a_model_that_hears(checking):
-    body = {"messages": saying(SOUND)}
+@pytest.mark.parametrize("part", SOUND_PARTS)
+def test_sound_reaches_only_a_model_that_hears(checking, part):
+    body = {"messages": saying(part)}
     assert "sees:1 does not support audio" in refusal(checking, "/v1/chat/completions", "sees:1", body)
     http_json(f"{checking.url}/v1/chat/completions", {"model": "hears:1", **body})
 
@@ -104,6 +107,27 @@ def test_a_model_with_a_separate_tool_template_gets_tools_on_the_engine_s_own_ch
     add_model(checking.engine.store.own_root, "two-templates", "1", {**PLAIN, "tokenizer.chat_template.tool_use": PLAIN_TEMPLATE}, TENSORS)
     http_json(f"{checking.url}/api/chat", {"model": "two-templates:1", "stream": False, "messages": HELLO, "tools": [TOOL]})
     assert checking.upstream_requests()[-1]["body"]["tools"] == [TOOL]
+
+
+@pytest.mark.parametrize("path, body, choice", [
+    ("/v1/chat/completions", {"messages": HELLO}, "none"),
+    ("/v1/responses", {"input": "hello"}, "none"),
+    ("/v1/messages", {"messages": HELLO}, {"type": "none"}),
+])
+def test_tools_the_model_may_not_call_are_passed_on(checking, path, body, choice):
+    http_json(f"{checking.url}{path}", {"model": "plain:1", **body, "tools": [TOOL], "tool_choice": choice})
+    assert checking.upstream_requests()[-1]["body"]["tool_choice"] == choice
+
+
+@pytest.mark.parametrize("path, body", TOOL_REQUESTS)
+def test_an_empty_tools_list_needs_no_tools(checking, path, body):
+    http_json(f"{checking.url}{path}", {"model": "plain:1", "stream": False, **body, "tools": []})
+
+
+@pytest.mark.parametrize("choice", ["auto", "required", {"type": "auto"}, {"type": "function", "function": {"name": "none"}}])
+def test_tools_the_model_may_call_are_refused(checking, choice):
+    body = {"messages": HELLO, "tools": [TOOL], "tool_choice": choice}
+    assert "plain:1 does not support tools" in refusal(checking, "/v1/chat/completions", "plain:1", body)
 
 
 @pytest.mark.parametrize("model", ["embedder:1", "reranker:1", "speaker:1"])

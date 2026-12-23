@@ -3,6 +3,7 @@ from dataclasses import asdict, dataclass
 from .gguf import GgufInfo
 from .runner import is_reranker
 from .store import Model, ModelStore, quantization_name
+from .toolcalls import NO_CALLS_CHOICE
 
 DENSE, MIXTURE_OF_EXPERTS = "dense", "mixture-of-experts"
 SPEECH_ARCHITECTURES = frozenset({"wavtokenizer-dec", "cohere_asr_v2", "qwen3tts", "pockettts", "moshi", "zonos3", "kokoro", "dia"})
@@ -106,12 +107,18 @@ def media_in(request: dict) -> set[str]:
     return found
 
 
+def may_call_tools(request: dict) -> bool:
+    choice = request.get("tool_choice")
+    kind = choice.get("type") if isinstance(choice, dict) else choice
+    return bool(request.get("tools")) and kind != NO_CALLS_CHOICE
+
+
 def chat_refusal(model: Model, record: CapabilityRecord, request: dict) -> str:
     if record.embedding or record.reranker:
         return f'"{model.name}" does not support chat: it is {"a reranking" if record.reranker else "an embedding"} model'
     if is_speech_model(model):
         return f'"{model.name}" does not support chat: it is a speech model ({model.architecture})'
-    if request.get("tools") and not record.tools:
+    if may_call_tools(request) and not record.tools:
         return f"{model.name} does not support tools: its model file has no chat template that takes tools"
     media = media_in(request)
     if IMAGES in media and not record.vision:
