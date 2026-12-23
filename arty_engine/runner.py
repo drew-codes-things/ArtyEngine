@@ -29,8 +29,8 @@ from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime,
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (FAIL, GPU_CHOICE, IDLE_SETTING, LIST_SEPARATOR, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
-                             CardShare, card_shares, layout_arguments, layout_for, run_arguments, run_settings, split_layout)
+from .model_settings import (FAIL, GPU_CHOICE, IDLE_SETTING, LIST_SEPARATOR, NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER,
+                             RUNTIME_CHOICE, CardShare, card_shares, layout_arguments, layout_for, run_arguments, run_settings, split_layout)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
@@ -110,7 +110,6 @@ UNREADABLE_NOTE = "free memory could not be read, so default_ctx is used"
 UNLOAD_NOTE = "default_ctx is used: it fits once an idle model is unloaded, which loading it does"
 LAYOUT_NOTE = "the layout is set by hand, so default_ctx is used"
 SHAPE_NOTE = "the model's attention shape is not in its file, so default_ctx is used"
-NO_SPLIT = "none"
 SIZED_BY_THE_ENGINE = (ORIGIN_AUTO, ORIGIN_DEFAULT)
 UNQUANTIZED_CACHE_TYPES = ("f32", "f16", "bf16")
 CACHE_TYPE_FLAGS = {"-ctk": 0, "--cache-type-k": 0, "-ctv": 1, "--cache-type-v": 1}
@@ -610,10 +609,12 @@ class RunnerPool:
             alive = [runner for runner in self.runners.values() if runner.alive]
         leaving = [runner for runner in alive if runner is own or (credit_idle and runner.in_flight == 0)]
         staying = [runner for runner in alive if runner not in leaving]
-        measured = self.process_memory() if leaving else {}
-        wanted = {share.id for share in shares}
-        returned = int(sum((measured.get(runner.process.pid) or runner.estimate_mb)
-                           * chosen_cards.share_on(runner.plan.card_shares, wanted) for runner in leaving))
+        if shares:
+            readings = self._read_cards()
+            returned = int(sum(self._mb_on_card(runner, share.id, readings) for runner in leaving for share in shares))
+        else:
+            measured = self.process_memory() if leaving else {}
+            returned = sum(measured.get(runner.process.pid) or runner.estimate_mb for runner in leaving)
         free = [card.free_mb for card in cards]
         free[0] += returned
         others = sum(runner.estimate_mb for runner in staying)
@@ -1248,7 +1249,11 @@ class RunnerPool:
         by_card = readings.by_process.get(runner.process.pid)
         if by_card:
             return by_card.get(card_id, 0)
-        return runner.estimate_mb * chosen_cards.share_on(runner.plan.card_shares, {card_id})
+        if runner.plan.card_shares:
+            return runner.estimate_mb * chosen_cards.share_on(runner.plan.card_shares, {card_id})
+        passed_on = [] if runner.plan.model.is_embedding else [str(item) for item in runner.plan.extra_args]
+        arguments = placement_arguments(runner.plan) + passed_on
+        return runner.estimate_mb * chosen_cards.fractions_by_arguments(arguments, readings.cards, self.backend, os.environ).get(card_id, 0)
 
     def _room_without(self, leaving: list[Runner], shares: tuple[CardShare, ...], readings: CardReadings) -> int | None:
         returned = {share.id: sum(self._mb_on_card(runner, share.id, readings) for runner in leaving) for share in shares}
@@ -1263,7 +1268,9 @@ class RunnerPool:
             raise LoadError(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, at least {least_mb} MiB "
                             f"of it on them, and even with every loaded model unloaded there is room for only {most_room} MiB "
                             "(other programs may use the rest)")
-        return most_room
+        measured_there = [runner for runner in self.runners.values() if runner.process.pid in readings.by_process
+                          and any(self._mb_on_card(runner, share.id, readings) for share in plan.card_shares)]
+        return max(least_mb, self._room_without(measured_there, plan.card_shares, readings)) if measured_there else least_mb
 
     @staticmethod
     def _is_held_to_its_cards(plan: LaunchPlan, needed_mb: int) -> bool:
@@ -1323,8 +1330,8 @@ class RunnerPool:
                 fits_card = room is None or room >= aim_mb
                 if within_budget and fits_card:
                     if aim_mb < needed_mb:
-                        log.warning("%s needs ~%d MiB but its chosen card has room for only %d MiB; the model runner will fit what "
-                                    "it can and keep the rest in RAM", for_name, needed_mb, aim_mb)
+                        log.warning("%s needs ~%d MiB but its chosen card has room for only %s MiB; the model runner will fit what "
+                                    "it can and keep the rest in RAM", for_name, needed_mb, room)
                     return
                 holders = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
                 on_card = [] if fits_card else self._holders_on(self._cards_needed_by(plan.card_shares), holders)

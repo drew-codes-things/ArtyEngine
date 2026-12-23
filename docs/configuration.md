@@ -343,7 +343,9 @@ its `model_settings`:
   nothing is unloaded. A split, or a layout set by hand, leaves the runtime nothing to fit, so it needs all its room.
 - When only busy models are in the way, the load waits for them and unloads nothing meanwhile. A model whose settings or automatic
   context keep part of it in RAM (`gpu_layers`, `cpu_moe` and the like) is not held to this.
-- When a card is short of room, only models with memory on that card are unloaded for it.
+- When a card is short of room, only models with memory on that card are unloaded for it. Where the driver does not tell
+  how much each process uses (always on `rocm`), the engine goes by its estimates and by the cards a model was launched
+  on, and unloads a model only when the load then fits by those numbers.
 - It works with the `cuda` and `rocm` backends; on another backend a model with a chosen card is refused when it loads. If
   the engine itself runs with `CUDA_VISIBLE_DEVICES` (`cuda`) or `ROCR_VISIBLE_DEVICES` (`rocm`), that variable must list
   card ids, not numbers, and only those cards can be chosen. On `rocm`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`

@@ -2,6 +2,7 @@ import pytest
 
 from arty_engine import store
 from arty_engine.backend import Backend
+from arty_engine.cards import fractions_by_arguments
 from arty_engine.config import Config
 from arty_engine.gpu import Card, GpuMemory
 from arty_engine.runner import FOREVER, NO_ROOM, LoadError, RunnerPool
@@ -397,6 +398,87 @@ def test_an_auto_model_is_unloaded_only_when_it_was_measured_on_the_chosen_card(
     else:
         load(pool, "first")
     assert loaded(pool) == (["second:latest"] if fails else ["first:latest"])
+    pool.shutdown()
+
+
+def alike_cards(small_free_mb, total_mb=24000):
+    return lambda: [a_card(BIG, "Twin", total_mb), a_card(SMALL, "Twin", total_mb, total_mb - small_free_mb)]
+
+
+@pytest.mark.parametrize("backend", ["cuda", "rocm"])
+def test_an_unmeasured_model_stays_when_its_share_of_the_card_would_not_make_the_load_fit(tmp_path, backend):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}}, backend=backend)
+    auto = load(pool, "second")
+    pool.cards = alike_cards(least_on_card_mb(pool))
+    load(pool, "first", ctx=WIDE_CTX)
+    assert auto.alive and loaded(pool) == ["first:latest", "second:latest"]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("settings, extra_args", [({"devices": ["CUDA0"]}, []), ({"split_mode": "none", "main_gpu": 0}, []),
+                                                  ({"tensor_split": [1, 0]}, []), ({}, ["-dev", "CUDA0"])])
+def test_an_unmeasured_model_launched_on_another_card_is_never_unloaded_for_this_one(tmp_path, settings, extra_args):
+    pool, launcher = make_pool(tmp_path, {"first": {"gpu": SMALL}, "second": settings}, extra_args={"second": extra_args})
+    elsewhere = load(pool, "second")
+    pool.cards = alike_cards(least_on_card_mb(pool) - 1)
+    with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
+        load(pool, "first")
+    assert elsewhere.alive and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_an_unmeasured_model_is_unloaded_when_its_share_of_the_card_makes_the_load_fit(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}})
+    auto = load(pool, "second")
+    pool.cards = lambda: alike_cards(auto.estimate_mb // (2 if auto.alive else 1))()
+    load(pool, "first")
+    assert not auto.alive and loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("room_beside, stays", [(0, True), (-1, False)])
+def test_an_unmeasured_model_on_the_card_is_unloaded_for_a_larger_one_only_for_the_least_it_needs(tmp_path, room_beside, stays):
+    pool, _ = make_pool(tmp_path, ALL_ON_SMALL)
+    second = load(pool, "second")
+    free = least_on_card_mb(pool) + room_beside
+    pool.cards = lambda: [a_card(SMALL, "Small", 3000, 3000 - free if second.alive else 0)]
+    load(pool, "first", ctx=WIDE_CTX)
+    assert second.alive is stays
+    pool.shutdown()
+
+
+TWINS = [a_card("GPU-a", "Twin", 24000), a_card("GPU-b", "Twin", 24000)]
+UNLIKE = [a_card("GPU-a", "Big", 24000), a_card("GPU-b", "Small", 8000)]
+
+
+@pytest.mark.parametrize("cards, backend, limit, arguments, fractions", [
+    (UNLIKE, "cuda", None, [], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (UNLIKE, "cuda", None, ["-dev", "CUDA0"], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (UNLIKE, "rocm", None, ["-dev", "ROCm1"], {"GPU-b": 1}),
+    (UNLIKE, "cuda", "GPU-b,GPU-a", ["-dev", "CUDA0"], {"GPU-b": 1}),
+    (UNLIKE, "cuda", "GPU-b", [], {"GPU-b": 1}),
+    (TWINS, "cuda", None, ["--device", "CUDA1", "-dev", "CUDA0"], {"GPU-a": 1}),
+    (TWINS, "cuda", None, ["-dev", "none"], {}),
+    (TWINS, "cuda", None, ["-sm", "none"], {"GPU-a": 1}),
+    (TWINS, "cuda", None, ["--split-mode", "none", "--main-gpu", "1"], {"GPU-b": 1}),
+    (TWINS, "cuda", None, ["-mg", "1"], {"GPU-a": 0.5, "GPU-b": 0.5}),
+    (TWINS, "cuda", None, ["-ts", "3,1,4"], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (TWINS, "cuda", None, ["--tensor-split", "0,1"], {"GPU-b": 1}),
+    (TWINS, "cuda", None, ["-ts", "0,0"], {"GPU-a": 0.5, "GPU-b": 0.5}),
+    ([*TWINS, Card("", "No Id", GpuMemory(48000, 0))], "rocm", None, [], {"GPU-a": 0.25, "GPU-b": 0.25}),
+    ([Card("GPU-a", "Unreadable", None)], "cuda", None, [], {}),
+    ([], "cuda", None, [], {}),
+])
+def test_a_launch_uses_the_cards_its_arguments_name(cards, backend, limit, arguments, fractions):
+    described = Backend(backend, "test", "/opt/runtime/server", ())
+    environment = {described.card_list_variable: limit} if limit else {}
+    assert fractions_by_arguments(arguments, cards, described, environment) == fractions
+
+
+def test_only_an_auto_model_s_share_of_the_chosen_card_is_credited(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": SMALL}}, cards=alike_cards(5000))
+    auto = load(pool, "second")
+    assert pool.free_memory_for("first:latest", {"gpu": SMALL}, False).gpu_free_mb == (5000 + auto.estimate_mb // 2,)
     pool.shutdown()
 
 

@@ -1,6 +1,8 @@
 from .backend import Backend
-from .gpu import Card, GpuMemory, cards_by_uuid, names_cards_by_uuid
-from .model_settings import CardShare
+from .gpu import NVIDIA_BACKENDS, Card, GpuMemory, cards_by_uuid, named_devices, names_cards_by_uuid
+from .model_settings import LIST_SEPARATOR, NO_SPLIT, CardShare
+
+NO_DEVICE = "none"
 
 
 def listed_card_status(card: Card) -> dict:
@@ -9,9 +11,43 @@ def listed_card_status(card: Card) -> dict:
 
 
 def share_on(shares: tuple[CardShare, ...], ids: set[str]) -> float:
-    if not shares or not ids:
-        return 1
     return sum(share.weight for share in shares if share.id in ids) / sum(share.weight for share in shares)
+
+
+def last_value(arguments: list[str], flags: tuple[str, str]) -> str:
+    values = [value for flag, value in zip(arguments, arguments[1:]) if flag in flags]
+    return values[-1] if values else ""
+
+
+def visible_in_order(cards: list[Card], backend: Backend, environment) -> tuple[list[Card], bool]:
+    limit = environment.get(backend.card_list_variable)
+    listed = cards_by_uuid(cards, [card.id for card in cards], limit) if names_cards_by_uuid(limit) else None
+    if listed:
+        return listed, True
+    alike = len({(card.name, card.memory and card.memory.total_mb) for card in cards}) == 1
+    return cards, alike or backend.name not in NVIDIA_BACKENDS
+
+
+def cards_by_position(cards: list[Card], arguments: list[str]) -> tuple[list[Card], list[float]]:
+    devices = last_value(arguments, ("-dev", "--device"))
+    used = (devices and named_devices(cards, devices.split(LIST_SEPARATOR))) or cards
+    if last_value(arguments, ("-sm", "--split-mode")) == NO_SPLIT:
+        return used[int(last_value(arguments, ("-mg", "--main-gpu")) or 0):][:1], []
+    split = last_value(arguments, ("-ts", "--tensor-split"))
+    return used, [float(share) for share in split.split(LIST_SEPARATOR)][:len(used)] if split else []
+
+
+def fractions_by_arguments(arguments: list[str], cards: list[Card], backend: Backend, environment) -> dict[str, float]:
+    if last_value(arguments, ("-dev", "--device")) == NO_DEVICE:
+        return {}
+    used, order_is_known = visible_in_order(cards, backend, environment)
+    weights = []
+    if order_is_known:
+        used, weights = cards_by_position(used, arguments)
+    if not any(weights):
+        weights = [card.memory.total_mb if card.memory else 0 for card in used]
+    whole = sum(weights)
+    return {card.id: weight / whole for card, weight in zip(used, weights) if weight and card.id}
 
 
 def choosable_cards(cards: list[Card], backend: Backend, environment) -> tuple[list[Card], str]:
