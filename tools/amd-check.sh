@@ -174,7 +174,8 @@ estimate_downloads() {
 print_plan() {
   cat <<EOF
 AMD check plan (dry run: nothing is downloaded, started or written)
-  1. detect the GPU, in under a minute and before any download, and stop when there is no usable AMD card: lspci, $DEV/kfd, amdgpu render nodes in $DRM, the card's gfx target (rocminfo, else $KFD),
+  1. detect the GPU, in under a minute and before any download, and stop when there is no usable AMD card:
+     lspci, $DEV/kfd, amdgpu render nodes in $DRM, the card's gfx target (rocminfo, else $KFD),
      vulkaninfo when installed; ROCm when $DEV/kfd is there and the ROCm build carries code for that target, else Vulkan;
      with $DEV/dxg and no $DEV/kfd (Linux inside Windows, WSL2): ROCm when rocminfo shows an AMD gfx target
      then print the estimated size of the downloads
@@ -807,7 +808,7 @@ write_report() {
   } >"$REPORT.part" && mv -f "$REPORT.part" "$REPORT"
   [ -n "$JSON_REPORT" ] || return 0
   [ ! -d "$WORK/numbers" ] || MEASURED=$(python3 "$STEPS" numbers "$WORK/numbers")
-  python3 "$STEPS" json-report "$REPORT" "$JSON_REPORT" --measured "$MEASURED" >/dev/null || echo "the JSON report could not be written" >&2
+  python3 "$STEPS" json-report "$REPORT" "$JSON_REPORT" --measured "$MEASURED" >/dev/null || say "the JSON report could not be written"
 }
 
 stop_engine() {
