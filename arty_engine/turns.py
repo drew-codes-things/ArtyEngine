@@ -21,6 +21,7 @@ POLL_SECONDS = 0.1
 HANDOVER_SECONDS = 2.0
 STARTS_AHEAD_OF_A_SWAP = 4
 QUEUE_FULL_STATUS = 429
+RETRY_AFTER_SECONDS = 5
 UNAVAILABLE_STATUS = 503
 INTERIM_ANSWER = b"HTTP/1.1 100 Continue\r\n\r\n"
 RESET_WAIT_SECONDS = 0.05
@@ -28,9 +29,10 @@ RESET_POLL_SECONDS = 0.005
 
 
 class TurnRefused(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, retry_after: int | None = None):
         super().__init__(message)
         self.status = status
+        self.retry_after = retry_after
 
 
 class Preempted(Exception):
@@ -88,7 +90,7 @@ class TurnQueue:
                 del self.waiting[turn]
                 self._pump()
                 raise TurnRefused(QUEUE_FULL_STATUS, f"{self.limit} requests are already waiting for a slot (queue_limit); "
-                                                     "ask again later")
+                                                     "ask again later", RETRY_AFTER_SECONDS)
             self._stop_background_in_the_way(now, busy, slots)
         try:
             self._wait(turn)

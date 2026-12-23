@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from arty_engine.config import Config
-from arty_engine.turns import STARTS_AHEAD_OF_A_SWAP, Turn, TurnQueue, TurnRefused
+from arty_engine.turns import RETRY_AFTER_SECONDS, STARTS_AHEAD_OF_A_SWAP, Turn, TurnQueue, TurnRefused
 from engine_harness import RunningEngine, error_of, http_json
 
 MAIN = "qwen3:14b"
@@ -212,6 +212,33 @@ def test_beyond_the_limit_a_request_is_told_at_once(start):
     runtime.gate("held first").set()
     assert [call.done().error for call in calls] == [None] * 3
     assert_nothing_is_left(engine)
+
+
+def reply_headers(url: str, body: dict) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=json.dumps(body).encode()), timeout=WAIT_SECONDS) as response:
+            return response.status, response.headers
+    except urllib.error.HTTPError as error:
+        with error:
+            return error.code, error.headers
+
+
+@pytest.mark.parametrize("path", ["/api/chat", "/v1/chat/completions"])
+def test_a_request_beyond_the_limit_is_told_when_to_ask_again(start, path):
+    engine, runtime = start(queue_limit=0)
+    first = hold(engine, runtime)
+    status, headers = reply_headers(f"{engine.url}{path}", {"model": MAIN, "messages": [{"role": "user", "content": "late"}]})
+    assert status == 429 and int(headers["Retry-After"]) == RETRY_AFTER_SECONDS
+    runtime.gate("held first").set()
+    first.done()
+
+
+def test_only_a_full_queue_says_when_to_ask_again(start):
+    engine, _ = start()
+    asked = {"model": MAIN, "stream": False, "messages": [{"role": "user", "content": "hi"}]}
+    for body, expected in [(asked, 200), ({**asked, "model": "missing"}, 404), ({**asked, "priority": "urgent"}, 400)]:
+        status, headers = reply_headers(f"{engine.url}/api/chat", body)
+        assert status == expected and "Retry-After" not in headers
 
 
 def test_a_client_that_goes_away_leaves_the_queue_at_once(start):

@@ -58,10 +58,10 @@ Chat, generate, completion, infill, embedding, rerank, `/v1/responses` and `/v1/
 `"priority": "voice"`, `"chat"` or `"background"`; without it a request is `chat`. A `voice` from a caller that
 [may not claim it](configuration.md#slots-the-queue-and-priority) counts as `background`. Any other value answers 400.
 The engine takes the field out before the runtime sees the request. A request waits in the engine while the model's slots
-are busy ([order and limits](configuration.md#slots-the-queue-and-priority)); it answers 429 when too many are
-waiting and 503 when the engine stops while it waits. A client that closes its connection leaves the queue at once.
-A client that only closes its sending side keeps its place; to tell the two apart, the engine sends an HTTP/1.1 client
-that did so one `100 Continue` while it waits, which HTTP clients skip.
+are busy ([order and limits](configuration.md#slots-the-queue-and-priority)); it answers 429 with a `Retry-After` header
+when too many are waiting and 503 when the engine stops while it waits. A client that closes its connection leaves the
+queue at once. One that only closes its sending side keeps its place; to tell the two apart, the engine sends an
+HTTP/1.1 client that did so one `100 Continue` while it waits, which HTTP clients skip.
 Requests that take no slot (loading a model, `/tokenize`, `/detokenize`, `/apply-template`,
 `/v1/messages/count_tokens`, `/props`, `/slots`) don't wait here, and neither do chats to remote models.
 

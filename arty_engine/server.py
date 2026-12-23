@@ -58,10 +58,11 @@ LISTEN_BACKLOG = 1024
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, message: str):
+    def __init__(self, status: int, message: str, retry_after: int | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.retry_after = retry_after
 
 
 class RunnerUnreachable(ApiError, RunnerGone):
@@ -325,7 +326,7 @@ class Engine:
         try:
             self.turns.enter(turn, name)
         except TurnRefused as error:
-            raise ApiError(error.status, str(error)) from error
+            raise ApiError(error.status, str(error), error.retry_after) from error
         try:
             yield
         finally:
@@ -553,11 +554,13 @@ def make_handler(engine: Engine):
         def log_message(self, format, *args):
             log.debug("%s", format % args)
 
-        def _send_json(self, status: int, payload: dict) -> None:
+        def _send_json(self, status: int, payload: dict, retry_after: int | None = None) -> None:
             data = json.dumps(payload).encode()
             self.send_response(status)
             self.send_header("Connection", "close")
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            if retry_after is not None:
+                self.send_header("Retry-After", str(retry_after))
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
@@ -627,7 +630,7 @@ def make_handler(engine: Engine):
                     raise ApiError(404, f"no route {self.command} {path}")
                 handler()
             except ApiError as error:
-                self._fail(error.status, error.message)
+                self._fail(error.status, error.message, error.retry_after)
             except translate.RequestError as error:
                 self._fail(400, str(error))
             except (RelayError, recipes.RecipeError) as error:
@@ -645,7 +648,7 @@ def make_handler(engine: Engine):
                 log.exception("%s %s failed", self.command, path)
                 self._fail(500, f"engine error: {error}")
 
-        def _fail(self, status: int, message: str) -> None:
+        def _fail(self, status: int, message: str, retry_after: int | None = None) -> None:
             if self._streaming:
                 try:
                     if self._events:
@@ -657,7 +660,8 @@ def make_handler(engine: Engine):
                     pass
                 return
             try:
-                self._send_json(status, openai_error(status, message) if self._wants_openai_errors() else {"error": message})
+                self._send_json(status, openai_error(status, message) if self._wants_openai_errors() else {"error": message},
+                                retry_after)
             except (BrokenPipeError, ConnectionResetError):
                 log.info("client went away before the %d answer to %s %s", status, self.command, self.path)
 
