@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from arty_engine.compat import PASS_THROUGH_CHUNK_BYTES, event_line_scrubbed
-from arty_engine.scrub import scrub, start_scrubbed_log
+from arty_engine.scrub import HIDDEN, scrub, start_scrubbed_log
 
 LIBRARY = "ll" + "ama"
 CORE = "gg" + "ml"
@@ -66,3 +66,10 @@ def test_a_log_that_can_not_be_written_still_drains_the_runner_and_warns_once(ca
         child.kill()
     warnings = [record for record in caplog.records if "couldn't write the model runner log" in record.getMessage()]
     assert len(warnings) == 1
+
+
+def test_a_key_the_runner_prints_never_reaches_its_log(tmp_path):
+    child = subprocess.Popen([sys.executable, "-c", "print('started with made-up-key and made-up-key')"], stdout=subprocess.PIPE)
+    start_scrubbed_log(child, tmp_path / "log", "made-up-key").join(DRAIN_SECONDS)
+    assert child.wait(DRAIN_SECONDS) == 0 and (tmp_path / "log").read_text().split() == \
+        ["started", "with", *HIDDEN.split(), "and", *HIDDEN.split()]

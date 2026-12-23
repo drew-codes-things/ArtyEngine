@@ -9,6 +9,7 @@ LIBRARY_WORD = "ll" + "ama"
 CORE_WORD = "gg" + "ml"
 NEUTRAL_WORD = "runtime"
 LINK_REPLACEMENT = "(link removed)"
+HIDDEN = "(key hidden)"
 UPSTREAM_SPELLINGS = re.compile(rf"{LIBRARY_WORD}[._ -]?c{'p'}p|{LIBRARY_WORD}[-_]server|o{LIBRARY_WORD}|{CORE_WORD}-org",
                                 re.IGNORECASE)
 UPSTREAM_PREFIXES = re.compile(rf"\blib(?:{LIBRARY_WORD}|{CORE_WORD})(?=[_.\s-]|$)|\b(?:{LIBRARY_WORD}|{CORE_WORD})(?=_[A-Za-z])")
@@ -142,6 +143,10 @@ def scrub_strings(value):
     return value
 
 
+def hide(text: str, secret: str) -> str:
+    return text.replace(secret, HIDDEN) if secret else text
+
+
 def open_log(log_path: Path):
     try:
         return open(log_path, "ab", buffering=0)
@@ -150,14 +155,14 @@ def open_log(log_path: Path):
         return None
 
 
-def copy_scrubbed(source, log_path: Path) -> None:
+def copy_scrubbed(source, log_path: Path, secret: str = "") -> None:
     output = open_log(log_path)
     warned = output is None
     for raw in iter(source.readline, b""):
         if output is None:
             continue
         try:
-            output.write(scrub(raw.decode("utf-8", errors="replace")).encode("utf-8"))
+            output.write(scrub(hide(raw.decode("utf-8", errors="replace"), secret)).encode("utf-8"))
         except OSError as error:
             if not warned:
                 log.warning("couldn't write the model runner log %s: %s; the runner keeps going and its lines are dropped",
@@ -171,10 +176,10 @@ def copy_scrubbed(source, log_path: Path) -> None:
     source.close()
 
 
-def start_scrubbed_log(process, log_path: Path) -> threading.Thread | None:
+def start_scrubbed_log(process, log_path: Path, secret: str = "") -> threading.Thread | None:
     source = getattr(process, "stdout", None)
     if source is None:
         return None
-    thread = threading.Thread(target=copy_scrubbed, args=(source, log_path), name=f"log-{log_path.stem}", daemon=True)
+    thread = threading.Thread(target=copy_scrubbed, args=(source, log_path, secret), name=f"log-{log_path.stem}", daemon=True)
     thread.start()
     return thread
