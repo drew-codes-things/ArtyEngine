@@ -5,7 +5,8 @@ from . import gpu
 from .advisor import asked_context, bench_rate, bench_report, context_cost, name_parts
 from .autoctx import VISION_BUFFER_MB, KvShape, gpu_usable_mb, usable_ram_mb
 from .backend import CPU
-from .formats import CARD, FITS, FORMAT_TOKEN, FORMATS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT, Format, ranked_loss
+from .formats import (CARD, FITS, FORMAT_TOKEN, FORMATS, NOTICEABLE_LOSS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT, Format,
+                      ranked_loss)
 from .hardware import INTEGRATED
 from .naming import (ACTIVE, BILLION, MILLION, ROLE_WORDS, SIZE, WORD, active_size_of, family_in, quant_of, quant_short,
                      repo_name, size_of, text_of)
@@ -114,9 +115,18 @@ def is_same_model(candidate: Candidate, other: Candidate) -> bool:
 
 
 def better_quant_of(candidate: Candidate, candidates: list[Candidate], room: Room) -> Candidate | None:
-    better = [other for other in candidates if is_same_model(candidate, other) and other.loss < candidate.loss - SAME_LOSS
+    most_loss = candidate.loss - SAME_LOSS
+    if fit_of(candidate, room) == PARTLY:
+        most_loss = max(most_loss, NOTICEABLE_LOSS)
+    better = [other for other in candidates if is_same_model(candidate, other) and other.loss < most_loss
               and fit_of(other, room) == FITS]
     return min(better, key=lambda other: other.loss, default=None)
+
+
+def why_a_copy_is_better(better: Candidate, candidate: Candidate, room: Room) -> str:
+    if better.loss < candidate.loss:
+        return f"{better.name} is the same model with less quantisation loss, and it fits"
+    return f"{better.name} is the same model and fits wholly {room.place}"
 
 
 def ranked(candidates: list[Candidate], is_weak: bool) -> list[Candidate]:
@@ -168,7 +178,7 @@ def answer_for(candidates: list[Candidate], left_out: list[dict], room: Room) ->
     refused = [{"model": candidate.name, "why": refusal(candidate, room)} for candidate in candidates if refusal(candidate, room)]
     fitting = [candidate for candidate in candidates if not refusal(candidate, room)]
     better_quants = [(candidate, better_quant_of(candidate, fitting, room)) for candidate in fitting]
-    refused += [{"model": candidate.name, "why": f"{better.name} is the same model with less quantisation loss, and it fits"}
+    refused += [{"model": candidate.name, "why": why_a_copy_is_better(better, candidate, room)}
                 for candidate, better in better_quants if better]
     entries = [described(candidate, room)
                for candidate in ranked([candidate for candidate, better in better_quants if not better], room.is_weak)]

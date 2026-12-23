@@ -419,3 +419,18 @@ def test_two_spellings_of_a_name_are_one_model(one, other):
 ])
 def test_different_models_keep_different_identities(one, other):
     assert identity_of(f"hf.co/acme/{one}-GGUF:Q4_K_M", "Q4_K_M") != identity_of(f"hf.co/acme/{other}-GGUF:Q4_K_M", "Q4_K_M")
+
+
+SPARSE_QUANTS = quants_of("Sparse-30B-A3B", "Q8_0", "Q4_K_M")
+
+
+def test_a_copy_that_fits_wholly_replaces_one_that_fits_partly(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(SPARSE_QUANTS)))
+    assert names_in(answer) == ["sparse-30b-a3b-q4_k_m"] and answer["suggested"]["fits"] == "fits"
+    assert "is the same model and fits wholly on the card" in why_left_out(answer)["sparse-30b-a3b-q8_0"]
+
+
+def test_a_copy_that_loses_much_does_not_replace_one_that_fits_partly(tmp_path, monkeypatch, catalogue, ask):
+    sources = quants_of("Sparse-30B-A3B", "Q8_0", "IQ1_S")
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(sources)))
+    assert names_in(answer) == ["sparse-30b-a3b-q8_0", "sparse-30b-a3b-iq1_s"] and answer["suggested"]["fits"] == "partly"

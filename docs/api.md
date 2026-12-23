@@ -218,7 +218,8 @@ a restricted one also has `"restricted": true`, installed or not.
   mixture of experts) may keep its experts in RAM; a dense one must fit wholly. An integrated chip is given half of the
   available RAM besides the memory set aside for it.
 - Expected quality is the parameter count divided by one plus the quality cost of the quant ([above](#which-file-to-pull)),
-  so a 1 or 2 bit file ranks far below a Q4 one. A lower quant is left out when a better one of the same model fits.
+  so a 1 or 2 bit file ranks far below a Q4 one. A lower quant is left out when a better one of the same model fits,
+  and one that keeps its experts in RAM when a copy without a large quality cost fits wholly.
   Two files are the same model when their names agree in all but owner, separators and quant; an installed file without a
   recorded source goes by the name in the file, or else by its architecture and parameter count.
 - On a roomy machine the best expected quality comes first, and speed only decides between equals. On a weak one (the
