@@ -159,6 +159,23 @@ def test_the_python_of_a_script_is_checked_behind_its_link(tmp_path, opened):
     assert "others can write to" in extras.problem_with(entry)
 
 
+def test_the_path_is_checked_again_right_before_the_start(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    make_room, held = stand_in.pool._make_room, []
+
+    def open_the_folder(*arguments):
+        (tmp_path / "own").chmod(0o777)
+        make_room(*arguments)
+    monkeypatch.setattr(stand_in.pool, "_make_room", open_the_folder)
+    problem_with = stand_in.pool.extras.problem_with
+    monkeypatch.setattr(stand_in.pool.extras, "problem_with",
+                        lambda entry: held.append(stand_in.pool.load_lock._is_owned()) or problem_with(entry))
+    assert stand_in.load().plan.runtime_name == "default" and not stand_in.record.exists()
+    assert "extra-2 cannot be started" in stand_in.why_it_went_back and str(tmp_path / "own") in stand_in.why_it_went_back
+    assert held[-1] is True
+    stand_in.pool.shutdown()
+
+
 def test_the_engine_starts_extra_runtimes_as_a_group_and_the_normal_one_as_before(tmp_path):
     pool = RunnerPool(Config(state_dir=str(tmp_path)), ModelStore([]))
     assert pool.launcher is subprocess.Popen and pool.extra_launcher is ProcessGroup

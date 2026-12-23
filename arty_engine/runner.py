@@ -2151,6 +2151,8 @@ class RunnerPool:
         try:
             cards_at_launch = self._cards_to_split_over(plan)
             launcher = self.extra_launcher if is_extra else self.launcher
+            if is_extra and (problem := self.extras.start_problem(plan.runtime_name)):
+                raise LoadError(f"{plan.runtime_name} cannot be started: {problem}")
             process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
                             api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan),

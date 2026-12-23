@@ -140,6 +140,9 @@ class ExtraRuntimes:
         found = (program_problem(path, must_be_own=False) for path in started if path != own)
         return next(filter(None, found), "")
 
+    def start_problem(self, runtime_id: str) -> str:
+        return self.problem_with(self.catalogue[runtime_id])
+
     def runtime(self, runtime_id: str) -> Runtime:
         return Runtime(runner_binary=str(self.server_of(self.catalogue[runtime_id])), library_path=[])
 
