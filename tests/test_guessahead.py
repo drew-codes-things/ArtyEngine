@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -179,7 +180,8 @@ def test_a_gain_is_saved_and_switches_auto_on(tmp_path):
 def test_both_arms_ask_at_temperature_0_with_one_seed_and_slots_together(tmp_path):
     pool, launcher = make_pool(tmp_path, parallel=2)
     assert "several slots" not in measured(pool)["differs"]
-    plain, guessed = [[request["body"] for request in process.server.requests] for process in launcher.launched]
+    plain, guessed = [[request["body"] for process in launcher.launched if (GUESSING in process.arguments) is guessing
+                       for request in process.server.requests] for guessing in (False, True)]
     assert sorted(map(json.dumps, plain)) == sorted(map(json.dumps, guessed))
     assert {(body["temperature"], body["seed"], body["cache_prompt"]) for body in plain} == {(0, 7, False)}
     assert any("grammar" in body for body in plain) and any("response_format" in body for body in plain)
@@ -236,6 +238,10 @@ def test_a_change_voids_the_measurement(tmp_path, change, named):
     change(pool)
     arguments, guess = load(pool, launcher)
     assert GUESSING not in arguments and f"void because the {named} changed" in guess.why
+
+
+def move_the_runtime(pool):
+    shutil.move(pool.config.runner_binary, f"{pool.config.runner_binary}.moved")
 
 
 def test_a_load_on_the_processor_does_not_use_the_card_s_measurement(tmp_path):

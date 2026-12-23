@@ -16,42 +16,53 @@ from .config import load_config
 from .guessahead import UNKNOWN_CARD, Guess
 from .model_settings import RPC_ALWAYS, RPC_NEVER
 from .rename import error_text
-from .runner import STOP_GRACE_SECONDS, TEST, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool
+from .runner import STOP_GRACE_SECONDS, TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool
 
 log = logging.getLogger("arty-engine.guess-test")
 
 SEED = 7
 ANSWER_TOKENS = 160
-RUNS_PER_KIND = 3
+MEASUREMENTS = 2
+RUNS_PER_MEASUREMENT = 3
+ALL_RUNS = MEASUREMENTS * RUNS_PER_MEASUREMENT
 WORTHWHILE_GAIN = 0.10
 ACCEPTABLE_LOSS = 0.03
 ABANDON_CHECK_SECONDS = 0.05
 REQUEST_TIMEOUT_SECONDS = 120
-WHOLE_TEST_TIMEOUT_SECONDS = 3600
+WHOLE_TEST_TIMEOUT_SECONDS = 7200
 PROCESS_STATUS = "/proc/{pid}/status"
 RESIDENT_OWN_MEMORY = "RssAnon:"
 
-CODE = """def total_price(items):
-    total = 0
-    for item in items:
-        total = total + item.price * item.quantity
-    return total
+WORDS = """apple beach cabin daisy eagle flute grape honey ivory jewel kayak lemon mango night olive piano queen river sugar tiger
+uncle wagon yacht zebra amber bread cedar delta ember field ghost hotel inlet jelly knife linen maple north ocean pearl quilt
+robin stone tulip urban vapor wheat youth acorn bacon coral dairy earth forge giant heart igloo judge koala melon novel onion
+pasta radio salad""".split()
+WORDS_PER_PROMPT = 12
+WORDS_BETWEEN_PROMPTS = 5
+CODE = """Rename the variable {0} to {1} in this code and return the whole code.
+
+def {2}_{3}({4}):
+    {0} = 0
+    for {5} in {4}:
+        {0} = {0} + {5}.{6} * {5}.{7}
+    return {0}
 
 
-def total_weight(items):
-    total = 0
-    for item in items:
-        total = total + item.weight * item.quantity
-    return total
+def {8}_{9}({4}):
+    {0} = 1
+    for {10} in {4}:
+        {0} = {0} * {10}.{11}
+    return {0}
 """
-TEXT = ("The delivery van leaves the depot at seven each morning. The driver checks the load, reads the route sheet and "
-        "signs for the parcels before setting off. Deliveries to shops are made first, because shops open early, and "
-        "deliveries to homes follow after ten.")
-KIND_PROMPTS = {
-    "code edit": f"Rename the variable total to result in this code and return the whole code.\n\n{CODE}",
-    "text rewrite": f"Rewrite this paragraph in the past tense and return the whole paragraph.\n\n{TEXT}",
-    "free chat": "Suggest what to cook on a cold evening and say why.",
-}
+TEXT = """Rewrite this paragraph in the past tense and return the whole paragraph.
+
+The {0} van leaves the {1} gate at seven. The driver checks the {2} load, reads the {3} sheet and signs for the {4} box. \
+Orders to the {5} shops go first, because {6} shops open early, and orders to the {7} homes follow. The {8} van returns at \
+four, the {9} crew cleans it and the {10} clerk files the {11} sheet."""
+CHAT = "Suggest what to cook for a {0} party and a {1} evening, and say why the {2} guests will like it."
+KIND_PROMPTS = {"code edit": CODE, "text rewrite": TEXT, "free chat": CHAT}
+THROWN_AWAY_KIND = "code edit"
+TOGETHER_RUN = 2 * ALL_RUNS
 SCHEMA = {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
           "required": ["city", "days"], "additionalProperties": False}
 GRAMMAR = 'root ::= item (", " item)*\nitem ::= "apple" | "pear"'
@@ -59,6 +70,11 @@ WEATHER_TOOL = {"type": "function", "function": {"name": "get_weather", "descrip
                                                  "parameters": {"type": "object", "required": ["city"],
                                                                 "properties": {"city": {"type": "string"}}}}}
 REQUEST_FAILURES = (urllib.error.URLError, OSError, ValueError, LookupError, TypeError, AttributeError, HTTPException)
+
+
+def prompt_for(kind: str, run: int) -> str:
+    start = run * WORDS_BETWEEN_PROMPTS
+    return KIND_PROMPTS[kind].format(*[WORDS[(start + position) % len(WORDS)] for position in range(WORDS_PER_PROMPT)])
 
 
 def chat(prompt: str, thinks: bool, **extra) -> dict:
@@ -109,9 +125,10 @@ def ask_together(pool: RunnerPool, runner: Runner, bodies: list) -> list:
     asking = [threading.Thread(target=ask, args=(position,), daemon=True) for position in range(len(bodies))]
     for thread in asking:
         thread.start()
-    while any(thread.is_alive() for thread in asking):
-        pool._check_abandoned(runner)
-        time.sleep(ABANDON_CHECK_SECONDS)
+    for thread in asking:
+        while thread.is_alive():
+            pool._check_abandoned(runner)
+            thread.join(ABANDON_CHECK_SECONDS)
     pool._check_abandoned(runner)
     for reply in replies:
         if isinstance(reply, Exception):
@@ -127,78 +144,88 @@ def own_memory_mb(pid: int) -> int | None:
         return None
 
 
-def run_arm(pool: RunnerPool, plan, estimate: int, slots: int) -> dict:
+def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int) -> dict:
     runner = pool._launch(replace(plan, purpose=TEST), estimate)
     with pool.state:
         pool.loading[id(runner)] = runner
     thinks = "thinking" in plan.model.capabilities
-    speeds, texts, checks, drafted, accepted = {}, {}, {}, {}, {}
     try:
-        ask_together(pool, runner, [chat("Say hello.", thinks)])
-        for kind, prompt in KIND_PROMPTS.items():
-            replies = [ask_together(pool, runner, [chat(prompt, thinks)])[0] for _ in range(RUNS_PER_KIND)]
-            speeds[kind] = statistics.median(reply["timings"]["predicted_per_second"] for reply in replies)
-            drafted[kind] = sum(reply["timings"].get("draft_n", 0) for reply in replies)
-            accepted[kind] = sum(reply["timings"].get("draft_n_accepted", 0) for reply in replies)
-            texts[kind] = {said(reply) for reply in replies}
-        for name, body in feature_checks(plan.model.capabilities).items():
-            checks[name] = attempt(lambda: {said(ask_together(pool, runner, [body])[0])}, pool, runner)
-        if slots > 1:
-            bodies = [chat(prompt, thinks) for prompt in list(KIND_PROMPTS.values())[:slots]]
-            checks["several slots"] = attempt(lambda: {f"{position}:{said(reply)}" for position, reply in
-                                                       enumerate(ask_together(pool, runner, bodies))}, pool, runner)
-        card_mb, ram_mb = runner.vram_mb() or None, own_memory_mb(runner.process.pid)
+        ask_together(pool, runner, [chat(prompt_for(THROWN_AWAY_KIND, ALL_RUNS + run), thinks)])
+        replies = {kind: ask_together(pool, runner, [chat(prompt_for(kind, run), thinks)])[0] for kind in KIND_PROMPTS}
+        timings = {kind: reply["timings"] for kind, reply in replies.items()}
+        measured = {"speeds": {kind: found["predicted_per_second"] for kind, found in timings.items()},
+                    "drafted": {kind: found.get("draft_n", 0) for kind, found in timings.items()},
+                    "accepted": {kind: found.get("draft_n_accepted", 0) for kind, found in timings.items()},
+                    "texts": {kind: said(reply) for kind, reply in replies.items()}}
+        checks = run_checks(pool, runner, slots) if run == 0 else {}
+        return {**measured, "checks": checks, "card_mb": runner.vram_mb() or None, "ram_mb": own_memory_mb(runner.process.pid)}
     finally:
         pool._stop(runner)
         with pool.state:
             pool.loading.pop(id(runner), None)
-    return {"speeds": speeds, "texts": texts, "checks": checks, "drafted": drafted, "accepted": accepted,
-            "card_mb": card_mb, "ram_mb": ram_mb}
 
 
-def attempt(ask, pool: RunnerPool, runner: Runner) -> set | None:
+def run_checks(pool: RunnerPool, runner: Runner, slots: int) -> dict:
+    capabilities = runner.plan.model.capabilities
+    asked = {name: [body] for name, body in feature_checks(capabilities).items()}
+    if slots > 1:
+        asked["several slots"] = [chat(prompt_for(kind, TOGETHER_RUN), "thinking" in capabilities)
+                                  for kind in list(KIND_PROMPTS)[:slots]]
+    return {name: answers_or_none(pool, runner, bodies) for name, bodies in asked.items()}
+
+
+def answers_or_none(pool: RunnerPool, runner: Runner, bodies: list) -> list | None:
     try:
-        return ask()
+        return [said(reply) for reply in ask_together(pool, runner, bodies)]
     except REQUEST_FAILURES as error:
-        pool._check_abandoned(runner)
         log.warning("a check of %s failed: %s", runner.name, error)
         return None
 
 
-def difference(plain: dict, guessed: dict) -> list[str]:
-    differing = [kind for kind in KIND_PROMPTS if len(plain["texts"][kind] | guessed["texts"][kind]) != 1]
-    for name, without in plain["checks"].items():
-        with_guessing = guessed["checks"].get(name)
-        if without is None or with_guessing != without:
-            differing.append(name)
-    return differing
+def difference(rounds: list) -> list[str]:
+    differing = [kind for kind in KIND_PROMPTS if any(plain["texts"][kind] != guessed["texts"][kind] for plain, guessed in rounds)]
+    plain, guessed = rounds[0]
+    return differing + [name for name, without in plain["checks"].items()
+                        if without is None or guessed["checks"].get(name) != without]
+
+
+def typical_speeds(rounds: list, kind: str) -> tuple[float, float]:
+    without, with_guessing = zip(*[(plain["speeds"][kind], guessed["speeds"][kind]) for plain, guessed in rounds])
+    return statistics.median(without), statistics.median(with_guessing)
+
+
+def gain_of(rounds: list, kind: str) -> float:
+    without, with_guessing = typical_speeds(rounds, kind)
+    return round(with_guessing / without - 1, 4) if without else 0.0
 
 
 def difference_in_memory(without: int | None, with_guessing: int | None) -> int | None:
     return None if without is None or with_guessing is None else with_guessing - without
 
 
-def judged(plain: dict, guessed: dict) -> dict:
+def judged(rounds: list) -> dict:
     kinds = {}
     for kind in KIND_PROMPTS:
-        without, with_guessing = plain["speeds"][kind], guessed["speeds"][kind]
-        drafted = guessed["drafted"][kind]
+        without, with_guessing = typical_speeds(rounds, kind)
+        drafted, accepted = (sum(guessed[counted][kind] for _, guessed in rounds) for counted in ("drafted", "accepted"))
         kinds[kind] = {"without_tokens_per_second": round(without, 2), "with_tokens_per_second": round(with_guessing, 2),
-                       "gain": round(with_guessing / without - 1, 4) if without else 0.0,
-                       "accepted_share": round(guessed["accepted"][kind] / drafted, 4) if drafted else None}
-    differing = difference(plain, guessed)
-    gains = [found["gain"] for found in kinds.values()]
-    helps = not differing and max(gains) >= WORTHWHILE_GAIN and min(gains) >= -ACCEPTABLE_LOSS
+                       "gain": gain_of(rounds, kind), "accepted_share": round(accepted / drafted, 4) if drafted else None}
+    measurements = [{kind: gain_of(rounds[start:start + RUNS_PER_MEASUREMENT], kind) for kind in KIND_PROMPTS}
+                    for start in range(0, len(rounds), RUNS_PER_MEASUREMENT)]
+    gains_every_time = any(all(gains[kind] >= WORTHWHILE_GAIN for gains in measurements) for kind in KIND_PROMPTS)
+    differing = difference(rounds)
+    helps = not differing and gains_every_time and min(found["gain"] for found in kinds.values()) >= -ACCEPTABLE_LOSS
     listed = ", ".join(f"{kind} {found['gain']:+.0%}" for kind, found in kinds.items())
     if differing:
         why = f"not used: the answers at temperature 0 were not the same or failed for {', '.join(differing)}"
     elif helps:
         why = f"used: measured {listed}"
     else:
-        why = (f"not used: measured {listed}; it needs +{WORTHWHILE_GAIN:.0%} in one kind and no loss over "
-               f"{ACCEPTABLE_LOSS:.0%} in another")
-    return {"kinds": kinds, "same_text": not differing, "differs": differing, "helps": helps, "why": why,
-            "extra_card_mb": difference_in_memory(plain["card_mb"], guessed["card_mb"]),
+        why = (f"not used: measured {listed}; it needs +{WORTHWHILE_GAIN:.0%} in one kind in each of {MEASUREMENTS} measurements "
+               f"and no loss over {ACCEPTABLE_LOSS:.0%} in another")
+    plain, guessed = rounds[0]
+    return {"kinds": kinds, "measurements": measurements, "same_text": not differing, "differs": differing, "helps": helps,
+            "why": why, "extra_card_mb": difference_in_memory(plain["card_mb"], guessed["card_mb"]),
             "extra_ram_mb": difference_in_memory(plain["ram_mb"], guessed["ram_mb"])}
 
 
@@ -235,21 +262,28 @@ def _measure(pool: RunnerPool, model) -> dict:
     arm = partial(run_arm, pool, estimate=estimate, slots=slots)
     result = {"model": model.name, "runtime_arguments": list(lookup.arguments), "recorded": False, "interrupted": ""}
     try:
-        try:
-            plain = arm(replace(plan, guess=Guess()))
-        except REQUEST_FAILURES as error:
-            raise LoadError(f"{model.name} could not be measured without guessing: {error}") from error
-        try:
-            found = judged(plain, arm(replace(plan, guess=Guess(arguments=lookup.arguments))))
-        except LoadAborted:
-            raise
-        except (LoadError, *REQUEST_FAILURES) as error:
-            log.warning("guessing ahead failed for %s: %s", model.name, error)
-            found = {"helps": False, "why": "not used: the runtime failed with it; the engine log has the details"}
+        found = compared(arm, replace(plan, guess=Guess()), replace(plan, guess=Guess(arguments=lookup.arguments)))
     except LoadAborted as error:
         return {**result, "interrupted": str(error)}
     pool.guesses.records.note(model.name, {"identity": identity, "measured_at": int(time.time()), **found})
     return {**result, **found, "recorded": True}
+
+
+def compared(arm, without: LaunchPlan, with_guessing: LaunchPlan) -> dict:
+    name, rounds = without.model.name, []
+    for run in range(ALL_RUNS):
+        try:
+            plain = arm(without, run)
+        except REQUEST_FAILURES as error:
+            raise LoadError(f"{name} could not be measured without guessing: {error}") from error
+        try:
+            rounds.append((plain, arm(with_guessing, run)))
+        except LoadAborted:
+            raise
+        except (LoadError, *REQUEST_FAILURES) as error:
+            log.warning("guessing ahead failed for %s: %s", name, error)
+            return {"helps": False, "why": "not used: the runtime failed with it; the engine log has the details"}
+    return judged(rounds)
 
 
 def measured(base_url: str, model: str) -> dict:
