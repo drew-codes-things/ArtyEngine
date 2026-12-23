@@ -894,7 +894,7 @@ def test_ordinary_linux_is_named_in_the_report_and_keeps_replacing_the_library_v
 
 
 DROPPING_CURL = """#!/bin/bash
-case "${@: -1}" in *api.github.com*) exit 22 ;; esac
+case "${@: -1}" in *api.github.com* | *huggingface.co*) exit 22 ;; esac
 echo "$*" >> "$FAKE_ROOT/curl-calls"
 while [ $# -gt 1 ]; do
   [ "$1" = -o ] && { out=$2; shift; }
@@ -1072,6 +1072,73 @@ def test_the_time_limit_stops_the_check_cleans_up_and_still_writes_both_reports(
 def test_a_failure_before_the_time_limit_stays_a_failure(rig):
     finished = full_run(rig, "--max-minutes", "25", layers={"card": 0}, AMD_CHECK_MINUTE_SECONDS="1", FAKE_ENGINE_SLOW="/api/embed")
     assert finished.returncode == EXIT_FAILED and result_line(rig) == "result: FAIL"
+
+
+LISTING_CURL = """#!/bin/bash
+case "${@: -1}" in
+  *api.github.com*) cat "$FAKE_ROOT/release.json" ;;
+  *huggingface.co*Tiny-VL*) exit 22 ;;
+  *huggingface.co*) cat "$FAKE_ROOT/listing.json" ;;
+  *) exit 6 ;;
+esac
+"""
+
+
+def test_the_size_of_the_downloads_is_estimated_before_the_first_one(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", LISTING_CURL)
+    release = {"assets": [{"name": ROCM_ASSET, "size": 260_000_000}]}
+    (rig.root / "release.json").write_text(json.dumps(release))
+    files = [{"rfilename": f"tiny-{quant}.gguf", "lfs": {"sha256": "1" * 64, "size": size}}
+             for quant, size in (("Q8_0", 1_500_000_000), ("F16", 250_000_000))]
+    (rig.root / "listing.json").write_text(json.dumps({"siblings": files}))
+    finished = rig.run()
+    size = rig.steps()["download-size"]
+    assert size.startswith(f"INFO at least 2.01 GB: model runtime 0.26 GB, {CHAT_MODEL} 1.50 GB, {EMBED_MODEL} 0.25 GB, "
+                           f"{VISION_MODEL} of unknown size") and "AMD's ROCm packages come on top" in size
+    assert finished.stdout.index("PASS detect") < finished.stdout.index("INFO download-size") < finished.stdout.index("FAIL download:")
+
+
+def test_a_wrong_machine_gets_a_clear_line_and_downloads_nothing(rig):
+    rig.lspci(INTEL_PCI)
+    finished = rig.run()
+    assert finished.returncode == EXIT_NO_AMD
+    assert "NO USABLE AMD CARD HERE: stopping, nothing was downloaded" in finished.stdout
+    assert rig.curl_calls() == [] and rig.pip_calls() == []
+
+
+def test_the_first_answer_takes_under_a_minute_even_when_every_tool_hangs():
+    tools, versions = int(script_value("TOOL_SECONDS")), int(script_value("VERSION_SECONDS"))
+    assert 2 * tools + 2 * versions < 60
+
+
+@pytest.mark.parametrize("rocblas_folder, fetched", [("/opt/rocm-host/lib", False), ("/usr/lib", True)],
+                         ids=["machine's own win", "one is not the machine's"])
+def test_amd_s_packages_are_not_fetched_when_the_machine_s_libraries_win_anyway(rig, rocblas_folder, fetched):
+    amd_through_wsl(rig)
+    listed = [("libamdhip64.so.7", "/usr/lib/wsl/lib"), ("libhipblas.so.3", "/opt/rocm-host/lib"), ("librocblas.so.5", rocblas_folder)]
+    program(rig.bin, "ldd", "#!/bin/bash\n" + "".join(f"echo '\t{name} => {folder}/{name} (0x0)'\n" for name, folder in listed))
+    assert rig.run("--stop-after", "download").returncode == 0
+    libraries = rig.steps()["libraries"]
+    assert bool(rig.pip_calls()) == fetched and ("were not fetched" in libraries) != fetched
+    assert f"loaded from {' '.join(sorted({folder for _, folder in listed}))})" in libraries
+
+
+@pytest.mark.parametrize("setting, shown", [("1", "HSA_ENABLE_DXG_DETECTION: 1;"), ("", "HSA_ENABLE_DXG_DETECTION: not set;")])
+def test_the_detect_line_says_whether_the_dxg_variable_is_set(rig, setting, shown):
+    amd_through_wsl(rig)
+    rig.environment["HSA_ENABLE_DXG_DETECTION"] = setting
+    rig.run("--stop-after", "detect")
+    assert shown in rig.steps()["detect"]
+
+
+def test_rocminfo_outside_the_path_is_found_and_named_in_the_report(rig):
+    amd_through_wsl(rig)
+    folder = rig.root / "rocm" / "bin"
+    folder.mkdir()
+    (rig.bin / "rocminfo").rename(folder / "rocminfo")
+    assert rig.run("--stop-after", "detect").returncode == 0
+    assert f"rocminfo: {folder}/rocminfo" in rig.report.read_text()
 
 
 def test_the_tuning_is_not_started_when_too_little_time_is_left(rig):

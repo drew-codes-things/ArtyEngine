@@ -153,12 +153,31 @@ print_optional_plan() {
   return 0
 }
 
+runtime_kind() {
+  if [ "$BACKEND" = vulkan ]; then echo $VULKAN_ASSET_KIND; else echo $ROCM_ASSET_KIND; fi
+}
+
+estimate_downloads() {
+  local url runtime=() packages="" sizes models=("$CHAT_MODEL" "$EMBED_MODEL" "$VISION_MODEL")
+  if [ -z "$ENGINE_URL" ]; then
+    url=$(asset_url "$(runtime_kind)")
+    runtime=(--asset "${url##*/}")
+    if [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS; then
+      packages="; AMD's ROCm packages come on top when the machine lacks them: several GB, not measured"
+    fi
+  fi
+  [ -z "$BIG_MODEL" ] || models+=("$BIG_MODEL")
+  sizes=$(limited python3 "$STEPS" estimate --release-url "$RELEASE_API" "${runtime[@]}" "${models[@]}" 2>/dev/null) || sizes="not known"
+  record INFO download-size "$sizes$packages${DOWNLOADS:+; files already in $DOWNLOADS are not fetched again}"
+}
+
 print_plan() {
   cat <<EOF
 AMD check plan (dry run: nothing is downloaded, started or written)
-  1. detect the GPU: lspci, $DEV/kfd, amdgpu render nodes in $DRM, the card's gfx target (rocminfo, else $KFD),
+  1. detect the GPU, in under a minute and before any download, and stop when there is no usable AMD card: lspci, $DEV/kfd, amdgpu render nodes in $DRM, the card's gfx target (rocminfo, else $KFD),
      vulkaninfo when installed; ROCm when $DEV/kfd is there and the ROCm build carries code for that target, else Vulkan;
      with $DEV/dxg and no $DEV/kfd (Linux inside Windows, WSL2): ROCm when rocminfo shows an AMD gfx target
+     then print the estimated size of the downloads
   2. download release $RELEASE of the model runtime into a temporary folder under $WORK_PARENT and check its sha256
      against the release listing (no listing, no run):
 $(asset_url $ROCM_ASSET_KIND)
@@ -425,8 +444,8 @@ fetch_runtime() {
 }
 
 download_runtime() {
-  local kind=$ROCM_ASSET_KIND archive url published actual pinned second_check status
-  [ "$BACKEND" = vulkan ] && kind=$VULKAN_ASSET_KIND
+  local kind archive url published actual pinned second_check status
+  kind=$(runtime_kind)
   url=$(asset_url "$kind")
   ASSET=${url##*/}
   BUILD="release $RELEASE, $kind build"
@@ -473,8 +492,20 @@ download_runtime() {
   fi
 }
 
-missing_libraries() {
-  LD_LIBRARY_PATH="$(behind_the_machine_s_libraries "$1")" ldd "$2" 2>&1 | grep 'not found' | awk '{print $1}' | paste -sd' ' -
+linked_libraries() {
+  LD_LIBRARY_PATH="$(behind_the_machine_s_libraries "$1")" ldd "$2" 2>&1
+}
+
+missing_in() {
+  grep 'not found' <<<"$1" | awk '{print $1}' | paste -sd' ' -
+}
+
+machine_s_rocm_comes_first() {
+  local name folder
+  for name in $ROCM_LIBRARY_FILES; do
+    folder=$(awk -v name="$name" '$1 == name && $2 == "=>" { sub(/\/[^\/]*$/, "", $3); print $3; exit }' <<<"$1")
+    [ -n "$folder" ] && [[ ":${LD_LIBRARY_PATH:-}:" == *":$folder:"* ]] || return 1
+  done
 }
 
 loaded_rocm_folders() {
@@ -526,20 +557,23 @@ install_rocm_wheels() {
 }
 
 check_libraries() {
-  local backend_library missing loaded status
+  local backend_library linked missing loaded status
   WHEEL_PROBLEM=""
   LIBRARIES=""
   [ "$BACKEND" = rocm ] && ROCM_LIBRARIES="system"
   backend_library=$(find "$WORK/runtime/" -maxdepth 1 -name "lib*-${BACKEND/rocm/hip}.so" | head -1)
   [ -n "$backend_library" ] || { record FAIL libraries "no $BACKEND backend library in the $BUILD"; return 1; }
-  missing=$(missing_libraries "$WORK/runtime" "$backend_library")
-  if [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS && { [ -n "$missing" ] || $THROUGH_WSL; }; then
+  linked=$(linked_libraries "$WORK/runtime" "$backend_library")
+  missing=$(missing_in "$linked")
+  if [ -z "$missing" ] && [ "$BACKEND" = rocm ] && $THROUGH_WSL && machine_s_rocm_comes_first "$linked"; then
+    ROCM_LIBRARIES="the machine's own, which come first, so AMD's packages would not be used and were not fetched"
+  elif [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS && { [ -n "$missing" ] || $THROUGH_WSL; }; then
     install_rocm_wheels || {
       status=$?
       record_failure $status libraries "${missing:+missing $missing, and }$WHEEL_PROBLEM"
       return 1
     }
-    missing=$(missing_libraries "$LIBRARIES:$WORK/runtime" "$backend_library")
+    missing=$(missing_in "$(linked_libraries "$LIBRARIES:$WORK/runtime" "$backend_library")")
   fi
   if [ -n "$missing" ]; then
     record FAIL libraries "the $BACKEND build cannot load: $missing (see docs/amd-check.md)"
@@ -861,11 +895,16 @@ main() {
   trap 'clean_up $?' EXIT
   trap 'INTERRUPTED=true; exit $EXIT_INTERRUPTED' INT TERM
   require_tools || exit $EXIT_FAILED
-  detect_gpu || exit $EXIT_NO_AMD
+  say "is there a usable AMD card here? (under a minute, nothing is downloaded for it)"
+  detect_gpu || { say "NO USABLE AMD CARD HERE: stopping, nothing was downloaded"; exit $EXIT_NO_AMD; }
+  say "yes, there is an AMD card to check"
   stops_after detect && finish
   make_work_folder || { record FAIL work "no temporary folder in $WORK_PARENT"; exit $EXIT_FAILED; }
   if [ -z "$ENGINE_URL" ]; then
     make_rocm_venv || exit $EXIT_FAILED
+  fi
+  estimate_downloads
+  if [ -z "$ENGINE_URL" ]; then
     download_runtime && check_libraries && check_devices || exit $EXIT_FAILED
     stops_after download && finish
     stop_when_time_is_up

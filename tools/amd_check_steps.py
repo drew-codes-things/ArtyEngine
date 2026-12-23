@@ -6,11 +6,13 @@ import os
 import re
 import socket
 import struct
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 import zlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -21,7 +23,9 @@ from arty_engine import gpu, wsl
 from arty_engine.backend import ROCM, ROCM_BUILD_TARGETS, Machine, resolve_backend
 from arty_engine.config import AUTO_BACKEND, load_config
 from arty_engine.hardware import read_hardware
+from arty_engine.pull import HF_API, Puller, PullError, choose_hf_files, hf_siblings
 from arty_engine.runtime import ReleaseInfo, unpack
+from arty_engine.store import ModelNotFound, parse_name
 from arty_engine.tuning import fixed_prompt
 
 REQUEST_TIMEOUT_SECONDS = 600
@@ -30,6 +34,8 @@ WAIT_POLL_SECONDS = 0.5
 PULL_TRIES = 3
 PROGRESS_SECONDS = float(os.environ.get("AMD_CHECK_PROGRESS_SECONDS", "10"))
 BYTES_PER_MB = 1_000_000
+BYTES_PER_GB = 1_000_000_000
+LISTING_SECONDS = 10
 CHAT_QUESTION = "What is the capital of France? Answer with one word."
 CHAT_ANSWER = "PARIS"
 EMBED_LENGTH = 768
@@ -178,6 +184,41 @@ def pull(url: str, model: str, pause_seconds: float) -> str:
             time.sleep(pause_seconds)
     follow_pull(url, model)
     return f"{model} pulled"
+
+
+def listing(url: str):
+    command = ["curl", "-fsSL", "--max-time", str(LISTING_SECONDS), url]
+    try:
+        return json.loads(subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True,
+                                         timeout=LISTING_SECONDS + 1).stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+
+def model_bytes(name: str) -> int | None:
+    try:
+        model = parse_name(name)
+        quant = "" if model.tag == "latest" else model.tag
+        files = choose_hf_files(hf_siblings(listing(HF_API.format(repo=f"{model.namespace}/{model.model}"))), quant)
+        return sum(Puller._listed_file(entry, "")[3] for entry in files if entry)
+    except (PullError, ModelNotFound):
+        return None
+
+
+def runtime_bytes(release_url: str, asset: str) -> int | None:
+    release = listing(release_url)
+    assets = release.get("assets", []) if isinstance(release, dict) else []
+    return next((entry.get("size") for entry in assets if entry.get("name") == asset), None)
+
+
+def estimate(release_url: str, asset: str, models: list[str]) -> str:
+    with ThreadPoolExecutor() as readers:
+        sizes = {"model runtime": readers.submit(runtime_bytes, release_url, asset)} if asset else {}
+        sizes.update({model: readers.submit(model_bytes, model) for model in models})
+    known = {name: size.result() for name, size in sizes.items()}
+    parts = ", ".join(f"{name} {size / BYTES_PER_GB:.2f} GB" if size else f"{name} of unknown size" for name, size in known.items())
+    total = sum(size or 0 for size in known.values()) / BYTES_PER_GB
+    return f"{'about' if all(known.values()) else 'at least'} {total:.2f} GB: {parts}"
 
 
 def folder_mb(folder: Path) -> int:
@@ -500,6 +541,10 @@ def parser() -> argparse.ArgumentParser:
     steps.choices["big-model"].add_argument("--backend", required=True)
     steps.choices["picture"].add_argument("--image-out", type=Path, required=True)
     steps.choices["pull"].add_argument("--pause-seconds", type=float, required=True)
+    sizing = steps.add_parser("estimate")
+    sizing.add_argument("--release-url", required=True)
+    sizing.add_argument("--asset", default="")
+    sizing.add_argument("models", nargs="+")
     progress = steps.add_parser("progress")
     progress.add_argument("label")
     progress.add_argument("folder", type=Path)
@@ -544,6 +589,8 @@ def run(arguments: argparse.Namespace) -> str:
         return picture(arguments.url, arguments.model, arguments.image_out)
     if step == "loaded":
         return loaded(arguments.url)
+    if step == "estimate":
+        return estimate(arguments.release_url, arguments.asset, arguments.models)
     if step == "progress":
         return show_progress(arguments.label, arguments.folder)
     if step == "log-sizes":
