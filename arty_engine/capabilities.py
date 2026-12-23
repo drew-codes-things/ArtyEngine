@@ -16,6 +16,7 @@ IMAGES, AUDIO, IMAGES_OR_AUDIO = "images", "audio", "images or audio"
 IMAGE_PARTS = ("image_url", "input_image", "image")
 AUDIO_PARTS = ("input_audio", "audio_url", "audio")
 FIELDS_WITH_PARTS = ("messages", "input", "prompt")
+CHAT_ABILITIES = ("vision", "tools", "thinking")
 
 
 @dataclass(frozen=True)
@@ -30,12 +31,17 @@ class CapabilityRecord:
     context_length: int | None
     quantization: str | None
     chat_template: bool
+    unsettled: frozenset[str] = frozenset()
 
     def describe(self) -> dict:
-        return asdict(self)
+        return {name: value for name, value in asdict(self).items() if name != "unsettled"}
 
-    def chat_capabilities(self) -> list[str]:
-        return ["completion", *(name for name in ("vision", "tools", "thinking") if getattr(self, name))]
+    def rules_out(self, ability: str) -> bool:
+        return not getattr(self, ability) and ability not in self.unsettled
+
+    def chat_capabilities(self, listed: list[str]) -> list[str]:
+        return ["completion", *(name for name in CHAT_ABILITIES
+                                if getattr(self, name) or (name in self.unsettled and name in listed))]
 
 
 def capability_record(store: ModelStore, model: Model) -> CapabilityRecord:
@@ -55,7 +61,18 @@ def capability_record(store: ModelStore, model: Model) -> CapabilityRecord:
         context_length=model.context_length or None,
         quantization=quantization_of(facts) or None,
         chat_template=bool(template),
+        unsettled=unsettled_abilities(model, template, projector),
     )
+
+
+def unsettled_abilities(model: Model, template: str, projector: GgufInfo | None) -> frozenset[str]:
+    by_template = () if template else ("tools", "thinking")
+    by_projector = ("vision", "speech") if model.projector_path and not states_what_it_handles(projector) else ()
+    return frozenset((*by_template, *by_projector))
+
+
+def states_what_it_handles(projector: GgufInfo | None) -> bool:
+    return projector is not None and any(isinstance(projector.metadata.get(key), bool) for key in (VISION_ENCODER_KEY, *SOUND_KEYS))
 
 
 def usable_templates(store: ModelStore, model: Model) -> tuple[str, str]:
@@ -118,14 +135,14 @@ def chat_refusal(model: Model, record: CapabilityRecord, request: dict) -> str:
         return f'"{model.name}" does not support chat: it is {"a reranking" if record.reranker else "an embedding"} model'
     if is_speech_model(model):
         return f'"{model.name}" does not support chat: it is a speech model ({model.architecture})'
-    if may_call_tools(request) and not record.tools:
+    if may_call_tools(request) and record.rules_out("tools"):
         return f"{model.name} does not support tools: its model file has no chat template that takes tools"
     media = media_in(request)
-    if IMAGES in media and not record.vision:
+    if IMAGES in media and record.rules_out("vision"):
         return f"{model.name} does not support images: it has no part that reads pictures"
-    if AUDIO in media and not record.speech:
+    if AUDIO in media and record.rules_out("speech"):
         return f"{model.name} does not support audio: it has no part that handles sound"
-    if IMAGES_OR_AUDIO in media and not (record.vision or record.speech):
+    if IMAGES_OR_AUDIO in media and record.rules_out("vision") and record.rules_out("speech"):
         return f"{model.name} does not support images or audio: it has no part that reads either"
     return ""
 

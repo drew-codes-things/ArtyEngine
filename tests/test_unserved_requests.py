@@ -130,6 +130,37 @@ def test_tools_the_model_may_call_are_refused(checking, choice):
     assert "plain:1 does not support tools" in refusal(checking, "/v1/chat/completions", "plain:1", body)
 
 
+def test_a_model_with_only_a_stored_template_is_asked_as_before(checking):
+    add_model(checking.engine.store.own_root, "stored-only", "1", {**PLAIN, "tokenizer.chat_template": ""}, TENSORS,
+              template=UNSHARED_TEMPLATE)
+    for asked in ({"tools": [TOOL]}, {"think": True}):
+        http_json(f"{checking.url}/api/chat", {"model": "stored-only:1", "stream": False, "messages": HELLO, **asked})
+    for path, body in TOOL_REQUESTS:
+        http_json(f"{checking.url}{path}", {"model": "stored-only:1", "stream": False, **body, "tools": [TOOL]})
+
+
+def test_a_model_without_any_template_is_asked_as_before(checking):
+    for path, body in TOOL_REQUESTS[1:]:
+        http_json(f"{checking.url}{path}", {"model": "bare:1", "stream": False, **body, "tools": [TOOL]})
+
+
+def test_a_model_whose_template_does_not_think_is_not_asked_to(checking):
+    assert "does not support thinking" in refusal(checking, "/api/chat", "plain:1", {"messages": HELLO, "think": True})
+
+
+def test_a_projector_that_cannot_be_read_refuses_nothing(checking):
+    store = checking.engine.store
+    add_model(store.own_root, "damaged", "1", PLAIN, TENSORS, projector={**PICTURE_PROJECTOR, "general.name": "damaged"})
+    store.get("damaged:1").projector_path.write_bytes(b"not a model file")
+    for path, body in [*PICTURE_REQUESTS, ("/v1/chat/completions", {"messages": saying(SOUND)})]:
+        http_json(f"{checking.url}{path}", {"model": "damaged:1", "stream": False, **body})
+
+
+def test_a_projector_that_does_not_say_what_it_handles_gets_sound(checking):
+    add_model(checking.engine.store.own_root, "unlabelled", "1", PLAIN, TENSORS, projector={"general.architecture": "clip"})
+    http_json(f"{checking.url}/v1/chat/completions", {"model": "unlabelled:1", "messages": saying(SOUND)})
+
+
 @pytest.mark.parametrize("model", ["embedder:1", "reranker:1", "speaker:1"])
 @pytest.mark.parametrize("path, body", CHAT_REQUESTS)
 def test_a_model_that_writes_no_text_is_never_asked_for_any(checking, model, path, body):

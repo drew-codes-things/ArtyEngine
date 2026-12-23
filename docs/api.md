@@ -71,6 +71,9 @@ file and the chat template the engine uses for it:
 
 The engine then answers 400, before loading anything, to a request the model cannot serve: pictures, sound or tools to
 a model without them, text requests to an embedding, reranking or speech model, and embeddings from a reranking model.
+Only what the files rule out is refused. Tools with `tool_choice` `none` pass, and so does a request about which the files
+say nothing the engine can use: no chat template in the model file, or only one stored beside it that no installed model
+shares, and a projector that can't be read or doesn't say what it handles. Such a request is answered as with the setting off.
 This covers the `/api` and `/v1` routes, `/completion`, `/infill` and `/apply-template`. Remote models have no record and
 are not checked. A projector or chat template given through `extra_args` is not read either, so leave the setting off when
 a model gets one that way.

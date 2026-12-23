@@ -194,7 +194,7 @@ class Engine:
         refusal = chat_refusal(model, record, request)
         if refusal:
             raise translate.RequestError(refusal)
-        return record.chat_capabilities()
+        return record.chat_capabilities(model.capabilities)
 
     def refuse_unserved_embedding(self, model) -> None:
         record = self.record_of(model)
