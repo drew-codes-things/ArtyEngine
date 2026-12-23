@@ -21,6 +21,7 @@
 | `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), `hardware` sums up the memory, the graphics device and the backend with its reason ([configuration.md](configuration.md#choosing-a-gpu-backend)), `cards` lists every graphics card with its id, name and memory ([choosing a card](configuration.md#choosing-a-card-for-each-model)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk), and `tuning` in [tuning a model](configuration.md#tuning-a-model-for-this-machine). `GET /api/status?gpu=true` adds `gpus` ([below](#gpu-readings)) |
 | `GET /api/gpu-layout` | The graphics cards and a suggested card, or split, for each installed model; loads and changes nothing ([how](configuration.md#choosing-a-card-for-each-model)) |
 | `GET /api/logs` | The engine's own log or, with `?model=<name>`, one model's runtime log; `follow=true` keeps sending new lines ([below](#logs)). Only from the engine's own machine, or with a key that may manage (403) |
+| `GET /api/extra-runtimes`, `POST /api/extra-runtimes` | The extra runtimes, what they need and whether this machine can run them; check again, install or pick one ([below](#extra-runtimes)) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
 | `POST /api/guess-test` | `{"model": "<model>"}`: measures whether guessing ahead helps the model ([how](configuration.md#guessing-ahead)). Served like the load test: only to the engine's own machine (403), and 409 when there is nothing to measure or a model is busy |
 | `POST /api/tune` | `{"model": "<model>", "try_seconds": 180, "total_seconds": 1200}`: tries launch settings for the model and saves the fastest for this machine ([how](configuration.md#tuning-a-model-for-this-machine)). Answers when it is done, with `winner`, `why`, `tries`, `skipped`, `interrupted`, `recorded` and `result_file`. Unloads idle models, so the same limits as for the load test hold (403); 409 when the model cannot be tuned or a model is busy |
@@ -337,6 +338,26 @@ a restricted one also has `"restricted": true`, installed or not.
   `estimated`. A vision projector it would bring is not counted. One whose name gives no size is left out.
   A name that marks a mixture of experts without its total size (`17B-16E`, `8x7B`, `A3B` alone) says `size_unknown`, has
   `null` sizes and `fits: "unknown"`, comes last and is never `suggested`; once installed it is sized from its file.
+
+## Extra runtimes
+
+`GET /api/extra-runtimes` answers with `switched_on`, `read_at` (when the hardware was read), `best_pick` (`id` or null,
+and `why`) and `runtimes`. Each runtime has `id`, `name`, `version`, `licence`, `licence_notice`, `official_project`,
+`download_mb` (null when the project lists none for this machine), `requirements` (`needs`, `has`, `status` as `met`,
+`not met` or `not sure`, `source`, `read_on`), `not_stated`, `can_run`, `greyed_out`, `why_not`, `can_be_installed`,
+`install_note`, `installed`, `start_note`, `models` that use it and `went_back` (model and reason)
+([how it works](configuration.md#extra-runtimes)).
+
+`POST /api/extra-runtimes` takes an `action`, only from the engine's own machine and not through a proxy (403):
+
+| Body | What it does |
+|---|---|
+| `{"action": "check"}` | Reads the hardware again and answers with the list |
+| `{"action": "install", "id": "extra-3", "agreed": true}` | Installs one. Without `agreed` true it answers 428 with the size and the licence to show, and downloads nothing. 409 when this machine cannot run it, nothing is pinned or it is already there; 502 when the download fails or is not the pinned one; 507 when the disk is too full |
+| `{"action": "use", "id": "extra-3", "model": "<model>"}` | The model runs on it from its next load; 409 with the reason when it can't |
+| `{"action": "normal", "model": "<model>"}` | The model runs on the normal runtime again |
+
+`install` and `use` answer 403 while `extra_runtimes` is not `true` in engine.json.
 
 ## Model names
 

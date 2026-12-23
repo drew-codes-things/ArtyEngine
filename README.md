@@ -65,6 +65,10 @@ is published as release `runtime-b12110`.
 - **A second runtime for some models.** A model can name another installed runtime in its settings, such as
   `runtime-b12232-ptq` for models in the PTQ1_0 format, while every other model stays on the default one. `/api/ps`
   shows which runtime each loaded model runs on ([docs/configuration.md](docs/configuration.md#a-second-runtime-for-some-models)).
+- **Extra runtimes, off by default.** `python3 -m arty_engine extras` lists other projects' runtimes with what each one
+  needs, what this machine has and the reason when it cannot be picked. One is only downloaded after you agree to its
+  size and licence, and a model whose extra runtime fails goes back to the normal one
+  ([docs/configuration.md](docs/configuration.md#extra-runtimes)).
 - **VRAM budget swapping.** Before a model loads, the engine estimates what it needs (weights, KV cache, overhead)
   and unloads the least recently used idle models until it fits `vram_budget_mb` and the card's free memory.
   A model loaded on the CPU (`num_gpu: 0`) needs none of it, so it never unloads or waits for another model.
@@ -173,6 +177,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times, and GPU readings with `?gpu=true` |
 | `GET /api/gpu-layout` | The graphics cards and a suggested card for each model |
 | `GET /api/logs` | The engine's or a model runtime's log, live with `?follow=true` |
+| `GET /api/extra-runtimes`, `POST /api/extra-runtimes` | The [extra runtimes](docs/configuration.md#extra-runtimes) and whether this machine can run them; changed from the engine's own machine only |
 | `POST /api/load-test` | Times a model's load modes, from the engine's own machine only |
 | `POST /api/guess-test` | Measures whether [guessing ahead](docs/configuration.md#guessing-ahead) helps a model, from the engine's own machine only |
 | `POST /api/tune` | Tries launch settings for a model and saves the fastest, from the engine's own machine only |

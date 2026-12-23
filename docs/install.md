@@ -75,6 +75,12 @@ name the release. `--extra-licence <file>` (once per file) ships a licence file 
 runtime's own `LICENSE`, under the file's own name, which must start with `LICENSE-`, must be unique, and must be
 named in the notices file.
 
+### Extra runtimes
+
+`python3 -m arty_engine extras` lists optional runtimes of other projects, what each one needs and whether this machine
+can run it. None is needed, none is on by default, and nothing is downloaded before you agree to its size and licence
+([Configuration](configuration.md#extra-runtimes)).
+
 Then write the config the service reads, starting from the shipped one:
 
 ```bash

@@ -53,6 +53,7 @@
 | `vulkan_for_old_cards` | `false` | `true` lets `auto` run an NVIDIA card that is too old for the configured CUDA build on the Vulkan runtime in `runtimes` ([how](#choosing-a-gpu-backend)) |
 | `runtimes` | `{}` | Per backend: `{"runner_binary": "<path>", "library_path": ["<folder>"]}`; a backend not listed uses `runner_binary` and `library_path` above |
 | `named_runtimes` | `{}` | Other runtimes a model can run on, by name: `{"<name>": {"runner_binary": "<absolute path or folder>", "library_path": ["<folder>"]}}`; a model picks one with `runtime` in its `model_settings` ([below](#a-second-runtime-for-some-models)) |
+| `extra_runtimes` | `false` | `true` lets you install the [extra runtimes](#extra-runtimes) and pick one for a model; the list can be read either way |
 | `remote_models` | `{}` | Outside OpenAI-compatible servers whose models the engine lists and forwards to ([below](#remote-models-outside-openai-compatible-servers)); never holds a key |
 
 ## The shipped config
@@ -514,6 +515,53 @@ need it:
 
 Older engines do not know `named_runtimes` or the `runtime` setting and refuse to start with either in engine.json.
 To go back to an older engine, take both out of engine.json first, then put the older code back.
+
+## Extra runtimes
+
+Some other projects make runtimes for one kind of card or for very big models. The engine lists them, says whether this
+machine can run each one, and keeps every model on the normal runtime until you decide otherwise. Nothing is downloaded
+on its own.
+
+```bash
+python3 -m arty_engine extras
+python3 -m arty_engine extras install extra-3
+python3 -m arty_engine extras use extra-3 example-model:8b
+python3 -m arty_engine extras normal example-model:8b
+```
+
+**State of this version.** The engine does not know the start command of any listed runtime yet (no entry has a
+`launch`), so `use` refuses all of them and says so. Installing one only puts its files in place.
+
+- **The list.** Each runtime shows its name, version, download size, licence and its requirements, each one `met`,
+  `not met` or `not sure` beside what this machine has. It can be picked only when every line is met; otherwise it is
+  greyed out with the reason, such as "needs 32 GB of memory, you have 16 GB". What can't be read is `not sure` and never
+  counts as met. When a project gives no number for something, the list says so instead of guessing one.
+- **What is compared.** Memory and video memory may be up to 6 % below the round number, because a system shows a little
+  less than what is fitted. Video memory is that of a card that meets the card requirement. A memory limit set for the
+  engine (such as `MemoryMax` in the shipped service) counts instead of the machine's memory, so the running engine
+  can show less than the command started from a shell.
+- **When the hardware is read.** At the first look after a start, when the cards, the driver, the memory or the number
+  of processors change, on "Check again" (`{"action": "check"}`, [api.md](api.md#extra-runtimes)), and before every
+  install and pick. On Windows only NVIDIA cards are read
+  (another card is `not sure`), and a changed card or driver is only noticed after a start or a new check.
+- **The best pick** is one runtime that meets every requirement and can be installed from here, one the engine can start
+  before one it can't. When there is none, the list says that the normal runtime stays the best choice.
+- **Installing** needs `"extra_runtimes": true`, asks first with the size and the licence, and takes only the pinned
+  version from the project's own releases, checked against the pinned SHA-256. An entry without a pinned version and
+  checksum for this machine is shown but can't be installed. The files go to `extra/<id>-<version>` in the runtime
+  folder; remove that folder to uninstall it.
+- **Going back.** When an extra runtime does not start, does not answer a first short chat after loading, or stops
+  answering during a request, the model goes back to the normal runtime, the request is answered there when no part of
+  the answer was sent yet, and the engine log says so once. The list keeps the reason under `went_back`; the model stays
+  on the normal runtime until you pick the extra one again. A runtime that hangs while loading is given
+  `load_timeout_seconds` first. An error answer to a single request does not count as a failure of the runtime.
+- Only plain chat models can use one: no embeddings, no image projector, no adapters. `model_settings` such as
+  `gpu_layers` and `extra_args` are not passed on.
+
+The list is `arty_engine/extra_runtimes.json`. Every requirement there names the page of the official project it comes
+from and the day it was read. An entry can be started once it has a `launch` with the `binary` inside its folder and its
+`arguments`, where `{model}`, `{name}`, `{port}`, `{context}` and `{key_file}` are filled in. The server must listen on
+127.0.0.1, answer `/health` with 200 only when the model is loaded, and answer `/v1/chat/completions`.
 
 ## Choosing a card for each model
 

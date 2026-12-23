@@ -70,6 +70,15 @@ never logged. With `api_keys` set the owner's key counts here from either header
 Naming a loopback address lets every program on the machine claim it, and every proxy or tunnel on it that adds no
 `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
 
+## Extra runtimes
+
+An [extra runtime](configuration.md#extra-runtimes) is another project's program, and it runs with the engine's rights.
+That is why `extra_runtimes` is off by default, why only a request from the engine's own machine can install or pick
+one, and why only the pinned version from the project's own releases is taken, checked against the SHA-256 in
+`arty_engine/extra_runtimes.json`. The checksum proves that it is the listed file, not that the file is harmless. The
+same limits on loopback callers and proxies apply as for the load test below. It gets the model's random key like the
+normal runtime.
+
 ## The load test
 
 `POST /api/load-test`, `POST /api/guess-test` ([guessing ahead](configuration.md#guessing-ahead)) and `POST /api/tune`
