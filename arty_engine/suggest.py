@@ -5,8 +5,8 @@ from . import gpu
 from .advisor import asked_context, bench_rate, bench_report, context_cost, name_parts
 from .autoctx import VISION_BUFFER_MB, KvShape, gpu_usable_mb, usable_ram_mb
 from .backend import CPU
-from .formats import (CARD, FITS, FORMAT_TOKEN, FORMATS, NOTICEABLE_LOSS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT, Format,
-                      ranked_loss)
+from .formats import (CARD, FITS, FORMAT_TOKEN, FORMATS, NOTICEABLE_LOSS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT,
+                      Format, ranked_loss)
 from .hardware import INTEGRATED
 from .naming import (ACTIVE, BILLION, MILLION, ROLE_WORDS, SIZE, WORD, active_size_of, family_in, quant_of, quant_short,
                      repo_name, size_of, text_of)

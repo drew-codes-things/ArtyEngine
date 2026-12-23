@@ -457,3 +457,10 @@ def test_of_nearly_equal_models_the_one_that_fits_wholly_comes_first():
 def test_an_unchecked_model_does_not_split_two_checked_ones_of_nearly_equal_quality():
     models = [candidate("unchecked", 100, 400), candidate("slower", 98, 300, checks=(8, 8)), candidate("faster", 96, 200, checks=(8, 8))]
     assert [model.name for model in ranked(models, ROOMY)] == ["faster", "slower", "unchecked"]
+
+
+def test_an_nvfp4_file_is_judged_as_its_own_format(tmp_path, monkeypatch, catalogue, ask):
+    both = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Middle-14B", "NVFP4", "Q4_K_M"))))
+    assert names_in(both) == ["middle-14b-q4_k_m"] and "less quantisation loss" in why_left_out(both)["middle-14b-nvfp4"]
+    alone = ask(big_desktop(tmp_path / "alone", monkeypatch, short_names_file=catalogue(quants_of("Middle-14B", "NVFP4"))))
+    assert alone["suggested"]["size_mb"] == int(14_000_000_000 * 4.5 / 8) // MIB and "restricted" not in alone["suggested"]
