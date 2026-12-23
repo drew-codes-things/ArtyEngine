@@ -33,6 +33,8 @@ NO_CARD_CHOICE=-
 EXIT_FAILED=1
 EXIT_NO_AMD=2
 EXIT_TIME_UP=3
+EXIT_PARTLY=4
+PARTLY_STATUS=3
 EXIT_USAGE=64
 EXIT_INTERRUPTED=130
 STEP_ORDER="detect download config start"
@@ -67,6 +69,7 @@ GFX=""
 GPU_SUMMARY=""
 ROCM_LIBRARIES="not used"
 FAILED=false
+PARTLY=false
 INTERRUPTED=false
 REACHED_END=false
 NOT_CHECKED=""
@@ -168,6 +171,7 @@ record() {
   RESULTS+=("$status $step: $detail")
   echo "$status $step: $detail"
   [ "$status" != FAIL ] || FAILED=true
+  [ "$status" != PARTLY ] || PARTLY=true
 }
 
 ran_out_of_time() {
@@ -545,17 +549,19 @@ run_step() {
 }
 
 check_offload() {
-  local step=$1 expect=$2 detail
+  local step=$1 expect=$2 model=$3 detail status
   if [ -z "$LOGS" ]; then
     NOT_CHECKED="GPU offload (the engine was started outside this check, so its runtime logs are not here)"
     return 0
   fi
-  if detail=$(python3 "$STEPS" offload --logs "$LOGS" --since "$WORK/log-sizes.json" --expect "$expect" \
-    --numbers "$WORK/numbers/$step.json"); then
-    record PASS "offload-$step" "$detail"
-  else
-    record FAIL "offload-$step" "$detail"
-  fi
+  detail=$(python3 "$STEPS" offload --logs "$LOGS" --since "$WORK/log-sizes.json" --expect "$expect" \
+    --numbers "$WORK/numbers/$step.json" --engine-log "$WORK/engine.log" --model "$model")
+  status=$?
+  case $status in
+    0) record PASS "offload-$step" "$detail" ;;
+    "$PARTLY_STATUS") record PARTLY "offload-$step" "$detail" ;;
+    *) record FAIL "offload-$step" "$detail" ;;
+  esac
 }
 
 run_model_step() {
@@ -563,7 +569,7 @@ run_model_step() {
   shift 2
   [ -z "$LOGS" ] || python3 "$STEPS" log-sizes --logs "$LOGS" >"$WORK/log-sizes.json"
   run_step "$step" "$@" || return 1
-  check_offload "$step" "$expect"
+  check_offload "$step" "$expect" "$3"
 }
 
 check_models() {
@@ -584,10 +590,11 @@ check_models() {
 }
 
 check_speeds() {
-  local total=$TUNE_TOTAL_SECONDS left
+  local total=$TUNE_TOTAL_SECONDS left where=()
+  [ -z "$LOGS" ] || where=(--logs "$LOGS" --since "$WORK/log-sizes.json")
   if $SPEED; then
-    run_model_step speed-card card speed --model "$CHAT_MODEL" --numbers "$WORK/numbers/speed-card.json"
-    run_model_step speed-cpu cpu speed --model "$CHAT_MODEL" --cpu-only --numbers "$WORK/numbers/speed-cpu.json"
+    run_model_step speed-card card speed --model "$CHAT_MODEL" --numbers "$WORK/numbers/speed-card.json" "${where[@]}"
+    run_model_step speed-cpu cpu speed --model "$CHAT_MODEL" --cpu-only --numbers "$WORK/numbers/speed-cpu.json" "${where[@]}"
   fi
   $TUNE || return 0
   if [ -n "$DEADLINE" ]; then
@@ -651,6 +658,8 @@ overall_result() {
     echo "INCOMPLETE (stopped after $STOP_AFTER as asked; every step that ran passed)"
   elif [ -n "$NOT_CHECKED" ]; then
     echo "INCOMPLETE (not checked: $NOT_CHECKED)"
+  elif $PARTLY; then
+    echo "PARTLY (a model ran partly on the card and partly on the CPU; see the PARTLY steps)"
   else
     echo PASS
   fi
@@ -709,6 +718,7 @@ clean_up() {
 finish() {
   REACHED_END=true
   if $FAILED; then clean_up $EXIT_FAILED; fi
+  if $PARTLY; then clean_up $EXIT_PARTLY; fi
   clean_up 0
 }
 

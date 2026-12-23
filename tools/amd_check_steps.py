@@ -52,7 +52,9 @@ CHECK_CONTEXT = 4096
 CHECK_PULL_RESERVE_MB = 512
 OFFLOAD_LINE = re.compile(r"offloaded (\d+)/(\d+) layers to GPU")
 CPU_BUFFER_LINE = re.compile(r"\bCPU\w* model buffer size = +([\d.]+) MiB")
+NO_ROOM_LINE = re.compile(r"WARNING \S+ ((\S+) needs ~\d+ MiB but .*)")
 ON_THE_CARD, ON_THE_CPU, SPLIT = "card", "cpu", "split"
+PARTLY_STATUS = 3
 NANOSECONDS = 1_000_000_000
 SPEED_REPLY_TOKENS = 128
 FEWEST_TIMED_TOKENS = 16
@@ -60,12 +62,16 @@ CARD_SPEED_SAMPLES, CPU_SPEED_SAMPLES = 3, 1
 SECONDS_TO_FINISH = 60
 NO_CARD_CHOICE = "-"
 REPORT_VALUE_LINE = re.compile(r"  ([^:]+): (.*)")
-REPORT_STEP_LINE = re.compile(r"  (PASS|FAIL|INFO) ([\w-]+): (.*)")
+REPORT_STEP_LINE = re.compile(r"  (PASS|PARTLY|FAIL|INFO) ([\w-]+): (.*)")
 if "AMD_CHECK_DEV" in os.environ:
     wsl.ROOT = Path(os.environ["AMD_CHECK_DEV"]).parent
 
 
 class CheckFailed(Exception):
+    pass
+
+
+class RanPartly(Exception):
     pass
 
 
@@ -177,14 +183,14 @@ def speed_sample(url: str, model: str, options: dict, variant: int) -> dict:
             "writing_tokens_per_second": round(tokens_per_second(answer, "eval_count", "eval_duration"), 1)}
 
 
-def speed(url: str, model: str, cpu_only: bool, numbers: Path) -> str:
+def speed(url: str, model: str, cpu_only: bool, numbers: Path, logs: Path | None = None, since: Path | None = None) -> str:
     unload(url, model)
     options = {"temperature": 0, "num_predict": SPEED_REPLY_TOKENS, **({"num_gpu": 0} if cpu_only else {})}
     count = CPU_SPEED_SAMPLES if cpu_only else CARD_SPEED_SAMPLES
     samples = [speed_sample(url, model, options, variant) for variant in range(1 + count)][1:]
     middle = sorted(samples, key=lambda sample: sample["writing_tokens_per_second"])[count // 2]
     write_numbers(numbers, middle)
-    return (f"{model} on the {ON_THE_CPU.upper() if cpu_only else ON_THE_CARD}: reading {middle['reading_tokens_per_second']} "
+    return (f"{model}, {where_layers_ran(logs, since)}: reading {middle['reading_tokens_per_second']} "
             f"tokens/s, writing {middle['writing_tokens_per_second']} tokens/s")
 
 
@@ -294,6 +300,29 @@ def new_log_text(logs: Path, since: Path) -> str:
     return text
 
 
+def layers_logged(text: str) -> list[tuple[int, int]]:
+    return [(int(on_card), int(total)) for on_card, total in OFFLOAD_LINE.findall(text)]
+
+
+def described_layers(on_card: int, total: int) -> str:
+    if on_card >= total:
+        return f"{on_card}/{total} layers on the card"
+    if on_card == 0:
+        return f"0/{total} layers on the card, all on the CPU"
+    return f"{on_card}/{total} layers on the card and {total - on_card} on the CPU"
+
+
+def where_layers_ran(logs: Path | None, since: Path | None) -> str:
+    loads = layers_logged(new_log_text(logs, since)) if logs and since else []
+    return " then ".join(described_layers(*load) for load in dict.fromkeys(loads)) or "where its layers ran is not known"
+
+
+def why_not_all_fitted(engine_log: Path | None, model: str) -> str:
+    text = engine_log.read_text(errors="replace") if engine_log and engine_log.exists() else ""
+    told = [line for line, name in NO_ROOM_LINE.findall(text) if name.casefold() == model.casefold()]
+    return f"the engine said: {told[-1]}" if told else "the engine's log gives no reason"
+
+
 def outside_the_card_mb(numbers: Path) -> int:
     try:
         measured = json.loads(numbers.read_text())
@@ -302,15 +331,19 @@ def outside_the_card_mb(numbers: Path) -> int:
         raise CheckFailed(f"can't read the sizes of the model and the card: {error}") from error
 
 
-def offload(logs: Path, since: Path, expect: str, numbers: Path | None = None) -> str:
+def offload(logs: Path, since: Path, expect: str, numbers: Path | None = None, engine_log: Path | None = None,
+            model: str = "") -> str:
     text = new_log_text(logs, since)
-    loads = [(int(on_card), int(total)) for on_card, total in OFFLOAD_LINE.findall(text)]
+    loads = layers_logged(text)
     if not loads:
         raise CheckFailed("the runtime logged no 'offloaded N/M layers to GPU' line for this step, so where the model "
                           "ran is unknown")
     described = ", ".join(f"{on_card}/{total} layers on the card" for on_card, total in loads)
     if expect in (ON_THE_CARD, SPLIT) and not all(on_card > 0 for on_card, _ in loads):
         raise CheckFailed(f"{described}: the model ran on the CPU, not on the card")
+    if expect == ON_THE_CARD and any(on_card < total for on_card, total in loads):
+        raise RanPartly(f"{described}, the rest on the CPU, so this step does not show the card's own speed; "
+                        f"{why_not_all_fitted(engine_log, model)}")
     if expect == ON_THE_CPU and any(on_card > 0 for on_card, _ in loads):
         raise CheckFailed(f"{described}: num_gpu 0 still put layers on the card")
     if expect == SPLIT and any(on_card >= total for on_card, total in loads):
@@ -405,6 +438,8 @@ def parser() -> argparse.ArgumentParser:
     steps.choices["wait"].add_argument("--seconds", type=float, default=60)
     for name in ("chat", "speed"):
         steps.choices[name].add_argument("--cpu-only", action="store_true")
+    for name in ("--logs", "--since"):
+        steps.choices["speed"].add_argument(name, type=Path)
     for name in ("--try-seconds", "--total-seconds"):
         steps.choices["tune"].add_argument(name, type=int, required=True)
     steps.choices["big-model"].add_argument("--backend", required=True)
@@ -418,6 +453,8 @@ def parser() -> argparse.ArgumentParser:
     layers.add_argument("--since", type=Path, required=True)
     layers.add_argument("--expect", required=True, choices=(ON_THE_CARD, ON_THE_CPU, SPLIT))
     layers.add_argument("--numbers", type=Path)
+    layers.add_argument("--engine-log", type=Path)
+    layers.add_argument("--model", default="")
     return commands
 
 
@@ -450,9 +487,9 @@ def run(arguments: argparse.Namespace) -> str:
     if step == "log-sizes":
         return log_sizes(arguments.logs)
     if step == "offload":
-        return offload(arguments.logs, arguments.since, arguments.expect, arguments.numbers)
+        return offload(arguments.logs, arguments.since, arguments.expect, arguments.numbers, arguments.engine_log, arguments.model)
     if step == "speed":
-        return speed(arguments.url, arguments.model, arguments.cpu_only, arguments.numbers)
+        return speed(arguments.url, arguments.model, arguments.cpu_only, arguments.numbers, arguments.logs, arguments.since)
     if step == "tune":
         return tune(arguments.url, arguments.model, arguments.try_seconds, arguments.total_seconds, arguments.numbers)
     if step == "big-model":
@@ -475,6 +512,9 @@ def main(argv: list[str] | None = None) -> int:
     except CheckFailed as error:
         print(error)
         return 1
+    except RanPartly as partly:
+        print(partly)
+        return PARTLY_STATUS
     return 0
 
 

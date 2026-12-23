@@ -23,7 +23,7 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "amd-check.sh"
 KIT_FILES = [SCRIPT, REPO / "tools" / "amd_check_steps.py", REPO / "docs" / "amd-check.md"]
 SCRIPT_TIMEOUT_SECONDS = 120
-EXIT_FAILED, EXIT_NO_AMD, EXIT_TIME_UP, EXIT_USAGE = 1, 2, 3, 64
+EXIT_FAILED, EXIT_NO_AMD, EXIT_TIME_UP, EXIT_PARTLY, EXIT_USAGE = 1, 2, 3, 4, 64
 AMD_PCI = "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [1002:744c]"
 INTEL_PCI = "00:02.0 VGA compatible controller [0300]: Intel Corporation TigerLake-LP GT2 [8086:9a49]"
 ROCM_DEVICES = "Available devices:\n  ROCm0: Fake Radeon (16368 MiB, 16000 MiB free)"
@@ -203,7 +203,7 @@ class Rig:
     def steps(self) -> dict[str, str]:
         found = {}
         for line in self.report.read_text().splitlines():
-            matched = re.match(r"  (PASS|FAIL|CHECK|INFO) ([\w-]+): (.*)", line)
+            matched = re.match(r"  (PASS|PARTLY|FAIL|CHECK|INFO) ([\w-]+): (.*)", line)
             if matched:
                 found[matched.group(2)] = f"{matched.group(1)} {matched.group(3)}"
         return found
@@ -823,6 +823,38 @@ def test_a_whole_run_through_wsl_passes_and_measures_nothing_unless_asked(rig):
     assert finished.returncode == 0, finished.stdout
     assert result_line(rig) == "result: PASS" and rig.steps()["offload-chat"] == "PASS 30/30 layers on the card"
     assert not {"speed-card", "speed-cpu", "tune", "big-model", "pull-big"} & set(rig.steps())
+
+
+def test_some_layers_on_the_card_is_partly_and_the_speed_line_says_what_ran_where(rig):
+    json_file = rig.root / "report.json"
+    reason = f"{CHAT_MODEL} needs ~9000 MiB but only 700 MiB is free on the card (used by other programs); the rest stays out"
+    finished = full_run(rig, "--speed", "--json", str(json_file), layers={"card": 1}, FAKE_ENGINE_WARNING=reason)
+    assert finished.returncode == EXIT_PARTLY, finished.stdout
+    steps = rig.steps()
+    assert result_line(rig).startswith("result: PARTLY (") and json.loads(json_file.read_text())["result"] == "PARTLY"
+    for step in ("offload-chat", "offload-speed-card"):
+        assert steps[step].startswith("PARTLY 1/30 layers on the card") and f"the engine said: {reason}" in steps[step]
+    assert "the engine's log gives no reason" in steps["offload-embed"]
+    assert steps["speed-card"] == (f"PASS {CHAT_MODEL}, 1/30 layers on the card and 29 on the CPU: reading 1000.0 tokens/s, "
+                                   "writing 100.0 tokens/s")
+    assert f"{CHAT_MODEL}, 0/30 layers on the card, all on the CPU: reading" in steps["speed-cpu"]
+
+
+def test_a_failed_step_outranks_a_model_that_ran_partly_on_the_card(rig):
+    finished = full_run(rig, layers={"card": 1, "cpu": 3})
+    assert finished.returncode == EXIT_FAILED and result_line(rig) == "result: FAIL"
+
+
+def test_the_speed_is_measured_on_a_fresh_load_and_does_not_guess_where_it_ran(tmp_path, monkeypatch):
+    asked = []
+
+    def answer(url, path, body=None, timeout=0):
+        asked.append((path, body))
+        return {"prompt_eval_count": 1000, "prompt_eval_duration": 10 ** 9, "eval_count": 100, "eval_duration": 10 ** 9}
+    monkeypatch.setattr(STEPS, "call", answer)
+    line = STEPS.speed("http://127.0.0.1:1", "m", False, tmp_path / "numbers.json")
+    assert asked[0] == ("/api/generate", {"model": "m", "keep_alive": 0}) and all("prompt" in body for _, body in asked[1:])
+    assert line.startswith("m, where its layers ran is not known: reading 1000.0")
 
 
 def test_the_optional_steps_report_their_speeds_in_the_report_and_as_json(rig):

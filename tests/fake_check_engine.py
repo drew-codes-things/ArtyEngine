@@ -10,6 +10,7 @@ SECOND = 1_000_000_000
 LAYERS = json.loads(os.environ["FAKE_ENGINE_LAYERS"])
 SLOW_PATH = os.environ.get("FAKE_ENGINE_SLOW", "")
 MODEL_MB = int(os.environ.get("FAKE_ENGINE_MODEL_MB", "1000"))
+WARNING = os.environ.get("FAKE_ENGINE_WARNING", "")
 CARD_SPEED, CPU_SPEED = 100, 10
 
 
@@ -72,6 +73,8 @@ def main() -> None:
     Handler.logs = Path(config["state_dir"]) / "logs"
     Handler.logs.mkdir(parents=True)
     host, port = config["listen"].split(":")
+    if WARNING:
+        print(f"2026-01-01 00:00:00,000 WARNING arty-engine.runner {WARNING}", flush=True)
     print("GPU backend rocm (set in the config), model runner x, 16000 MiB free of 16368 MiB", flush=True)
     ThreadingHTTPServer((host, int(port)), Handler).serve_forever()
 
