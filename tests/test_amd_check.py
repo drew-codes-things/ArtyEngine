@@ -1286,3 +1286,25 @@ def test_a_disk_that_fills_up_during_unpacking_is_named(rig):
     program(rig.bin, "python3", FAKE_PYTHON.replace("#!/bin/bash\n", f"#!/bin/bash\n{failing}"))
     assert rig.run().returncode == EXIT_FAILED
     assert "could not unpack" in rig.steps()["download"] and "no space left on the disk of" in rig.steps()["download"]
+
+
+@pytest.mark.parametrize("answer", ["exit 6", "exec sleep 45"], ids=["no name lookup", "hanging"])
+def test_no_network_is_named_within_fifteen_seconds(rig, answer):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", f"#!/bin/bash\ndate +%s >> \"$FAKE_ROOT/curl-calls\"\n{answer}\n")
+    finished = rig.run()
+    assert finished.returncode == EXIT_FAILED and rig.steps()["network"].startswith("FAIL no network: "), finished.stdout
+    assert time.time() - int(rig.curl_calls()[0]) < 15 and len(rig.curl_calls()) == 2
+
+
+def test_a_single_missed_answer_is_not_called_no_network(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", FAKE_CURL.replace('case "$1" in', '[ "$(wc -l < "$FAKE_ROOT/curl-calls")" -gt 1 ] || exit 6\ncase "$1" in'))
+    assert rig.run("--stop-after", "download").returncode == 0 and "network" not in rig.steps()
+
+
+def test_a_network_lost_during_the_download_is_named(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", DROPPING_CURL.replace("exit 18", "exit 7"))
+    rig.run(FAKE_DROPS="9")
+    assert rig.steps()["download"].endswith(".zip: no network, or a connection that stalled")

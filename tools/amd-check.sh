@@ -26,6 +26,9 @@ DEVICE_LIST_SECONDS=60
 KILL_SECONDS=5
 MINUTE_SECONDS=${AMD_CHECK_MINUTE_SECONDS:-60}
 LISTING_SECONDS=30
+NETWORK_PROBE=https://github.com/
+NETWORK_SECONDS=5
+NETWORK_TRIES=2
 CURL_CANNOT_WRITE=23
 ROCM_ARCHIVE_MB=260
 ROCM_UNPACKED_MB=1250
@@ -230,6 +233,24 @@ check_space() {
   record INFO space "$detail$note"
 }
 
+cannot_connect() {
+  case "$1" in 5 | 6 | 7 | 28 | 124 | 137) return 0 ;; esac
+  return 1
+}
+
+check_network() {
+  local attempt said
+  for ((attempt = 1; attempt <= NETWORK_TRIES; attempt++)); do
+    [ $attempt -eq 1 ] || sleep 1
+    stop_when_time_is_up
+    said=$(timeout --foreground -k 1 $((NETWORK_SECONDS + 1)) curl -s -o /dev/null --max-time $NETWORK_SECONDS "$NETWORK_PROBE" 2>&1)
+    cannot_connect $? || return 0
+  done
+  stop_when_time_is_up
+  record FAIL network "no network: $NETWORK_PROBE did not answer in $NETWORK_TRIES tries of $NETWORK_SECONDS s, so nothing can be downloaded"
+  return 1
+}
+
 print_plan() {
   cat <<EOF
 AMD check plan (dry run: nothing is downloaded, started or written)
@@ -317,6 +338,8 @@ why_it_stopped() {
   local status=$1 folder=$2
   if $NO_SPACE; then
     echo ": no space left on the disk of $folder"
+  elif cannot_connect "$status"; then
+    echo ": no network, or a connection that stalled"
   fi
 }
 
@@ -985,7 +1008,7 @@ main() {
   fi
   make_work_folder || { check_space && record FAIL work "no temporary folder in $WORK_PARENT"; exit $EXIT_FAILED; }
   if [ -z "$ENGINE_URL" ]; then
-    make_rocm_venv || exit $EXIT_FAILED
+    make_rocm_venv && check_network || exit $EXIT_FAILED
   fi
   estimate_downloads
   check_space || exit $EXIT_FAILED
