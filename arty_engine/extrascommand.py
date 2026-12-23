@@ -26,10 +26,11 @@ def report(listing: dict) -> None:
         print(headline(entry))
         for line in entry["requirements"]:
             print(f"  [{line['status']}] {line['needs']}" + ("" if line["status"] == MET else f" ({line['has']})"))
-        print(f"  reads: {', '.join(f'.{name} files' for name in entry['reads'])}")
+        if entry["reads"]:
+            print(f"  reads: {', '.join(f'.{name} files' for name in entry['reads'])}")
         if entry["not_stated"]:
             print(f"  its project gives no number for: {', '.join(entry['not_stated'])}")
-        for note in filter(None, (entry["install_note"], entry["start_note"])):
+        for note in filter(None, dict.fromkeys((entry["install_note"], entry["start_note"]))):
             print(f"  note: {note}")
         for model, why in entry["went_back"].items():
             print(f"  {model} went back to the normal runtime: {why}")

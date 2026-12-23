@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import stand_in_runtime
-from arty_engine import runner, store
+from arty_engine import extrascommand, runner, store
 from arty_engine import extras as extras_module
 from arty_engine.config import Config
 from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
@@ -135,6 +135,13 @@ def test_the_engine_starts_extra_runtimes_as_a_group_and_the_normal_one_as_befor
     assert pool.launcher is subprocess.Popen and pool.extra_launcher is ProcessGroup
 
 
+def test_the_command_says_once_that_a_runtime_is_set_up_by_hand_and_claims_no_file_it_reads(tmp_path, capsys):
+    listing = extras_with(tmp_path, "extra-1", extra_runtime_paths={}).listing()
+    extrascommand.report({**listing, "runtimes": [entry for entry in listing["runtimes"] if entry["id"] == BY_HAND]})
+    shown = capsys.readouterr().out
+    assert shown.count("set up by hand") == 1 and "reads:" not in shown
+
+
 def test_the_model_s_file_decides_which_runtimes_are_grey(tmp_path):
     build_store(tmp_path / "other")
     model = ModelStore([tmp_path / "other"]).get(MODEL)
@@ -170,7 +177,7 @@ def test_the_list_for_one_model_goes_through_the_api(tmp_path):
 
 
 @pytest.mark.parametrize("runtime_id, message", [
-    ("extra-1", "publishes no download with a checksum"), ("extra-2", "needs pinning"), ("extra-3", "needs pinning"),
+    ("extra-1", "no download of it for this machine that this engine can check"), ("extra-2", "needs pinning"), ("extra-3", "needs pinning"),
     (BY_HAND, "set up by hand"),
 ])
 def test_nothing_shipped_is_installed_before_it_is_pinned(tmp_path, runtime_id, message):

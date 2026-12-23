@@ -137,6 +137,7 @@
          "source": "https://github.com/kvcache-ai/ktransformers/releases", "read_on": "2026-12-23"}
       ],
       "packages": [],
+      "reads": [],
       "by_hand": "set up by hand: it is a Python package that needs the model's folder and converted weights; its project says how"
     }
   ]
