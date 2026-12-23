@@ -117,6 +117,7 @@ class Rig:
         self.environment = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "FAKE_ROOT": str(root),
                             "AMD_CHECK_DRM": str(root / "sys" / "class" / "drm"), "AMD_CHECK_DEV": str(root / "dev"),
                             "AMD_CHECK_KFD": str(root / "kfd"), "TMPDIR": str(root / "tmp"), "FAKE_DEVICES": ROCM_DEVICES,
+                            "AMD_CHECK_RETRY_SECONDS": "0",
                             **KIT_MODELS}
         self.runtime_digest = self.build_runtime()
         self.environment["AMD_CHECK_RUNTIME_SHA256"] = self.runtime_digest
@@ -534,7 +535,8 @@ def test_the_kit_s_rocm_targets_match_the_engine_s():
 
 
 class FakeEngine:
-    def __init__(self, chat_answer: str = "Paris."):
+    def __init__(self, chat_answer: str = "Paris.", pulls: list[list[dict]] = ()):
+        pulls = list(pulls)
         self.requests = []
         engine = self
 
@@ -550,7 +552,7 @@ class FakeEngine:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 engine.requests.append(("POST", self.path, body))
                 if self.path == "/api/pull":
-                    self.answer({"status": "success"})
+                    self.answer(*(pulls.pop(0) if pulls else [{"status": "success"}]))
                 elif self.path == "/api/embed":
                     self.answer({"embeddings": [[0.0] * 768]})
                 elif body["messages"][0].get("images"):
@@ -558,8 +560,8 @@ class FakeEngine:
                 else:
                     self.answer({"message": {"content": chat_answer}})
 
-            def answer(self, body):
-                data = json.dumps(body).encode()
+            def answer(self, *lines):
+                data = "\n".join(map(json.dumps, lines)).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(data)))
@@ -811,6 +813,81 @@ def test_ordinary_linux_is_named_in_the_report_and_keeps_replacing_the_library_v
     assert rig.run("--stop-after", "download").returncode == 0
     assert "\nmachine: ordinary Linux with the amdgpu driver\n" in rig.report.read_text()
     assert environments_seen(rig)[0].split()[1].endswith("/runtime") and "/somewhere" not in environments_seen(rig)[0]
+
+
+DROPPING_CURL = """#!/bin/bash
+case "${@: -1}" in *api.github.com*) exit 22 ;; esac
+echo "$*" >> "$FAKE_ROOT/curl-calls"
+while [ $# -gt 1 ]; do
+  [ "$1" = -o ] && { out=$2; shift; }
+  shift
+done
+have=$(stat -c %s "$out" 2>/dev/null || echo 0)
+tail -c +$((have + 1)) "$FAKE_ROOT/runtime.zip" | head -c 200 >> "$out"
+[ "$(wc -l < "$FAKE_ROOT/curl-calls")" -lt "$FAKE_DROPS" ] && exit 18
+tail -c +$((have + 201)) "$FAKE_ROOT/runtime.zip" >> "$out"
+"""
+
+
+@pytest.mark.parametrize("drops, status", [(3, "PASS"), (9, "FAIL")], ids=["comes through", "gives up"])
+def test_a_dropped_runtime_download_goes_on_from_where_it_stopped_at_most_three_times(rig, drops, status):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", DROPPING_CURL)
+    finished = rig.run("--stop-after", "download", FAKE_DROPS=str(drops))
+    assert rig.steps()["download"].startswith(status), finished.stdout
+    assert len(rig.curl_calls()) == 3 and all(" -C - " in f" {call} " for call in rig.curl_calls())
+
+
+def test_amd_s_packages_are_tried_three_times(rig):
+    amd_with_rocm(rig)
+    rig.run(FAKE_LDD_MISSING="1", FAKE_PIP_FAILS="1")
+    assert len(rig.pip_calls()) == 3
+
+
+def test_a_dropped_model_download_is_asked_for_again_and_shows_how_far_it_is(fake_engine, monkeypatch, capsys):
+    monkeypatch.setattr(STEPS, "PROGRESS_SECONDS", 0)
+    drop = [{"status": "pulling", "total": 3_000_000_000, "completed": 1_000_000_000}, {"error": "stopped, pull again to resume"}]
+    engine = fake_engine(pulls=[drop, drop, [{"status": "success"}]])
+    assert STEPS.pull(engine.url, "m", 0) == "m pulled"
+    told = capsys.readouterr().err
+    assert "m: 1000 of 3000 MB" in told and "try 2 of 3 stopped" in told and "pull again to resume" in told
+    engine = fake_engine(pulls=[drop] * 4)
+    with pytest.raises(STEPS.CheckFailed, match="pull again to resume"):
+        STEPS.pull(engine.url, "m", 0)
+    assert len(engine.requests) == 3
+
+
+def test_a_model_whose_download_drops_once_is_still_checked(rig, fake_engine):
+    amd_with_rocm(rig)
+    finished = rig.run("--engine-url", fake_engine(pulls=[[{"error": "stopped"}]]).url)
+    assert finished.returncode == 0, finished.stdout
+    assert rig.steps()["pull-chat"].startswith("PASS") and rig.steps()["chat"].startswith("PASS")
+
+
+def test_a_long_download_prints_a_line_now_and_then(rig):
+    amd_with_rocm(rig)
+    finished = rig.run("--stop-after", "download", FAKE_CURL_SLOW="2", AMD_CHECK_PROGRESS_SECONDS="0.5")
+    assert finished.returncode == 0
+    assert re.search(r"model runtime: \d+ MB written so far", finished.stdout + finished.stderr)
+
+
+@pytest.mark.parametrize("hanging, text, step", [
+    ("curl", FAKE_CURL.replace("  *api.github.com*) ", "  *api.github.com*) sleep 45; "), "download"),
+    ("arty-runtime-server", "#!/bin/bash\nexec sleep 45\n", "devices")], ids=["release listing", "device list"])
+def test_nothing_overruns_the_time_limit(rig, hanging, text, step):
+    amd_with_rocm(rig)
+    if hanging == "curl":
+        program(rig.bin, "curl", text)
+    else:
+        with zipfile.ZipFile(rig.root / "runtime.zip", "w") as bundle:
+            bundle.writestr(hanging, text)
+            bundle.writestr("libfake-hip.so", "")
+        rig.environment["AMD_CHECK_RUNTIME_SHA256"] = hashlib.sha256((rig.root / "runtime.zip").read_bytes()).hexdigest()
+        rig.release_listing(rig.environment["AMD_CHECK_RUNTIME_SHA256"])
+    started = time.monotonic()
+    finished = rig.run("--max-minutes", "8", AMD_CHECK_MINUTE_SECONDS="1")
+    assert finished.returncode == EXIT_TIME_UP and time.monotonic() - started < 30, finished.stdout
+    assert step in rig.steps() and result_line(rig).startswith("result: INCOMPLETE (stopped at the limit")
 
 
 def full_run(rig, *arguments, layers=None, **extra):

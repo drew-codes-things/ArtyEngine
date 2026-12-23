@@ -1,5 +1,6 @@
 import argparse
 import base64
+import http.client
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,6 +27,9 @@ from arty_engine.tuning import fixed_prompt
 REQUEST_TIMEOUT_SECONDS = 600
 PULL_TIMEOUT_SECONDS = 3600
 WAIT_POLL_SECONDS = 0.5
+PULL_TRIES = 3
+PROGRESS_SECONDS = float(os.environ.get("AMD_CHECK_PROGRESS_SECONDS", "10"))
+BYTES_PER_MB = 1_000_000
 CHAT_QUESTION = "What is the capital of France? Answer with one word."
 CHAT_ANSWER = "PARIS"
 EMBED_LENGTH = 768
@@ -116,16 +121,29 @@ def write_config(out: Path, port: int, work: Path, backend: str, runner: str, li
     return settings
 
 
-def call(url: str, path: str, body: dict | None = None, timeout: int = REQUEST_TIMEOUT_SECONDS) -> dict:
+@contextmanager
+def answer_to(url: str, path: str, body: dict | None, timeout: int):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(f"{url}{path}", data=data, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
-            return json.loads(response.read() or b"{}")
+            yield response
     except urllib.error.HTTPError as error:
         raise CheckFailed(f"{path} answered {error.code}: {error.read()[:300].decode(errors='replace')}") from error
-    except (urllib.error.URLError, OSError, ValueError) as error:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as error:
         raise CheckFailed(f"{path} failed: {error}") from error
+
+
+def call(url: str, path: str, body: dict | None = None, timeout: int = REQUEST_TIMEOUT_SECONDS) -> dict:
+    with answer_to(url, path, body, timeout) as response:
+        return json.loads(response.read() or b"{}")
+
+
+def tell(line: str) -> None:
+    try:
+        print(f"  {line}", file=sys.stderr, flush=True)
+    except OSError:
+        return
 
 
 def wait_for_engine(url: str, seconds: float) -> str:
@@ -138,11 +156,48 @@ def wait_for_engine(url: str, seconds: float) -> str:
     raise CheckFailed(f"the engine did not answer on {url} within {seconds:.0f} s")
 
 
-def pull(url: str, model: str) -> str:
-    answer = call(url, "/api/pull", {"model": model, "stream": False}, timeout=PULL_TIMEOUT_SECONDS)
-    if answer.get("status") != "success":
-        raise CheckFailed(f"pull of {model} answered {answer}")
+def follow_pull(url: str, model: str) -> None:
+    update, told_at = {}, time.monotonic()
+    with answer_to(url, "/api/pull", {"model": model, "stream": True}, PULL_TIMEOUT_SECONDS) as updates:
+        for line in updates:
+            update = json.loads(line)
+            if update.get("total") and time.monotonic() - told_at >= PROGRESS_SECONDS:
+                tell(f"{model}: {update.get('completed', 0) // BYTES_PER_MB} of {update['total'] // BYTES_PER_MB} MB")
+                told_at = time.monotonic()
+    if update.get("status") != "success":
+        raise CheckFailed(f"pull of {model} answered {update}")
+
+
+def pull(url: str, model: str, pause_seconds: float) -> str:
+    for attempt in range(1, PULL_TRIES):
+        try:
+            follow_pull(url, model)
+            return f"{model} pulled"
+        except CheckFailed as error:
+            tell(f"try {attempt} of {PULL_TRIES} stopped, going on from there in {pause_seconds:g} s: {error}")
+            time.sleep(pause_seconds)
+    follow_pull(url, model)
     return f"{model} pulled"
+
+
+def folder_mb(folder: Path) -> int:
+    total = 0
+    for parent, _, names in os.walk(folder):
+        for name in names:
+            try:
+                total += os.lstat(os.path.join(parent, name)).st_size
+            except FileNotFoundError:
+                continue
+    return total // BYTES_PER_MB
+
+
+def show_progress(label: str, folder: Path) -> str:
+    check, before = os.getppid(), folder_mb(folder)
+    while True:
+        time.sleep(PROGRESS_SECONDS)
+        if os.getppid() != check:
+            return f"{label}: the check is gone"
+        tell(f"{label}: {folder_mb(folder) - before} MB written so far")
 
 
 def chat_answer(url: str, model: str, cpu_only: bool) -> dict:
@@ -444,6 +499,10 @@ def parser() -> argparse.ArgumentParser:
         steps.choices["tune"].add_argument(name, type=int, required=True)
     steps.choices["big-model"].add_argument("--backend", required=True)
     steps.choices["picture"].add_argument("--image-out", type=Path, required=True)
+    steps.choices["pull"].add_argument("--pause-seconds", type=float, required=True)
+    progress = steps.add_parser("progress")
+    progress.add_argument("label")
+    progress.add_argument("folder", type=Path)
     memory = steps.add_parser("card-memory")
     memory.add_argument("--backend", required=True)
     sizes = steps.add_parser("log-sizes")
@@ -475,7 +534,7 @@ def run(arguments: argparse.Namespace) -> str:
     if step == "wait":
         return wait_for_engine(arguments.url, arguments.seconds)
     if step == "pull":
-        return pull(arguments.url, arguments.model)
+        return pull(arguments.url, arguments.model, arguments.pause_seconds)
     if step == "chat":
         return chat(arguments.url, arguments.model, arguments.cpu_only)
     if step == "embed":
@@ -484,6 +543,8 @@ def run(arguments: argparse.Namespace) -> str:
         return picture(arguments.url, arguments.model, arguments.image_out)
     if step == "loaded":
         return loaded(arguments.url)
+    if step == "progress":
+        return show_progress(arguments.label, arguments.folder)
     if step == "log-sizes":
         return log_sizes(arguments.logs)
     if step == "offload":

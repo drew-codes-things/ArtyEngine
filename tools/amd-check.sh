@@ -24,6 +24,10 @@ TOOL_SECONDS=20
 DEVICE_LIST_SECONDS=60
 KILL_SECONDS=5
 MINUTE_SECONDS=${AMD_CHECK_MINUTE_SECONDS:-60}
+LISTING_SECONDS=30
+STALLED_SECONDS=60
+DOWNLOAD_TRIES=3
+RETRY_SECONDS=${AMD_CHECK_RETRY_SECONDS:-5}
 TUNE_TRY_SECONDS=120
 TUNE_TOTAL_SECONDS=600
 TUNE_LEAST_SECONDS=120
@@ -61,6 +65,7 @@ SHOWN_CARDS=$NO_CARD_CHOICE
 WORK=""
 LOGS=""
 ENGINE_PID=""
+PROGRESS_PID=""
 ASSET=""
 BUILD=""
 RUNNER=""
@@ -188,6 +193,16 @@ limited() {
   timeout --foreground -k $KILL_SECONDS "$((left > 0 ? left : 1))" "$@"
 }
 
+limited_to() {
+  local most=$1 left
+  shift
+  if [ -n "$DEADLINE" ]; then
+    left=$((DEADLINE - SECONDS))
+    [ "$left" -ge "$most" ] || most=$((left > 0 ? left : 1))
+  fi
+  timeout -k $KILL_SECONDS "$most" "$@"
+}
+
 was_cut_off() {
   { [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; } && ran_out_of_time
 }
@@ -200,6 +215,37 @@ record_failure() {
   else
     record FAIL "$step" "$detail"
   fi
+}
+
+try_downloading() {
+  local attempt status
+  for ((attempt = 1; ; attempt++)); do
+    "$@"
+    status=$?
+    if [ $status -eq 0 ] || was_cut_off $status || [ $attempt -ge $DOWNLOAD_TRIES ]; then
+      return $status
+    fi
+    echo "  try $attempt of $DOWNLOAD_TRIES stopped with code $status, trying again in $RETRY_SECONDS s"
+    limited sleep "$RETRY_SECONDS" || return
+  done
+}
+
+with_progress() {
+  local label=$1 status
+  shift
+  python3 "$STEPS" progress "$label" "$WORK" &
+  PROGRESS_PID=$!
+  "$@"
+  status=$?
+  stop_progress
+  return $status
+}
+
+stop_progress() {
+  [ -n "$PROGRESS_PID" ] || return 0
+  kill "$PROGRESS_PID" 2>/dev/null
+  wait "$PROGRESS_PID" 2>/dev/null
+  PROGRESS_PID=""
 }
 
 stop_when_time_is_up() {
@@ -347,7 +393,7 @@ detect_native_gpu() {
 }
 
 published_digest() {
-  curl -fsSL --retry 3 -o "$WORK/release.json" "$RELEASE_API" 2>/dev/null || return 1
+  limited_to $LISTING_SECONDS curl -fsSL --retry 3 -o "$WORK/release.json" "$RELEASE_API" 2>/dev/null || return
   python3 "$STEPS" published-digest "$WORK/release.json" "$ASSET"
 }
 
@@ -365,7 +411,8 @@ download_runtime() {
   url=$(asset_url "$kind")
   ASSET=${url##*/}
   BUILD="release $RELEASE, $kind build"
-  limited curl -fL --retry 3 -sS -o "$WORK/runtime.zip" "$url" || {
+  with_progress "model runtime" try_downloading limited curl -fL -C - --connect-timeout $TOOL_SECONDS --speed-limit 1 --speed-time $STALLED_SECONDS -sS \
+    -o "$WORK/runtime.zip" "$url" || {
     status=$?
     record_failure $status download "could not download $url"
     return 1
@@ -380,9 +427,11 @@ download_runtime() {
     record FAIL download "this kit pins no digest for the $BUILD, so it will not be run; pin one, or pass --allow-unpinned to trust the release listing"
     return 1
   fi
-  if ! published=$(published_digest); then
+  published=$(published_digest)
+  status=$?
+  if [ $status -ne 0 ]; then
     if [ -z "$pinned" ]; then
-      record FAIL download "this kit pins no digest for the $BUILD and the release listing could not be read, so it will not be run"
+      record_failure $status download "this kit pins no digest for the $BUILD and the release listing could not be read, so it will not be run"
       return 1
     fi
     second_check="the release listing could not be read as a second check"
@@ -441,8 +490,9 @@ install_rocm_wheels() {
     return 1
   fi
   package="rocm[libraries,device-$GFX]==$ROCM_WHEEL_VERSION"
+  mkdir -p "$WORK/pip-tmp"
   echo "installing AMD's $package into $WORK/rocm-libs (a large download)"
-  limited env -u PYTHONPATH PIP_CACHE_DIR="$WORK/pip-cache" "$WORK/rocm-libs/bin/pip" install -q --no-cache-dir --no-compile \
+  with_progress "AMD's packages" try_downloading limited env -u PYTHONPATH PIP_CACHE_DIR="$WORK/pip-cache" TMPDIR="$WORK/pip-tmp" "$WORK/rocm-libs/bin/pip" install -q --no-cache-dir --no-compile \
     --disable-pip-version-check --index-url "$ROCM_WHEEL_INDEX" "$package" || {
     status=$?
     WHEEL_PROBLEM="AMD's ROCm packages did not install"
@@ -477,13 +527,15 @@ check_libraries() {
 }
 
 check_devices() {
-  local listed prefix=ROCm amd_listed card_choice=()
+  local answer status listed prefix=ROCm amd_listed card_choice=()
   [ "$BACKEND" = vulkan ] && prefix=Vulkan
   [ "$SHOWN_CARDS" = "$NO_CARD_CHOICE" ] || card_choice=("ROCR_VISIBLE_DEVICES=$SHOWN_CARDS")
-  listed=$(timeout -k $KILL_SECONDS $DEVICE_LIST_SECONDS env "${card_choice[@]}" LD_LIBRARY_PATH="$(behind_the_machine_s_libraries "${LIBRARIES:+$LIBRARIES:}$WORK/runtime")" \
-    "$RUNNER" --list-devices 2>&1 | grep -E "^ *${prefix}[0-9]+:")
+  answer=$(limited_to $DEVICE_LIST_SECONDS env "${card_choice[@]}" LD_LIBRARY_PATH="$(behind_the_machine_s_libraries "${LIBRARIES:+$LIBRARIES:}$WORK/runtime")" \
+    "$RUNNER" --list-devices 2>&1)
+  status=$?
+  listed=$(grep -E "^ *${prefix}[0-9]+:" <<<"$answer")
   if [ -z "$listed" ]; then
-    record FAIL devices "the runtime lists no $prefix device, so models would run on the CPU"
+    record_failure $status devices "the runtime lists no $prefix device, so models would run on the CPU"
     return 1
   fi
   if [ "$SHOWN_CARDS" != "$NO_CARD_CHOICE" ] && [ "$(wc -l <<<"$listed")" -gt "$(tr ',' '\n' <<<"$SHOWN_CARDS" | wc -l)" ]; then
@@ -548,6 +600,10 @@ run_step() {
   fi
 }
 
+pull_model() {
+  run_step "$1" pull --model "$2" --pause-seconds "$RETRY_SECONDS"
+}
+
 check_offload() {
   local step=$1 expect=$2 model=$3 detail status
   if [ -z "$LOGS" ]; then
@@ -574,9 +630,9 @@ run_model_step() {
 
 check_models() {
   local vision_ready=true chat_ready=true embed_ready=true
-  run_step pull-chat pull --model "$CHAT_MODEL" || chat_ready=false
-  run_step pull-embed pull --model "$EMBED_MODEL" || embed_ready=false
-  run_step pull-vision pull --model "$VISION_MODEL" || vision_ready=false
+  pull_model pull-chat "$CHAT_MODEL" || chat_ready=false
+  pull_model pull-embed "$EMBED_MODEL" || embed_ready=false
+  pull_model pull-vision "$VISION_MODEL" || vision_ready=false
   if $chat_ready; then
     run_model_step chat card chat --model "$CHAT_MODEL"
     run_model_step chat-cpu-only cpu chat --model "$CHAT_MODEL" --cpu-only
@@ -612,7 +668,7 @@ check_speeds() {
 }
 
 check_big_model() {
-  run_step pull-big pull --model "$BIG_MODEL" || return 0
+  pull_model pull-big "$BIG_MODEL" || return 0
   run_model_step big-model split big-model --model "$BIG_MODEL" --backend "$BACKEND" --numbers "$WORK/numbers/big-model.json"
 }
 
@@ -699,6 +755,7 @@ clean_up() {
   local status=$1
   trap - EXIT INT TERM
   if $TIME_UP && ! $FAILED; then status=$EXIT_TIME_UP; fi
+  stop_progress
   stop_engine
   [ -z "$WORK" ] || pkill -f "$WORK/rocm-libs/" 2>/dev/null
   [ ! -d "$WORK/numbers" ] || MEASURED=$(python3 "$STEPS" numbers "$WORK/numbers")
