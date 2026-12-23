@@ -323,7 +323,8 @@ its `model_settings`:
 ```
 
 - `auto`, the default, leaves the choice to the runtime, exactly as without the setting.
-- One card id keeps the whole model on that card. A list of two or more cards splits its layers over them by `weight`.
+- One card id keeps the whole model on that card. A list of two or more cards splits its layers over them by `weight`,
+  a number from 0.001 to 1000000000; only the proportions count.
 - `/api/status` lists the cards under `cards`, each with `id`, `name`, `free_mb` and `total_mb`. The id belongs to the
   card and stays the same when cards are added or numbered another way. A card whose driver gives no id has `id: null` and
   can't be chosen.

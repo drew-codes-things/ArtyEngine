@@ -24,6 +24,7 @@ LIST_SEPARATOR = ","
 GPU_CHOICE, ANY_CARD = "gpu", "auto"
 CARD_ID = re.compile(r"GPU-[0-9A-Za-z-]+")
 SHARE_KEYS = {"id", "weight"}
+SMALLEST_WEIGHT, LARGEST_WEIGHT = 0.001, 1_000_000_000
 SET_BY_POSITION = ("devices", "tensor_split", "split_mode", "main_gpu")
 
 
@@ -118,6 +119,12 @@ def card_id(value, name: str) -> str:
     return value
 
 
+def card_weight(value, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not SMALLEST_WEIGHT <= value <= LARGEST_WEIGHT:
+        raise ValueError(f"{name} must be a number above 0, from {SMALLEST_WEIGHT} to {LARGEST_WEIGHT}")
+    return value
+
+
 def gpu_choice(value, name: str):
     if value == ANY_CARD:
         return value
@@ -129,7 +136,7 @@ def gpu_choice(value, name: str):
                          "{\"id\": ..., \"weight\": ...} objects")
     for share in value:
         card_id(share["id"], f"{name} id")
-        positive_number(share["weight"], f"{name} weight")
+        card_weight(share["weight"], f"{name} weight")
     if len({share["id"] for share in value}) != len(value):
         raise ValueError(f"{name} names the same card twice")
     return value

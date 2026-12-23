@@ -252,6 +252,12 @@ def test_a_chosen_card_keeps_a_model_off_the_workers(tmp_path):
     ({"gpu": [{"id": BIG}, {"id": SMALL}]}, "two or more"),
     ({"gpu": split(1, 0)}, "above 0"),
     ({"gpu": split(1, "2")}, "above 0"),
+    ({"gpu": split(1e308, 1e308)}, "above 0"),
+    ({"gpu": split(1, 10 ** 400)}, "above 0"),
+    ({"gpu": split(1, 5e-324)}, "above 0"),
+    ({"gpu": split(1, float("inf"))}, "above 0"),
+    ({"gpu": split(1, float("nan"))}, "above 0"),
+    ({"gpu": split(1, True)}, "above 0"),
     ({"gpu": [{"id": 1, "weight": 1}, {"id": SMALL, "weight": 1}]}, "card id starting with GPU-"),
     ({"gpu": [{"id": BIG, "weight": 1}, {"id": BIG, "weight": 2}]}, "same card twice"),
     ({"gpu": SMALL, "main_gpu": 0, "devices": ["CUDA0"]}, "devices, main_gpu cannot be set beside it"),
@@ -260,6 +266,13 @@ def test_a_chosen_card_keeps_a_model_off_the_workers(tmp_path):
 def test_a_wrong_choice_is_refused_when_the_config_is_read(settings, words):
     with pytest.raises(ValueError, match=words):
         Config(model_settings={"first": settings}, rpc_workers=["192.0.2.16:50052"])
+
+
+def test_the_widest_weights_a_config_accepts_still_load(tmp_path):
+    pool, _ = make_pool(tmp_path, {"first": {"gpu": split(1_000_000_000, 0.001)}})
+    load(pool, "first")
+    assert loaded(pool) == ["first:latest"]
+    pool.shutdown()
 
 
 def test_auto_may_stand_beside_a_layout_by_position():
