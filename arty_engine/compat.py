@@ -54,6 +54,13 @@ END_OF_EVENTS = b"[DONE]"
 LONGEST_CHECKED_LINE_BYTES = 8 * 1024 * 1024
 LAST_EVENT_TYPES = ("message_stop", "response.completed", "response.incomplete", "response.failed", "error")
 PRIVATE_PROPS = ("build_info", "model_path")
+PUBLIC_PROP_TEXTS = ("model_alias", "chat_template", "bos_token", "eos_token")
+PUBLIC_PROP_GROUPS = {"default_generation_settings": ("n_ctx",), "modalities": ("vision", "audio")}
+PUBLIC_SLOT_FIELDS = ("id", "n_ctx", "is_processing")
+PUBLIC_ADAPTER_FIELDS = ("id", "scale")
+PUBLIC_METRIC = rf"(?:[A-Za-z_]\w*:)?(?:{'|'.join(RUNTIME_METRIC_HELP)})"
+PUBLIC_METRIC_LINE = re.compile(rf"# HELP {PUBLIC_METRIC}(?: .*)?|# TYPE {PUBLIC_METRIC} (?:counter|gauge)|"
+                                rf"{PUBLIC_METRIC}(?:\{{position=\"\d+\"\}})? (?:-?\d[\d.e+-]*|-?nan|-?inf)")
 LONGEST_SLOT_FILE_NAME = 100
 SLOT_FILE_NAME = re.compile(rf"[A-Za-z0-9][A-Za-z0-9._-]{{0,{LONGEST_SLOT_FILE_NAME - 1}}}")
 MOST_SLOT_FILES = 64
@@ -369,6 +376,30 @@ def labelled_samples(text: str, model_name: str, seen: set) -> list[str]:
     return lines
 
 
+def public_metrics(text: str) -> str:
+    return "\n".join(line for line in text.splitlines() if PUBLIC_METRIC_LINE.fullmatch(line))
+
+
+def listed_numbers(item, names: tuple) -> dict:
+    return {name: item[name] for name in names if isinstance(item.get(name), (int, float))} if isinstance(item, dict) else {}
+
+
+def public_props(payload) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    texts = {name: payload[name] for name in PUBLIC_PROP_TEXTS if isinstance(payload.get(name), str)}
+    groups = {name: listed_numbers(payload[name], fields) for name, fields in PUBLIC_PROP_GROUPS.items() if name in payload}
+    return {**listed_numbers(payload, ("total_slots",)), **texts, **groups}
+
+
+def public_slots(payload) -> list[dict]:
+    return [listed_numbers(slot, PUBLIC_SLOT_FIELDS) for slot in payload] if isinstance(payload, list) else []
+
+
+def public_adapters(payload) -> list[dict]:
+    return [listed_numbers(adapter, PUBLIC_ADAPTER_FIELDS) for adapter in payload] if isinstance(payload, list) else []
+
+
 def engine_samples(loaded: int, workers: list[dict]) -> list[str]:
     lines = ["# HELP arty_engine_loaded_models Models loaded right now.", "# TYPE arty_engine_loaded_models gauge",
              f"arty_engine_loaded_models {loaded}"]
@@ -394,12 +425,15 @@ class CompatRoutes:
         if self.key and self.key.models and not any(self._names(listed, model) for listed in self.key.models):
             raise RelayError(403, f"the key {self.key.name} may not use {model.name}")
 
+    def _lacks_manage(self) -> bool:
+        return bool(self.key and not self.key.manage)
+
     def _refuse_without_manage(self, action: str) -> None:
-        if self.key and not self.key.manage:
+        if self._lacks_manage():
             raise RelayError(403, f"the key {self.key.name} may not {action}; that needs a key with manage")
 
     def _holder(self) -> str:
-        return self.key.name if self.key and not self.key.manage else UNRESTRICTED
+        return self.key.name if self._lacks_manage() else UNRESTRICTED
 
     def _names(self, listed: str, model) -> bool:
         return self.engine.resolved_name(listed) == model.name
@@ -680,7 +714,7 @@ class CompatRoutes:
             return loaded[0].plan.model
         raise RelayError(400, "name the model with ?model=<name> (it is needed when not exactly one model is loaded)")
 
-    def _runner_get(self, path: str, without: tuple = ()) -> None:
+    def _runner_get(self, path: str, public_part, without: tuple = ()) -> None:
         model = self._named_model()
         self._refuse_remote(model)
         result = {}
@@ -688,13 +722,13 @@ class CompatRoutes:
         payload = result["payload"]
         if isinstance(payload, dict):
             payload = {key: value for key, value in payload.items() if key not in without}
-        self._send_json(200, payload)
+        self._send_json(200, public_part(payload) if self._lacks_manage() else payload)
 
     def props(self):
-        self._runner_get("/props", without=PRIVATE_PROPS)
+        self._runner_get("/props", public_props, without=PRIVATE_PROPS)
 
     def slots(self):
-        self._runner_get("/slots")
+        self._runner_get("/slots", public_slots)
 
     def slot_action(self):
         slot = urlsplit(self.path).path.rsplit("/", 1)[1]
@@ -719,7 +753,7 @@ class CompatRoutes:
 
     def lora_adapters(self):
         if self.command == "GET":
-            self._runner_get("/lora-adapters")
+            self._runner_get("/lora-adapters", public_adapters)
             return
         request = self._body()
         model = self._named_model(request)
@@ -741,9 +775,10 @@ class CompatRoutes:
         lines = engine_samples(len(self.engine.pool.loaded()), self.engine.pool.workers_status())
         for runner in self.engine.pool.loaded():
             try:
-                lines += labelled_samples(runner_text(runner, "/metrics"), runner.name, seen)
+                text = runner_text(runner, "/metrics")
             except RelayError:
                 continue
+            lines += labelled_samples(public_metrics(text) if self._lacks_manage() else text, runner.name, seen)
         self._send_text(200, "\n".join(lines) + "\n", "text/plain; version=0.0.4")
 
     def health(self):

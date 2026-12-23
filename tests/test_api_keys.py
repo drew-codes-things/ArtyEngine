@@ -492,6 +492,48 @@ def test_a_key_without_manage_reads_the_state_of_the_whole_engine(tmp_path):
         engine.close()
 
 
+OTHERS_TEXT = "dear diary"
+WHOLE_SLOTS = [{"id": 0, "n_ctx": 4096, "is_processing": True, "prompt": OTHERS_TEXT, "generated": OTHERS_TEXT, "params": {"stop": [OTHERS_TEXT]}},
+               {"id": 1, "n_ctx": OTHERS_TEXT, "is_processing": False, "next_token": [{"text": OTHERS_TEXT}]}, OTHERS_TEXT]
+WHOLE_PROPS = {"total_slots": 2, "chat_template": "{{ messages }}", "modalities": {"vision": False, "note": OTHERS_TEXT}, "prompt": OTHERS_TEXT,
+               "default_generation_settings": {"n_ctx": 4096, "prompt": OTHERS_TEXT}, "bos_token": {"text": OTHERS_TEXT}}
+WHOLE_ADAPTERS = [{"id": 0, "scale": 0.5, "path": "/srv/adapters/diary.gguf", "prompt_prefix": OTHERS_TEXT}]
+
+
+@pytest.mark.parametrize("path,whole,listed", [
+    ("/slots", WHOLE_SLOTS, [{"id": 0, "n_ctx": 4096, "is_processing": True}, {"id": 1, "is_processing": False}, {}]),
+    ("/slots", {"prompt": OTHERS_TEXT}, []),
+    ("/props", WHOLE_PROPS, {"total_slots": 2, "chat_template": "{{ messages }}", "modalities": {"vision": False},
+                             "default_generation_settings": {"n_ctx": 4096}}),
+    ("/props", [OTHERS_TEXT], {}),
+    ("/lora-adapters", WHOLE_ADAPTERS, [{"id": 0, "scale": 0.5}]),
+])
+def test_a_key_without_manage_reads_only_listed_fields_of_the_runtime(tmp_path, path, whole, listed):
+    engine = RunningEngine(tmp_path, {path: {"json": whole}}, api_keys=KEYS, default_keep_alive="-1")
+    try:
+        assert ask(engine, f"{path}?model={CHAT}", PLAIN) == (200, listed)
+        assert ask(engine, f"{path}?model={CHAT}", MANAGER) == (200, whole)
+    finally:
+        engine.close()
+
+
+def test_a_key_without_manage_reads_only_listed_measurements(tmp_path):
+    listed = ["# HELP up:n_decode_total Calls", "# TYPE up:n_decode_total counter", "up:n_decode_total 7", "up:prompt_tokens_seconds 1.5e+03",
+              'up:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 3']
+    others = ['up:n_tokens_max{prompt="dear diary"} 1', "up:n_busy_slots_per_decode dear diary", "up:dear_diary 1", "# TYPE up:dear_diary gauge",
+              "# TYPE up:n_tokens_max dear diary"]
+    engine = RunningEngine(tmp_path, {"/metrics": {"text": "\n".join(listed + others) + "\n"}}, api_keys=KEYS, default_keep_alive="-1")
+    try:
+        ask(engine, "/api/generate", MANAGER, {"model": CHAT})
+        whole, shown = ask(engine, "/metrics", MANAGER)[1], ask(engine, "/metrics", PLAIN)[1]
+        assert whole.count("diary") == len(others)
+        assert "diary" not in shown and shown.splitlines() == [line for line in whole.splitlines() if "diary" not in line]
+        assert 'arty_runtime_n_decode_total{model="qwen3:14b"} 7' in shown and 'model="qwen3:14b",position="0"} 3' in shown
+        assert ask(engine, "/health", PLAIN) == (200, {"status": "ok"})
+    finally:
+        engine.close()
+
+
 def test_a_key_without_manage_may_have_a_model_loaded_with_another_context(running):
     for context in (4096, 2048):
         assert ask(running, "/api/generate", PLAIN, {"model": CHAT, "options": {"num_ctx": context}})[0] == 200

@@ -54,8 +54,12 @@ The key in `owner_key_file` is accepted in both headers without an entry in `api
   load can unload an idle model to make room. Both wait for the answers in progress. Give such a key a `models` list to
   keep it to the models it needs.
 - It reads `/api/ps`, `/api/status`, `/api/workers` and `/metrics` for the whole engine, with the models its `models` list
-  leaves out, and `GET /slots` for every slot of a model it may use, as the runtime gives it. The engine takes nothing out
-  of `/slots`, so hand out keys only to people who may know what the others run.
+  leaves out, so hand out keys only to people who may know which models the others run and how busy they are.
+- Of what the runtime itself reports it gets only listed fields, so no text of another caller: from `GET /slots` the number,
+  the context size and whether the slot is busy; from `GET /props` the number of slots, the context size, the model's alias,
+  chat template and first and last token, and whether it takes images or audio; from `GET /lora-adapters` the number and
+  scale; from `/metrics` the measurements the engine has a help text for. A key with `manage`, and everybody while no
+  `api_keys` are set, gets all of it (`/props` without the build and the model's path). `/health` only says `ok`.
 
 ## Who may go first
 
