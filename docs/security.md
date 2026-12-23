@@ -1,7 +1,8 @@
 # Security notes
 
-The engine listens on `127.0.0.1:11438` and has no authentication of its own. Keep it on loopback, or put a reverse
-proxy with authentication in front of it. Requests that carry an `Origin` header from a web page other than
+The engine listens on `127.0.0.1:11438` and asks for no key unless the config lists `api_keys`
+([how](configuration.md#api-keys)). Without keys, keep it on loopback or put a reverse proxy with authentication in front
+of it. With keys, still use a proxy or tunnel that encrypts, because the engine itself speaks plain HTTP. Requests that carry an `Origin` header from a web page other than
 localhost are refused with 403, and so are requests for a `Host` other than localhost while the engine listens on
 loopback, which stops other web sites from reaching it through your browser. A proxy that passes its own host name,
 or a web app you trust, goes in `allowed_hosts` or `allowed_origins`.
@@ -42,8 +43,9 @@ that adds no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
 ## The load test
 
 `POST /api/load-test`, `POST /api/guess-test` ([guessing ahead](configuration.md#guessing-ahead)) and `POST /api/tune`
-([tuning](configuration.md#tuning-a-model-for-this-machine)) unload idle models and load one several times. They are open
-without a key to every request that comes from a loopback address. A reverse proxy or tunnel on the same machine
+([tuning](configuration.md#tuning-a-model-for-this-machine)) unload idle models and load one several times. Unless `api_keys` is
+set, they are open without a key to every request that comes from a loopback address; with it they also need a key with
+`manage`. A reverse proxy or tunnel on the same machine
 connects from loopback as well, so the engine cannot tell whom it speaks for by the address. Requests with a header that
 proxies add (`Forwarded`, any `X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of
 these still passes: block the three routes in the proxy, or have them require a login.

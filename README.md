@@ -94,6 +94,8 @@ is published as release `runtime-b12110`.
 - **Answers the way Arty expects.** Thinking comes back as `message.thinking`, tool call arguments come back as
   objects, tool definitions are written into the prompt compactly, and `/api/generate` with an empty prompt loads or
   unloads a model.
+- **API keys.** Named keys with their own limits and models, stored as hashes. Off by default
+  ([docs/configuration.md](docs/configuration.md#api-keys)).
 - **Other machines' GPUs.** A model too big for the card can be spread over RPC workers on the network, which the
   engine health-checks before every load and falls back from at once ([docs/rpc.md](docs/rpc.md)).
 - **Optional trainer hand-off.** With `trainer_url` set, the engine tells a GPU-sharing controller `/busy` before a
@@ -168,8 +170,9 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `POST /api/create`, `/api/copy`, `/api/blobs/<digest>` | Models made from a recipe, a model or sent files; second names; blob uploads |
 | `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank` | The OpenAI-style protocol, streamed as server-sent events |
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |
-| `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times |
+| `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times, and GPU readings with `?gpu=true` |
 | `GET /api/gpu-layout` | The graphics cards and a suggested card for each model |
+| `GET /api/logs` | The engine's or a model runtime's log, live with `?follow=true` |
 | `POST /api/load-test` | Times a model's load modes, from the engine's own machine only |
 | `POST /api/guess-test` | Measures whether [guessing ahead](docs/configuration.md#guessing-ahead) helps a model, from the engine's own machine only |
 | `POST /api/tune` | Tries launch settings for a model and saves the fastest, from the engine's own machine only |

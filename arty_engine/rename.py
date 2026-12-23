@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 
 from .config import load_config
+from .keys import client_headers
 
 REQUEST_TIMEOUT_SECONDS = 60
 
@@ -19,7 +20,7 @@ def error_text(error: urllib.error.HTTPError) -> str:
 
 def renamed(base_url: str, body: dict) -> dict:
     request = urllib.request.Request(f"{base_url.rstrip('/')}/api/rename", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=client_headers(), method="POST")
     with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.loads(response.read())
 

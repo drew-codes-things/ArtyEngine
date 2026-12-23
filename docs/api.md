@@ -8,7 +8,7 @@
 | `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` (the context of one chat) was chosen; `slots` and `slots_note` say how many requests it answers at once ([configuration.md](configuration.md#automatic-context-size)); `processor` holds the thread counts, the processor library and why ([configuration.md](configuration.md#models-on-the-processor)) |
 | `POST /api/show` | Details, parameters, template, capabilities, model info, and `runnable` |
 | `POST /api/chat` | Streamed or not; tools; `think` (true, false, unset, a level); `format` (`"json"`, a schema); images; `keep_alive`; sampling; `num_ctx`; `num_gpu`; `truncate` ([below](#chats-longer-than-the-context)); `_debug_render_only` |
-| `POST /api/generate` | Prompts, streamed and not; an empty prompt loads a model, and with `keep_alive: 0` unloads it; `raw` prompts, with a `format` too; `suffix` fills in the middle |
+| `POST /api/generate` | Prompts, streamed and not; an empty prompt loads a model, and with `keep_alive: 0` unloads it (with `api_keys` set, only for a key with `manage`); `raw` prompts, with a `format` too; `suffix` fills in the middle |
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
 | `POST /api/pull` | Hugging Face names (`hf.co/<owner>/<repo>:<quant>`), served under a short name read from the file, and the short names in the config's `short_names_file`, or a short name with its own `source`, with progress; one pull at a time (more below) |
 | `POST /api/formats` | Which quantisation of a model suits this machine; downloads and changes nothing ([below](#which-file-to-pull)) |
@@ -18,8 +18,9 @@
 | `POST /api/copy` | A second name for a model |
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
-| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), `hardware` sums up the memory, the graphics device and the backend with its reason ([configuration.md](configuration.md#choosing-a-gpu-backend)), `cards` lists every graphics card with its id, name and memory ([choosing a card](configuration.md#choosing-a-card-for-each-model)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk), and `tuning` in [tuning a model](configuration.md#tuning-a-model-for-this-machine) |
+| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), `hardware` sums up the memory, the graphics device and the backend with its reason ([configuration.md](configuration.md#choosing-a-gpu-backend)), `cards` lists every graphics card with its id, name and memory ([choosing a card](configuration.md#choosing-a-card-for-each-model)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk), and `tuning` in [tuning a model](configuration.md#tuning-a-model-for-this-machine). `GET /api/status?gpu=true` adds `gpus` ([below](#gpu-readings)) |
 | `GET /api/gpu-layout` | The graphics cards and a suggested card, or split, for each installed model; loads and changes nothing ([how](configuration.md#choosing-a-card-for-each-model)) |
+| `GET /api/logs` | The engine's own log or, with `?model=<name>`, one model's runtime log; `follow=true` keeps sending new lines ([below](#logs)). Only from the engine's own machine, or with a key that may manage (403) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
 | `POST /api/guess-test` | `{"model": "<model>"}`: measures whether guessing ahead helps the model ([how](configuration.md#guessing-ahead)). Served like the load test: only to the engine's own machine (403), and 409 when there is nothing to measure or a model is busy |
 | `POST /api/tune` | `{"model": "<model>", "try_seconds": 180, "total_seconds": 1200}`: tries launch settings for the model and saves the fastest for this machine ([how](configuration.md#tuning-a-model-for-this-machine)). Answers when it is done, with `winner`, `why`, `tries`, `skipped`, `interrupted`, `recorded` and `result_file`. Unloads idle models, so the same limits as for the load test hold (403); 409 when the model cannot be tuned or a model is busy |
@@ -53,6 +54,9 @@ not only an error event, has its whole text cleaned of the runtime's names as it
 `event: error` anyway. Two by-design edges follow from the 8 MB limit: a stream cut right after a complete
 line over 8 MB gets no `event: error`, because that line may have been the end; and a real end over 8 MB that is
 followed by anything else, such as a keepalive, or that arrives without its newline, gets a false `event: error`.
+
+With `api_keys` in the config, a request without a valid key answers 401, one the key may not make 403, and one over the
+key's limits 429 ([configuration.md](configuration.md#api-keys)).
 
 Every answer carries `Server: arty-engine/<version>`.
 
@@ -93,6 +97,32 @@ python3 tools/model_matrix.py matrix.json --config /srv/ai/arty-engine/engine.js
 ```
 
 A speech model is marked `not checked`, because the engine has no speech route.
+
+## GPU readings
+
+`GET /api/status?gpu=true` adds `gpus`, one entry per card: `index`, `name`, `total_mb`, `used_mb`, `free_mb`,
+`utilization_percent`, `temperature_c`, `power_watts` and `source`. A reading the card or its driver does not give is
+`null`, and the list is empty on the `cpu` backend or when no card can be read. The cards are asked at that moment, with
+`nvidia-smi` or the amdgpu driver's own files, so without `gpu=true` the status is as quick as before. On an AMD
+card the utilization, temperature and power are untested; where the driver's files are missing only the memory is shown.
+
+## Logs
+
+`GET /api/logs` answers `{"model": null, "lines": [...]}` with the newest lines of the engine's own log since it started,
+of which it keeps at most 5,000 lines and 2 MB.
+`?model=<name>` gives the log of that model's runtime instead, which also holds earlier loads; it is empty for a model
+that was never loaded. `lines` is how many (200 unless given, 0 to 5000; a model's log is read back at most 1 MB).
+
+With `follow=true` the answer is a stream of `{"line": "..."}` objects, one per line: first the newest `lines`, then every new
+one as it is written, until the client closes it or the engine stops. An empty line is sent when nothing was written for 15 s.
+At most 8 requests follow at once (429).
+
+A line longer than 2,000 characters is cut. What follows a `?` in a path or link, the value of a header, a cookie and what
+follows a prompt or message field is left out and shows as `(hidden)`. So do keys, passwords, tokens, logins in links
+and every run of 20 or more letters, digits and `-_./+=`, which takes long file paths and model names with it. This goes
+by how such text is usually written, so an unusual form can still get through, and a log can hold other private details. It
+is therefore only served to a request from the engine's own machine, under a localhost address, that no proxy passed on. With
+[`api_keys`](configuration.md#api-keys) set, a key with `manage` is needed instead, and gets it from anywhere.
 
 ## Marking the fixed prompt
 

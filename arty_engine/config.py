@@ -6,7 +6,8 @@ from pathlib import Path
 
 from .aliases import alias_targets
 from .callers import named_networks
-from .model_settings import AUTO_PARALLEL, RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
+from .keys import ApiKey, parse_api_keys
+from .model_settings import AUTO_PARALLEL, LOADS_WITH, RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
 from .remote import check_remote_models, is_remote_name
 from .rpc import RpcWorker, parse_workers
 from .store import parse_name
@@ -111,6 +112,8 @@ class Config:
     prompt_disk_mb: int = 2048
     capability_records: bool = False
     vulkan_for_old_cards: bool = False
+    drain_seconds: int = 0
+    api_keys: dict = field(default_factory=dict)
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
@@ -119,6 +122,8 @@ class Config:
         if not isinstance(self.capability_records, bool):
             raise ValueError("capability_records must be true or false")
         check_queue_settings(self)
+        whole(0)(self.drain_seconds, "drain_seconds")
+        parse_api_keys(self.api_keys)
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)
@@ -169,6 +174,10 @@ class Config:
     def workers(self) -> list[RpcWorker]:
         return parse_workers(self.rpc_workers)
 
+    @property
+    def keys(self) -> list[ApiKey]:
+        return parse_api_keys(self.api_keys)
+
     def settings_for(self, model_name: str, resolve=None) -> dict:
         return dict(configured_for(self.model_settings, model_name, resolve) or {})
 
@@ -179,6 +188,8 @@ class Config:
         named = [*self.model_settings, *self.speculative, *self.extra_args, *self.internal_models, *self.thinking_leakers,
                  *self.model_aliases, *self.alias_targets().values(), self.main_model]
         named += [settings.get("draft", "") for settings in self.speculative.values() if isinstance(settings, dict)]
+        named += [listed for settings in self.model_settings.values() for listed in settings.get(LOADS_WITH, [])]
+        named += [listed for key in self.keys for listed in key.models]
         return {display for display in (display_or_empty(name) for name in named) if display}
 
     def alias_targets(self) -> dict[str, str]:

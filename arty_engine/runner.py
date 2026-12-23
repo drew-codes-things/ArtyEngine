@@ -32,9 +32,10 @@ from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
 from .guessahead import Guess, GuessAhead
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (AUTO_PARALLEL, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, LIST_SEPARATOR, NO_SPLIT, PROMPT_ON_DISK,
-                             RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, CardShare, card_shares, layout_arguments, layout_for,
-                             run_arguments, run_settings, sizing_slots, split_layout)
+from .logs import LogFileReader
+from .model_settings import (AUTO_PARALLEL, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, LIST_SEPARATOR, LOADS_WITH, NO_SPLIT,
+                             PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, CardShare, card_shares,
+                             layout_arguments, layout_for, run_arguments, run_settings, sizing_slots, split_layout)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
@@ -344,6 +345,8 @@ class Runner:
     expires_wall: float | None = None
     stopping: bool = False
     unload_requested: bool = False
+    cancel_at: float | None = None
+    cancelled: bool = False
     latest_keep_alive: float | None = None
     latest_keep_alive_noted: bool = False
     process_memory: Callable[[], dict[int, int]] = gpu.memory_by_process
@@ -504,7 +507,7 @@ def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) 
 class RunnerPool:
     def __init__(self, config: Config, store: ModelStore, launcher=subprocess.Popen, memory=None, backend: Backend | None = None,
                  prober=rpc.probe, memories=None, ram=None, processor: Processor | None = None, disks=loadmode.disk_of,
-                 lock_limit=loadmode.lock_limit_bytes, drop_cache=None, cards=None):
+                 lock_limit=loadmode.lock_limit_bytes, drop_cache=None, cards=None, card_metrics=None):
         self.backend = backend or resolve_backend(config)
         self.runtime_folder = config.runtime_folder
         self.config = replace(config, runner_binary=locate_binary(self.backend.runner_binary, SERVER),
@@ -521,6 +524,7 @@ class RunnerPool:
         self.memory = memory or partial(gpu.card_memory, self.backend.memory_backend)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.memory_backend))
         self.cards = cards or partial(gpu.listed_cards, self.backend.memory_backend)
+        self.card_metrics = card_metrics or partial(gpu.card_metrics, self.backend.memory_backend)
         self.ram = ram or gpu.host_memory_available_mb
         self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
@@ -736,7 +740,8 @@ class RunnerPool:
         with self.state:
             own = self.runners.get(name)
             alive = [runner for runner in self.runners.values() if runner.alive]
-        leaving = [runner for runner in alive if runner is own or (credit_idle and runner.in_flight == 0)]
+        leaving = [runner for runner in alive if runner is own or (credit_idle and runner.in_flight == 0)
+                   or not self.may_share(name, runner.name)]
         staying = [runner for runner in alive if runner not in leaving]
         if shares:
             readings = self._read_cards()
@@ -980,6 +985,13 @@ class RunnerPool:
         with self.state:
             return name in self.rested
 
+    def _allows_beside(self, name: str, other: str) -> bool:
+        listed = self.config.settings_for(name, self.resolve_name).get(LOADS_WITH)
+        return listed is None or any(parse_name(self.resolve_name(parse_name(item).display)).display == other for item in listed)
+
+    def may_share(self, name: str, other: str) -> bool:
+        return name == other or (self._allows_beside(name, other) and self._allows_beside(other, name))
+
     def warm_load(self, model: Model) -> str:
         if not self.load_lock.acquire(blocking=False):
             return BUSY
@@ -1014,6 +1026,9 @@ class RunnerPool:
     def _fits_without_unloading(self, plan: LaunchPlan) -> bool:
         if plan.rpc_mode == RPC_ALWAYS and self.health.workers:
             return False
+        with self.state:
+            if not all(self.may_share(plan.model.name, loaded) for loaded in self.runners):
+                return False
         estimate = self.estimate_mb(plan)
         if estimate == 0:
             ram = self.ram()
@@ -1428,6 +1443,7 @@ class RunnerPool:
 
     def _load_as_planned(self, plan: LaunchPlan, purpose: str = "") -> Runner:
         if not purpose:
+            self._unload_models_it_cannot_share_with(plan.model.name)
             self._make_room(self.estimate_mb(plan), plan)
         plan = self._with_guess_and_slots(plan)
         failed: list[str] = []
@@ -1624,6 +1640,7 @@ class RunnerPool:
                 runner.expires_at = None
                 runner.expires_wall = None
                 runner.unload_requested = False
+                runner.cancel_at = None
                 runner.rests = True
                 self.rested.discard(plan.model.name)
                 return runner
@@ -1716,7 +1733,31 @@ class RunnerPool:
         if not runner:
             return False
         self.unload_runner(runner, rest)
+        self._limit_the_wait(runner)
         return True
+
+    def _limit_the_wait(self, runner: Runner) -> None:
+        if not self.config.drain_seconds:
+            return
+        with self.state:
+            if runner.in_flight and runner.unload_requested and runner.cancel_at is None:
+                runner.cancel_at = time.monotonic() + self.config.drain_seconds
+
+    def _cancel_overdue(self) -> None:
+        now = time.monotonic()
+        with self.state:
+            overdue = [runner for runner in self.runners.values()
+                       if runner.in_flight and runner.cancel_at is not None and runner.cancel_at <= now]
+            for runner in overdue:
+                runner.cancelled = runner.stopping = True
+                del self.runners[runner.name]
+                if runner.rests:
+                    self.rested.add(runner.name)
+            self.state.notify_all()
+        for runner in overdue:
+            log.warning("unloading %s: %d request(s) were still being answered %d s after the unload and are cancelled",
+                        runner.name, runner.in_flight, self.config.drain_seconds)
+            self._stop(runner)
 
     def unload_runner(self, runner: Runner, rest: bool = True) -> None:
         with self.state:
@@ -1750,7 +1791,7 @@ class RunnerPool:
                 self.awaited[name] -= 1
             if runner.in_flight and runner.alive:
                 raise LoadError(f"{name} is still answering another request with different settings; try again when it is done")
-            if runner.process.poll() is not None:
+            if runner.process.poll() is not None and not runner.cancelled:
                 self.crashes[name] += 1
             runner.stopping = True
             if self.runners.get(name) is runner:
@@ -1866,6 +1907,29 @@ class RunnerPool:
         readings = self._read_cards()
         return [runner for runner in holders if any(self._mb_on_card(runner, card_id, readings) for card_id in wanted)]
 
+    def _unload_models_it_cannot_share_with(self, name: str) -> None:
+        deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
+        while True:
+            with self.state:
+                unshared = [runner for runner in self.runners.values() if not self.may_share(name, runner.name)]
+                if not unshared:
+                    return
+                idle = next((runner for runner in unshared if runner.in_flight == 0), None)
+                if idle is None:
+                    if self.closing:
+                        raise LoadAborted("the engine is stopping")
+                    if time.monotonic() > deadline:
+                        busy = ", ".join(runner.name for runner in unshared)
+                        raise LoadError(f"{name} may not be loaded beside {busy} ({LOADS_WITH}), which is still answering a "
+                                        "request; try again when it is done")
+                    self.state.wait(timeout=1)
+                    continue
+                idle.stopping = True
+                del self.runners[idle.name]
+                self.evictions += 1
+            log.info("unloading %s: it may not be loaded beside %s (%s)", idle.name, name, LOADS_WITH)
+            self._stop(idle)
+
     def _make_room(self, needed_mb: int, plan: LaunchPlan) -> None:
         if needed_mb == 0:
             return
@@ -1918,6 +1982,13 @@ class RunnerPool:
     def _cards_to_split_over(self, plan: LaunchPlan) -> list[gpu.Card]:
         is_beside_chosen_cards = any(card_shares(settings) for settings in self.config.model_settings.values())
         return self.cards() if is_beside_chosen_cards and not plan.card_shares and not plan.cpu_only else []
+
+    def log_reader(self, name: str) -> LogFileReader:
+        return LogFileReader(self._log_path(name))
+
+    def runner_keys(self) -> set[str]:
+        with self.state:
+            return {runner.api_key for runner in [*self.runners.values(), *self.loading.values()] if runner.api_key}
 
     def _launch(self, plan: LaunchPlan, estimate: int, restores_prompt: bool = True) -> Runner:
         if self.closing:
@@ -2104,6 +2175,7 @@ class RunnerPool:
         log.info("unloaded %s", runner.name)
 
     def reap_once(self) -> None:
+        self._cancel_overdue()
         no_load_is_running = self.load_lock.acquire(blocking=False)
         try:
             self._reap(expire=no_load_is_running)
@@ -2153,6 +2225,17 @@ class RunnerPool:
     def loaded(self) -> list[Runner]:
         with self.state:
             return [runner for runner in self.runners.values() if runner.alive]
+
+    def drain(self, seconds: float) -> None:
+        with self.state:
+            self.closing = True
+            self.state.wait_for(lambda: not any(runner.in_flight and runner.alive for runner in self.runners.values()), timeout=seconds)
+            cut = [runner for runner in self.runners.values() if runner.in_flight and runner.alive]
+            for runner in cut:
+                runner.cancelled = True
+        for runner in cut:
+            log.warning("stopping %s: %d request(s) were still being answered after %d s and are cancelled", runner.name,
+                        runner.in_flight, seconds)
 
     def shutdown(self) -> None:
         with self.state:

@@ -13,11 +13,41 @@ UPSTREAM_SPELLINGS = re.compile(rf"{LIBRARY_WORD}[._ -]?c{'p'}p|{LIBRARY_WORD}[-
                                 re.IGNORECASE)
 UPSTREAM_PREFIXES = re.compile(rf"\blib(?:{LIBRARY_WORD}|{CORE_WORD})(?=[_.\s-]|$)|\b(?:{LIBRARY_WORD}|{CORE_WORD})(?=_[A-Za-z])")
 UPSTREAM_VARIABLES = re.compile(rf"(?:{LIBRARY_WORD.upper()}|{CORE_WORD.upper()})_")
-MODEL_TAG_AHEAD = r":(?=[A-Za-z0-9])(?!\d+\b)|-[\w-]*:(?:\d+[A-Za-z]|latest\b)"
+LONGEST_NAME_REST = 80
+MODEL_TAG_AHEAD = rf":(?=[A-Za-z0-9])(?!\d+\b)|-[\w-]{{0,{LONGEST_NAME_REST}}}:(?:\d+[A-Za-z]|latest\b)"
 UPSTREAM_WORD = re.compile(rf"(?<!meta-)\b{LIBRARY_WORD}\b(?![\s._-]*\d)(?!{MODEL_TAG_AHEAD})")
 ARCHITECTURE_VALUE = re.compile(r"(?:architecture|tokenizer\.\w+\.model)[\"']?(?:\s+str)?\s*[=:]\s*[\"']?$")
 ARCHITECTURE_CONTEXT_CHARS = 80
 LINK = re.compile(r"https?://[^\s)\]>\"']+")
+HIDDEN = "(hidden)"
+MOST_LINE_CHARS = 2000
+CUT = " (cut)"
+ENGINE_KEY_PREFIX = "arty-key-"
+SECRET_NAMES = (r"api[-_ ]?key|(?:access|auth|refresh|id)[-_ ]?token|key[-_ ]?id|(?:secret|private|access)[-_ ]?key|secret|"
+                r"password|passwd|passphrase|pwd|(?<![a-z])pass|credentials?|signature|session(?:[-_ ]?id)?|jwt")
+SEPARATOR = r"[\\\"']*\s*[=:]\s*[\\\"']*"
+SECRET_VALUE = r"(?:(?<=\")[^\"]+|(?<=')[^']+|[^\s\"'&]+)"
+NOT_A_COUNT = r"(?!-?\d{1,9}(?:[\s,;)\]}\"']|$))"
+NAMED_SECRET = re.compile(rf"((?:{SECRET_NAMES}){SEPARATOR}){SECRET_VALUE}", re.IGNORECASE)
+NAMED_TOKEN = re.compile(rf"((?:token|key){SEPARATOR}){NOT_A_COUNT}{SECRET_VALUE}", re.IGNORECASE)
+SECRET_OPTION = re.compile(r"((?<![\w-])--[\w-]+(?:(?<=key)|(?<=token)|(?<=password)|(?<=secret)|(?<=passphrase))\s+[\"']?)"
+                           + SECRET_VALUE, re.IGNORECASE)
+TOKEN_VARIABLE = re.compile(rf"(_TOKEN{SEPARATOR}){SECRET_VALUE}")
+AUTHORIZATION = re.compile(r"((?:authorization[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?)|\bbearer\s+(?=\S{8}))[^\s\"',;]+",
+                           re.IGNORECASE)
+KNOWN_KEY_SHAPE = re.compile(rf"(?<![A-Za-z0-9])(?:{ENGINE_KEY_PREFIX}|hf_|sk-|[srp]k_|whsec_|gh[a-z]_|github_pat_|"
+                             r"gl(?:pat|rt|dt|ft|cbt|soat)-|xox[a-z]-|npm_|pypi-|dop_v1_|shp[a-z]{2}_|SG\.|ya29\.|AIza|AKIA|ASIA|eyJ)[A-Za-z0-9_.-]{8,}")
+LONG_RUN = re.compile(r"[A-Za-z0-9_./+=-]{20,}")
+OWN_LOGGER = re.compile(r"arty-engine\.[a-z]{1,12}")
+HEADER_VALUE = re.compile(r"((?:(?:authorization|cookies?|(?<![\w-])(?:x-[\w-]+|user-agent|referer|origin|host|headers?))"
+                          r"(?:[\\\"']*\s*[=:]|[\\\"']+\s*,)|\bheader value\b)\s*).*", re.IGNORECASE)
+PROMPT_TEXT = re.compile(r"((?:(?:prompt|messages|content|(?<!con)text|input|instructions|documents?|query|suffix|system|user|assistant)"
+                         r"(?:[\\\"']*\s*[=:]|\s+[\"'])|(?:request|response|body)\s*[=:]\s*(?=[\[{\"'])"
+                         r"|<\|(?:im_start|start_header_id|system|user|assistant)\|>|<start_of_turn>|\[INST\])\s*).*", re.IGNORECASE)
+PRIVATE_KEY = re.compile(r"(-----BEGIN ).*")
+QUERY_STRING = re.compile(r"(\?)\S+")
+LINK_LOGIN = re.compile(r"(://)[^/\s@]+(?=@)")
+LINK_SECRET = re.compile(r"([?&](?:token|key|sig|signature|policy|x-amz-[a-z-]+)=)[^&\s\"']+", re.IGNORECASE)
 
 
 def names_upstream_project(link: str) -> bool:
@@ -35,6 +65,35 @@ def scrub(text: str) -> str:
     text = UPSTREAM_VARIABLES.sub(lambda found: NEUTRAL_WORD.upper() + "_", text)
     text = UPSTREAM_PREFIXES.sub(lambda found: "lib" + NEUTRAL_WORD if found.group(0).startswith("lib") else NEUTRAL_WORD, text)
     return UPSTREAM_WORD.sub(neutral_unless_architecture, text)
+
+
+def with_hidden(pattern: re.Pattern, text: str) -> str:
+    return pattern.sub(lambda found: found.group(1) + HIDDEN, text)
+
+
+def hidden_unless_own_logger(found: re.Match) -> str:
+    return found.group(0) if OWN_LOGGER.fullmatch(found.group(0)) else HIDDEN
+
+
+def hide_secrets(text: str, known: set[str] = frozenset()) -> str:
+    for secret in known:
+        text = text.replace(secret, HIDDEN)
+    for named in (AUTHORIZATION, NAMED_SECRET, NAMED_TOKEN, SECRET_OPTION, TOKEN_VARIABLE, LINK_LOGIN, LINK_SECRET):
+        text = with_hidden(named, text)
+    return LONG_RUN.sub(hidden_unless_own_logger, KNOWN_KEY_SHAPE.sub(HIDDEN, text))
+
+
+def capped(line: str) -> str:
+    if len(line) <= MOST_LINE_CHARS:
+        return line
+    return line[:MOST_LINE_CHARS - len(CUT)].rpartition(" ")[0] + CUT
+
+
+def line_to_show(line: str, known: set[str] = frozenset()) -> str:
+    text = scrub(capped(line))
+    for private in (HEADER_VALUE, PROMPT_TEXT, PRIVATE_KEY, QUERY_STRING):
+        text = with_hidden(private, text)
+    return hide_secrets(text, known)
 
 
 def scrub_strings(value):

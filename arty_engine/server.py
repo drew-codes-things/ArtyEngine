@@ -13,7 +13,7 @@ import urllib.request
 import os
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
@@ -31,6 +31,9 @@ from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
 from .hardware import FittedHardware, read_hardware
+from .keys import KeyLimitReached, KeyRing, presented_key
+from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, NotForTheApi, RecentLog, RecentLogReader
+from .model_settings import LOADS_WITH
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import DerivedName, derive_model_name, derive_name, names_a_restricted_word
 from .processor import cpu_load_choice, read_processor, summary
@@ -38,7 +41,7 @@ from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
-from .scrub import scrub
+from .scrub import line_to_show, scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, TemplateDonors, iso_time, parse_name, roots_in_older_layout
 from .tuning import DEFAULT_TOTAL_SECONDS, DEFAULT_TRY_SECONDS, Limits
 from .turns import BACKGROUND, INTERIM_ANSWER, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
@@ -61,6 +64,14 @@ PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 SUCCESS = {"status": "success"}
 LISTEN_BACKLOG = 1024
+PATHS_WITHOUT_A_KEY = ("/", "/health")
+MANAGING_PATHS = ("/api/delete", "/api/pull", "/api/create", "/api/copy", "/api/rename", "/api/load-test",
+                  "/api/guess-test", "/api/tune", "/api/logs")
+KEY_NEEDED = "an API key is needed: send a valid one as Authorization: Bearer <key> or x-api-key"
+LAST_ANSWERS_SECONDS = 2
+MOST_LOG_FOLLOWERS = 8
+LOG_POLL_SECONDS = 0.5
+QUIET_LOG_SECONDS = 15
 
 
 class ApiError(Exception):
@@ -109,6 +120,27 @@ class EngineServer(ThreadingHTTPServer):
     request_queue_size = LISTEN_BACKLOG
 
 
+class OpenAnswers:
+    def __init__(self):
+        self.changed = threading.Condition()
+        self.count = 0
+
+    @contextmanager
+    def counted(self):
+        with self.changed:
+            self.count += 1
+        try:
+            yield
+        finally:
+            with self.changed:
+                self.count -= 1
+                self.changed.notify_all()
+
+    def wait_until_sent(self, seconds: float) -> None:
+        with self.changed:
+            self.changed.wait_for(lambda: self.count == 0, timeout=seconds)
+
+
 class Engine:
     def __init__(self, config: Config, pool: RunnerPool | None = None, store: ModelStore | None = None,
                  backend: Backend | None = None):
@@ -136,6 +168,10 @@ class Engine:
         self.internal_names = {parse_name(name).display for name in config.internal_models}
         self.remotes = remote.Remotes(config.remote_models)
         self.warm = WarmKeeper(self.pool, self.store)
+        self.open_answers = OpenAnswers()
+        self.recent_log = RecentLog()
+        self.keys = KeyRing(config.keys)
+        self.log_followers = threading.BoundedSemaphore(MOST_LOG_FOLLOWERS)
 
     @cached_property
     def hardware(self) -> FittedHardware:
@@ -322,7 +358,12 @@ class Engine:
                     "main_model": list(filter(None, [self.config.main_model]))}
         drafts = [f"speculative.{model}.draft: {values.get('draft')}" for model, values in self.config.speculative.items()
                   if isinstance(values, dict) and names_model(values.get("draft"), old)]
-        return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] + drafts
+        beside = [f"model_settings.{model}.{LOADS_WITH}: {listed}" for model, values in self.config.model_settings.items()
+                  for listed in values.get(LOADS_WITH, []) if names_model(listed, old)]
+        allowed = [f"api_keys.{key.name}.models: {listed}" for key in self.config.keys for listed in key.models
+                   if names_model(listed, old)]
+        return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] \
+            + drafts + beside + allowed
 
     def is_internal_name(self, name: str) -> bool:
         return self.is_internal(self.resolved_name(name))
@@ -366,6 +407,15 @@ class Engine:
         except LoadError as error:
             raise ApiError(500, str(error)) from error
 
+    @staticmethod
+    def _answered(work, runner: Runner, load_seconds: float):
+        try:
+            return work(runner, load_seconds)
+        except Exception as error:
+            if runner.cancelled:
+                raise ApiError(503, f"{runner.name} was unloaded before this answer was done, so the answer was cancelled") from error
+            raise
+
     @contextmanager
     def turn_held(self, turn: Turn | None, name: str):
         if turn is None:
@@ -400,7 +450,7 @@ class Engine:
                 try:
                     if turn is not None:
                         self.turns.start(turn)
-                    return work(runner, load_seconds)
+                    return self._answered(work, runner, load_seconds)
                 except RunnerGone:
                     dropped = self.pool.drop_if_dead(runner)
                     if not dropped or attempt == ATTEMPTS_WHEN_A_RUNNER_DIES:
@@ -600,8 +650,14 @@ def make_handler(engine: Engine):
         server_version = f"arty-engine/{VERSION}"
         engine = None
 
-        def log_message(self, format, *args):
-            log.debug("%s", format % args)
+        def _path_without_query(self) -> str:
+            return getattr(self, "path", "").partition("?")[0]
+
+        def log_request(self, code="-", size="-"):
+            log.debug("%s %s: %d", self.command, self._path_without_query(), code)
+
+        def log_error(self, format, *args):
+            log.debug("a request could not be read or was not finished in time")
 
         def _send_json(self, status: int, payload: dict, retry_after: int | None = None) -> None:
             data = json.dumps(payload).encode()
@@ -672,6 +728,10 @@ def make_handler(engine: Engine):
             return body
 
         def _dispatch(self, routes: dict) -> None:
+            with engine.open_answers.counted():
+                self._answer(routes)
+
+        def _answer(self, routes: dict) -> None:
             self._streaming = False
             self._events = False
             self.close_connection = True
@@ -680,13 +740,16 @@ def make_handler(engine: Engine):
             try:
                 refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
                 if refusal:
-                    log.warning("refused %s %s: %s", self.command, path, refusal)
+                    log.warning("refused %s %s (allowed_hosts, allowed_origins): %s", self.command, path, NotForTheApi(refusal))
                     raise ApiError(403, refusal)
-                if handler is None:
-                    raise ApiError(404, f"no route {self.command} {path}")
-                handler()
+                with self._key_in_use(path):
+                    if handler is None:
+                        raise ApiError(404, f"no route {self.command} {path}")
+                    handler()
             except ApiError as error:
                 self._fail(error.status, error.message, error.retry_after)
+            except KeyLimitReached as error:
+                self._fail(429, str(error))
             except translate.RequestError as error:
                 self._fail(400, str(error))
             except (RelayError, recipes.RecipeError) as error:
@@ -704,6 +767,19 @@ def make_handler(engine: Engine):
                 log.exception("%s %s failed", self.command, path)
                 self._fail(500, f"engine error: {error}")
 
+        def _key_in_use(self, path: str):
+            self.key = None
+            if not engine.keys.keys or path in PATHS_WITHOUT_A_KEY:
+                return nullcontext()
+            key = engine.keys.find(presented_key(self.headers))
+            if key is None:
+                log.warning("refused %s %s from %s: no valid API key", self.command, path, self.client_address[0])
+                raise ApiError(401, KEY_NEEDED)
+            if not key.manage and (path in MANAGING_PATHS or path.startswith(BLOBS_PREFIX)):
+                raise ApiError(403, f"the key {key.name} may not do {path}; that needs a key with manage")
+            self.key = key
+            return engine.keys.in_use(key)
+
         def _fail(self, status: int, message: str, retry_after: int | None = None) -> None:
             if self._streaming:
                 try:
@@ -719,29 +795,35 @@ def make_handler(engine: Engine):
                 self._send_json(status, openai_error(status, message) if self._wants_openai_errors() else {"error": message},
                                 retry_after)
             except (BrokenPipeError, ConnectionResetError):
-                log.info("client went away before the %d answer to %s %s", status, self.command, self.path)
+                log.info("client went away before the %d answer to %s %s", status, self.command, self._path_without_query())
 
         def do_GET(self):
             self._dispatch({"/": self.root, "/api/tags": self.tags, "/api/ps": self.ps, "/api/version": self.version,
                             "/api/workers": self.workers, "/api/status": self.status, "/api/gpu-layout": self.gpu_layout,
-                            "/v1/models": self.v1_models,
+                            "/api/logs": self.logs, "/v1/models": self.v1_models,
                             "/v1/models/": self.v1_model, "/props": self.props, "/slots": self.slots, "/metrics": self.metrics,
                             "/lora-adapters": self.lora_adapters, "/health": self.health})
 
         def do_HEAD(self):
             self.close_connection = True
-            path = urlsplit(self.path).path
-            refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
-            if refusal:
-                log.warning("refused HEAD %s: %s", path, refusal)
-                status = 403
-            else:
-                found = not path.startswith(BLOBS_PREFIX) or recipes.has_blob(engine.store, path[len(BLOBS_PREFIX):])
-                status = 200 if found else 404
-            self.send_response(status)
+            self.send_response(self._head_status(urlsplit(self.path).path))
             self.send_header("Connection", "close")
             self.send_header("Content-Length", "0")
             self.end_headers()
+
+        def _head_status(self, path: str) -> int:
+            refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
+            if refusal:
+                log.warning("refused HEAD %s (allowed_hosts, allowed_origins): %s", path, NotForTheApi(refusal))
+                return 403
+            try:
+                with self._key_in_use(path):
+                    found = not path.startswith(BLOBS_PREFIX) or recipes.has_blob(engine.store, path[len(BLOBS_PREFIX):])
+                    return 200 if found else 404
+            except ApiError as error:
+                return error.status
+            except KeyLimitReached:
+                return 429
 
         def do_POST(self):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,
@@ -795,14 +877,74 @@ def make_handler(engine: Engine):
                                   "queue": engine.turns.status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe(),
-                                  "tuning": engine.pool.tuning.describe()})
+                                  "tuning": engine.pool.tuning.describe(), **self._cards_asked_for()})
 
         def gpu_layout(self):
             self._send_json(200, layout.suggest(engine))
 
+        def _cards_asked_for(self) -> dict:
+            if not self._query_switch("gpu"):
+                return {}
+            return {"gpus": [{"index": index, **card.describe()} for index, card in enumerate(engine.pool.card_metrics())]}
+
+        def _refuse_to_show_logs(self) -> str:
+            if self.key:
+                return ""
+            if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
+                return "logs can hold private details, so only a request from the engine's own machine that no proxy passed on gets them"
+            if hostname_of(self.headers.get("Host") or "") not in LOCAL_HOSTNAMES:
+                return "logs can hold private details, so they are only shown under a localhost address"
+            return ""
+
+        def logs(self):
+            refusal = self._refuse_to_show_logs()
+            if refusal:
+                raise ApiError(403, refusal)
+            name = self._query().get("model")
+            count = lines_asked(self._query().get("lines"))
+            follow = self._query_switch("follow")
+            if name:
+                model = engine.model(name)
+                if remote.is_remote(model):
+                    raise ApiError(400, f"{model.name} runs on a remote server, so there is no log of it here")
+                name, reader = model.name, engine.pool.log_reader(model.name)
+            else:
+                reader = RecentLogReader(engine.recent_log)
+            if not follow:
+                self._send_json(200, {"model": name, "lines": self._safe_lines(reader.last(count, with_unfinished=True))})
+                return
+            if not engine.log_followers.acquire(blocking=False):
+                raise ApiError(429, f"{MOST_LOG_FOLLOWERS} requests are following logs already; close one first")
+            try:
+                self._follow_log(reader, count)
+            finally:
+                engine.log_followers.release()
+
+        def _safe_lines(self, lines: list[str]) -> list[str]:
+            keys = engine.pool.runner_keys() if lines else set()
+            return [line_to_show(line, keys) for line in lines]
+
+        def _follow_log(self, reader, count: int) -> None:
+            self._start_stream()
+            lines = reader.last(count, with_unfinished=False)
+            quiet_since = time.monotonic()
+            while True:
+                for line in self._safe_lines(lines):
+                    self._stream_line({"line": line})
+                if lines:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= QUIET_LOG_SECONDS:
+                    self._write_chunk(b"\n")
+                    quiet_since = time.monotonic()
+                if engine.pool.closing:
+                    break
+                time.sleep(LOG_POLL_SECONDS)
+                lines = reader.fresh()
+            self._end_stream()
+
         def show(self):
             request = self._body()
-            model = engine.model(request.get("model") or request.get("name"))
+            model = self._model(request.get("model") or request.get("name"))
             if remote.is_remote(model):
                 self._send_json(200, model.show())
                 return
@@ -987,6 +1129,7 @@ def make_handler(engine: Engine):
                                       "done": True})
                 return True
             if keep_alive == 0:
+                self._refuse_without_manage(f"unload {model.name}")
                 engine.pool.unload(model.name)
                 self._send_json(200, {"model": model.name, "created_at": translate.now_iso(), **reply, "done_reason": "unload", "done": True})
                 return True
@@ -999,7 +1142,7 @@ def make_handler(engine: Engine):
         def chat(self):
             request = self._body()
             marked = marked_messages(request)
-            model = engine.model(request.get("model"))
+            model = self._model(request.get("model"))
             keep_alive = engine.keep_alive(request, model)
             if request.get("_debug_render_only"):
                 self._render_only(request, model, keep_alive)
@@ -1036,7 +1179,7 @@ def make_handler(engine: Engine):
 
         def generate(self):
             request = self._body()
-            model = engine.model(request.get("model"))
+            model = self._model(request.get("model"))
             keep_alive = engine.keep_alive(request, model)
             if not request.get("prompt") and self._load_or_unload_checked(request, model, keep_alive, generate=True):
                 return
@@ -1176,6 +1319,7 @@ def make_handler(engine: Engine):
 
         def _embed_vectors(self, request: dict, inputs: list[str]):
             model = engine.runnable_model(request.get("model"))
+            self._refuse_other_models(model)
             if not model.is_embedding:
                 raise ApiError(400, f'"{model.name}" does not support embeddings')
             engine.refuse_unserved_embedding(model)
@@ -1308,6 +1452,14 @@ def prefix_route(routes: dict, path: str):
     return routes[max(prefixes, key=len)] if prefixes else None
 
 
+def lines_asked(value: str | None) -> int:
+    if value is None:
+        return DEFAULT_LINES
+    if not value.isdecimal() or len(value) > len(str(MOST_LINES)) or int(value) > MOST_LINES:
+        raise ApiError(400, f"lines must be a whole number from 0 to {MOST_LINES}")
+    return int(value)
+
+
 def refuse_remote(model, reason: str) -> None:
     if remote.is_remote(model):
         raise ApiError(501, f"{model.name}: {reason}")
@@ -1392,6 +1544,7 @@ def check_config(path: str | None) -> int:
 def serve(config: Config, settings_file: str = "") -> None:
     backend = resolve_backend(config)
     engine = Engine(config, backend=backend)
+    log.addHandler(engine.recent_log)
     engine.pool.prompts.settings_file = settings_file
     engine.pool.start_reaper()
     engine.warm.start()
@@ -1410,7 +1563,19 @@ def serve(config: Config, settings_file: str = "") -> None:
         server.serve_forever()
     finally:
         log.info("arty-engine stopping; unloading %d models", len(engine.pool.loaded()))
+        stop(engine, server)
+
+
+def stop(engine: Engine, server: ThreadingHTTPServer) -> None:
+    seconds = engine.config.drain_seconds
+    try:
+        if seconds:
+            server.server_close()
+            engine.pool.drain(seconds)
+    finally:
         engine.pool.shutdown()
+    if seconds:
+        engine.open_answers.wait_until_sent(LAST_ANSWERS_SECONDS)
 
 
 def warn_when_no_models(store: ModelStore, config: Config) -> None:
@@ -1430,7 +1595,8 @@ def exit_on_terminate(*_) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
-                                            "arty-engine formats --help, arty-engine tune --help, arty-engine gpu-layout --help")
+                                            "arty-engine formats --help, arty-engine tune --help, arty-engine gpu-layout --help, "
+                                            "arty-engine key --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")
@@ -1438,7 +1604,7 @@ def main(argv=None) -> None:
                         help="read the settings, short names and saved model names the way a start does, say if they are good, "
                              "and exit (0 good, 1 not) without starting anything")
     arguments = parser.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if arguments.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    logging.basicConfig(level=logging.DEBUG if arguments.verbose else logging.INFO, format=LOG_FORMAT,
                         stream=sys.stdout)
     if arguments.check_config:
         raise SystemExit(check_config(arguments.config))

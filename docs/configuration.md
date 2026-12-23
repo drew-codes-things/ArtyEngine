@@ -31,6 +31,8 @@
 | `main_model` | empty | A model the engine keeps loaded ([below](#the-main-model-and-idle-models)); empty for none |
 | `prompt_disk_mb` | `2048` | The most disk all saved fixed prompts together may take ([below](#the-fixed-prompt-on-disk)); `0` turns saving off for every model |
 | `capability_records` | `false` | `true` shows what each model can do in the model lists and the status, and refuses requests a model cannot serve ([how](api.md#what-a-model-can-do)) |
+| `drain_seconds` | `0` | How long a request that is being answered may still take once its model is unloaded or the engine is stopped ([below](#unloading-while-a-model-is-answering)); `0` sets no limit on an unload and does not wait at all when the engine stops |
+| `api_keys` | `{}` | Named keys that requests must carry, stored as hashes, each with its own limits ([below](#api-keys)); empty for no keys |
 | `trainer_url` | empty | A controller that gets `/busy` and `/done` around GPU requests; empty for none |
 | `pull_rate_bytes` | `4000000` | Download cap for pulls in bytes per second; `0` for no cap |
 | `pull_keep_free_mb` | `2048` | A pull is refused (507) before it downloads anything when it would leave less than this free on the store's disk |
@@ -43,7 +45,7 @@
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
-| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, [which card to use](#choosing-a-card-for-each-model), and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, `guess_ahead` ([guessing ahead](#guessing-ahead)), rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
+| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, [which card to use](#choosing-a-card-for-each-model), and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `loads_with` ([which models share](#which-models-may-be-loaded-together)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, `guess_ahead` ([guessing ahead](#guessing-ahead)), rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
 | `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
@@ -196,6 +198,60 @@ With `main_model` set, that model is kept warm:
 The trainer controller (`trainer_url`) is not told about a warm load, so it never interrupts training; the load only
 happens when the card has the memory free. A model set to `rpc: always` is not kept warm. `/api/status` shows the state
 under `main_model` (`loaded`, `waiting` with the reason, or `asleep`).
+
+## API keys
+
+Without `api_keys` the engine asks for no key. With at least one, every request needs a valid one, also from the engine's
+own machine; only `/` and `/health` stay open.
+
+```
+$ python3 -m arty_engine key laptop
+key (shown this once): arty-key-...
+add to api_keys in the engine config and restart the engine: {"laptop": {"hash": "sha256:..."}}
+```
+
+The config holds the hash only, and an entry with the key itself stops the engine at start. A client sends the key as
+`Authorization: Bearer <key>` or `x-api-key: <key>`. Each entry may also have:
+
+| Setting | What it does |
+|---|---|
+| `requests_per_minute` | Requests of any kind the key may start within 60 seconds |
+| `max_concurrent` | Requests of the key that may run at the same time |
+| `models` | The only models the key may use, by any name they answer to. The lists still show the others |
+| `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test, a guess test or a tuning, read the logs, unload a model by an empty prompt with `keep_alive: 0` and set the scales of `/lora-adapters`; without it those answer 403. It reaches every model, so it can't be combined with `models` |
+
+A missing or wrong key answers 401, something the key may not do 403, and a limit that is reached 429. The counts start
+again when the engine does. `arty-engine rename` and `arty-engine formats` send the key in the environment variable
+`ARTY_ENGINE_KEY`; the scripts in `tools` and `bench` send none. The random key each model runtime gets is separate and
+works as before.
+
+## Unloading while a model is answering
+
+An unload (`keep_alive: 0` with an empty prompt, a delete, a rename) of a model that is answering waits for the answer,
+and the memory is freed after it. A new request for the model in the meantime keeps it loaded. With `drain_seconds` at
+its default of `0` the wait has no limit. With a number of seconds, requests still being answered after that long are
+cancelled first: the client gets a 503, or an error at the end of a stream that had begun, and the request is not
+asked again. A model that goes to sleep on its own is never cut short.
+
+When the engine is stopped (SIGTERM or Ctrl+C) it stops the runtimes at once. With `drain_seconds` it first closes its
+port, starts no new loads, and gives the answers in progress that long to finish; a second signal ends the wait. Keep it
+below the service's own stop limit (systemd's `TimeoutStopSec`, 90 s unless the unit says otherwise). Answers from remote
+models are not waited for.
+
+## Which models may be loaded together
+
+Any models may be loaded at the same time as long as they fit. `loads_with` in a model's `model_settings` narrows that: it
+lists the models it may be loaded beside, and an empty list means it is only ever loaded alone.
+
+```json
+{"model_settings": {"qwen3:14b": {"loads_with": ["nomic-embed-text"]}, "looker:9b": {"loads_with": []}}}
+```
+
+- Two models share only when neither one's list leaves the other out. A model without the setting allows every model.
+- The rule is checked before a load, on the card and on the processor. A loaded model that may not stay is unloaded
+  first; when it is answering, the load waits for it, up to 10 minutes, and then fails with the reason.
+- The main model is not kept warm beside a model it may not share with; it comes back once that one is gone.
+- A draft model is part of the model it drafts for, so it needs no entry.
 
 ## The fixed prompt on disk
 

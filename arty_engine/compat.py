@@ -56,6 +56,7 @@ PRIVATE_PROPS = ("build_info", "model_path")
 LONGEST_SLOT_FILE_NAME = 100
 SLOT_FILE_NAME = re.compile(rf"[A-Za-z0-9][A-Za-z0-9._-]{{0,{LONGEST_SLOT_FILE_NAME - 1}}}")
 MOST_SLOT_FILES = 64
+SWITCH_ON, SWITCH_OFF = ("true", "1"), ("false", "0")
 
 
 class RelayError(Exception):
@@ -381,9 +382,32 @@ def engine_samples(loaded: int, workers: list[dict]) -> list[str]:
 
 class CompatRoutes:
     engine = None
+    key = None
+
+    def _model(self, name):
+        model = self.engine.model(name)
+        self._refuse_other_models(model)
+        return model
+
+    def _refuse_other_models(self, model) -> None:
+        if self.key and self.key.models and not any(self._names(listed, model) for listed in self.key.models):
+            raise RelayError(403, f"the key {self.key.name} may not use {model.name}")
+
+    def _refuse_without_manage(self, action: str) -> None:
+        if self.key and not self.key.manage:
+            raise RelayError(403, f"the key {self.key.name} may not {action}; that needs a key with manage")
+
+    def _names(self, listed: str, model) -> bool:
+        return self.engine.resolved_name(listed) == model.name
 
     def _query(self) -> dict:
         return {key: values[-1] for key, values in parse_qs(urlsplit(self.path).query).items()}
+
+    def _query_switch(self, name: str) -> bool:
+        asked = self._query().get(name, SWITCH_OFF[0])
+        if asked not in SWITCH_ON + SWITCH_OFF:
+            raise RelayError(400, f"{name} must be true or false")
+        return asked in SWITCH_ON
 
     def _wants_openai_errors(self) -> bool:
         return urlsplit(self.path).path.startswith(OPENAI_PREFIX)
@@ -448,7 +472,7 @@ class CompatRoutes:
                 raise relay_cut(events, "")
 
     def _openai_model(self, request: dict):
-        model = self.engine.model(request.get("model"))
+        model = self._model(request.get("model"))
         return model, self.engine.keep_alive(request, model)
 
     def _with_local(self, model, request: dict, keep_alive, work, turn=None):
@@ -498,7 +522,7 @@ class CompatRoutes:
 
     def v1_model(self):
         name = unquote(urlsplit(self.path).path[len(f"{OPENAI_PREFIX}models/"):])
-        self._send_json(200, model_entry(self.engine.model(name)))
+        self._send_json(200, model_entry(self._model(name)))
 
     def v1_chat(self):
         request = self._body()
@@ -642,9 +666,10 @@ class CompatRoutes:
     def _named_model(self, request: dict | None = None):
         name = (request or {}).get("model") or self._query().get("model")
         if name:
-            return self.engine.model(name)
+            return self._model(name)
         loaded = self.engine.pool.loaded()
         if len(loaded) == 1:
+            self._refuse_other_models(loaded[0].plan.model)
             return loaded[0].plan.model
         raise RelayError(400, "name the model with ?model=<name> (it is needed when not exactly one model is loaded)")
 
@@ -691,6 +716,7 @@ class CompatRoutes:
         request = self._body()
         model = self._named_model(request)
         self._refuse_remote(model)
+        self._refuse_without_manage(f"change the adapters of {model.name}")
         adapters = request.get("adapters")
         if not isinstance(adapters, list):
             raise RelayError(400, "adapters must be a list of {id, scale} objects")

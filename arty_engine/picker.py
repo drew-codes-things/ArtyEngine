@@ -5,6 +5,7 @@ import urllib.error
 import urllib.request
 
 from .config import load_config
+from .keys import client_headers
 from .rename import error_text
 
 REQUEST_TIMEOUT_SECONDS = 120
@@ -12,7 +13,7 @@ REQUEST_TIMEOUT_SECONDS = 120
 
 def advised(base_url: str, body: dict) -> dict:
     request = urllib.request.Request(f"{base_url.rstrip('/')}/api/formats", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=client_headers(), method="POST")
     with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
         return json.loads(response.read())
 
