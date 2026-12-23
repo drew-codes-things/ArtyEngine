@@ -98,8 +98,9 @@ def advice_for(devices: list[Device], device: Device | None, backend, config, ca
     if backend.name == CUDA:
         too_old = too_old_for_cuda(backend.runner_binary, capabilities())
         if too_old:
-            return (f"{too_old}; list the Vulkan runtime build under runtimes.vulkan and set vulkan_for_old_cards to true to "
-                    "run on the card with Vulkan")
+            needs_auto = "" if config.gpu_backend == AUTO_BACKEND else f' and gpu_backend to "{AUTO_BACKEND}"'
+            return (f"{too_old}; list the Vulkan runtime build under runtimes.vulkan and set vulkan_for_old_cards to true"
+                    f"{needs_auto} to run on the card with Vulkan")
     if device is not None and device.kind == INTEGRATED:
         return f"models run on the integrated graphics with {backend.name}, which share the computer's memory"
     if backend.memory_backend != backend.name:

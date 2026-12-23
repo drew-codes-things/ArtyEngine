@@ -119,3 +119,9 @@ def test_the_total_memory_is_read_from_meminfo(tmp_path):
     assert gpu.host_memory_total_mb(meminfo) == 16000
     assert gpu.host_memory_available_mb(meminfo, tmp_path / "none", tmp_path / "none") == 8000
     assert gpu.host_memory_total_mb(tmp_path / "missing") is None
+
+
+@pytest.mark.parametrize("gpu_backend, says_auto", [("cuda", True), ("auto", False)])
+def test_the_advice_for_an_old_card_names_every_setting_that_is_missing(tmp_path, monkeypatch, gpu_backend, says_auto):
+    advice = old_nvidia(tmp_path, monkeypatch, gpu_backend=gpu_backend, vulkan_for_old_cards=False).hardware.advice
+    assert "set vulkan_for_old_cards to true" in advice and ('gpu_backend to "auto"' in advice) == says_auto
