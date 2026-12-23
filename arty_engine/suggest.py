@@ -22,7 +22,8 @@ MOST_BITS_JUDGED = FORMATS["Q8_0"].bits
 TYPICAL_SHAPE = KvShape(full_elements=81920, window_elements=0, window_cells=0)
 NOT_A_CHAT_MODEL_WORDS = frozenset({"embed", "embedding", "embeddings", "rerank", "reranker"})
 UNIT = {"b": BILLION, "m": MILLION}
-EXPERTS = re.compile(r"(?<![a-z0-9])(?:\d+x\d+(?:\.\d+)?b|\d+e)(?![a-z0-9])|moe(?![a-z])", re.I)
+EXPERTS = re.compile(r"(?<![a-z0-9])(?:\d+x\d+(?:\.\d+)?b|\d+e)(?![a-z0-9])"
+                     r"|(?:moe|experts|(?<=b[-_ ])\d+[-_ ]?expert)(?![a-z])", re.I)
 OWNER_PREFIX = re.compile(r"([a-z0-9.-]+)_(?=[a-z]{2}[^_]*$)")
 FAMILY_OWNER_PREFIX = "meta-"
 SAME_SIZE_MARGIN = 0.1

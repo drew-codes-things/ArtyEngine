@@ -280,6 +280,8 @@ def test_speed_decides_between_models_of_equal_quality():
 @pytest.mark.parametrize("name, repo", [
     ("scout", "Llama-4-Scout-17B-16E"), ("llama-4-scout-17b-16e", "Scout-17B"), ("eight", "Mixed-8x7B"),
     ("nine", "Mixed-8x22B-9B"), ("active", "Sparse-A3B"), ("worded", "SparseMoE-1B-7B"),
+    ("spelled", "Scout-17B-16-Experts"), ("counted", "Scout-17B-16-Expert"), ("mixture", "Mixture-of-Experts-7B"),
+    ("joined", "MixtureOfExperts-7B"),
 ])
 def test_experts_without_a_total_size_come_last_and_are_never_suggested(tmp_path, monkeypatch, catalogue, ask, name, repo):
     unsized = f"hf.co/acme/{repo}-GGUF:Q4_K_M"
@@ -293,7 +295,8 @@ def test_experts_without_a_total_size_come_last_and_are_never_suggested(tmp_path
     assert names_in(alone) == [name] and alone["suggested"] is None and "knows the size of" in alone["why"]
 
 
-@pytest.mark.parametrize("repo", ["Sparse-30B-A3B", "Sparse-30B-A3B-128E", "Dense-14B", "Small-E4B-8B"])
+@pytest.mark.parametrize("repo", ["Sparse-30B-A3B", "Sparse-30B-A3B-128E", "Dense-14B", "Small-E4B-8B", "Expert-Coder-7B", "Some-3-Expert-8B",
+                                  "Sparse-30B-A3B-Experts"])
 def test_a_name_that_gives_the_total_size_is_sized(tmp_path, monkeypatch, catalogue, ask, repo):
     answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue({"model": f"hf.co/acme/{repo}-GGUF:Q4_K_M"})))
     assert answer["suggested"]["size_unknown"] is False and answer["suggested"]["size_mb"] > 0
