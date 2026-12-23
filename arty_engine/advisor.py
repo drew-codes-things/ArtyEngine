@@ -146,9 +146,13 @@ def weights_of(offer: Offer, fewest_bits: float = 0.0) -> float:
     return offer.size_mb / max(offer.known.bits if offer.known else MOST_BITS_PER_WEIGHT, fewest_bits)
 
 
-def name_words(name: str) -> frozenset:
+def name_parts(name: str) -> list[str]:
     without_format = FORMAT_TOKEN.sub("", name.rsplit("/", 1)[-1].lower().removesuffix(".gguf"))
-    return frozenset(NAME_SEPARATORS.split(FULL_PRECISION_WORD.sub("", without_format))) - PACKAGING_WORDS
+    return [part for part in NAME_SEPARATORS.split(FULL_PRECISION_WORD.sub("", without_format)) if part not in PACKAGING_WORDS]
+
+
+def name_words(name: str) -> frozenset:
+    return frozenset(name_parts(name))
 
 
 def seeming_weights(offer: Offer, split_mb: dict) -> float:

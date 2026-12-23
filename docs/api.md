@@ -219,6 +219,8 @@ a restricted one also has `"restricted": true`, installed or not.
   available RAM besides the memory set aside for it.
 - Expected quality is the parameter count divided by one plus the quality cost of the quant ([above](#which-file-to-pull)),
   so a 1 or 2 bit file ranks far below a Q4 one. A lower quant is left out when a better one of the same model fits.
+  Two files are the same model when their names agree in all but owner, separators and quant; an installed file without a
+  recorded source goes by the name in the file, or else by its architecture and parameter count.
 - On a roomy machine the best expected quality comes first, and speed only decides between equals. On a weak one (the
   processor, an integrated chip, or a card with less than 4096 MiB usable) the fastest of the larger models comes first.
 - The fewer MiB a model reads for each token, the faster it is taken to be. A sparse model reads only the experts it uses,

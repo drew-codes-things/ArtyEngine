@@ -2,12 +2,13 @@ import re
 from dataclasses import dataclass, field
 
 from . import gpu
-from .advisor import asked_context, bench_rate, bench_report, context_cost, name_words
+from .advisor import asked_context, bench_rate, bench_report, context_cost, name_parts
 from .autoctx import VISION_BUFFER_MB, KvShape, gpu_usable_mb, usable_ram_mb
 from .backend import CPU
-from .formats import CARD, FITS, FORMATS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT, Format, ranked_loss
+from .formats import CARD, FITS, FORMAT_TOKEN, FORMATS, PARTLY, PROCESSOR, SAME_LOSS, TOO_BIG, UNKNOWN_FIT, Format, ranked_loss
 from .hardware import INTEGRATED
-from .naming import BILLION, MILLION, WORD, active_size_of, quant_of, quant_short, repo_name, size_of, text_of
+from .naming import (ACTIVE, BILLION, MILLION, ROLE_WORDS, SIZE, WORD, active_size_of, family_in, quant_of, quant_short,
+                     repo_name, size_of, text_of)
 from .pull import installed_source_of
 from .store import parse_name
 
@@ -20,6 +21,9 @@ TYPICAL_SHAPE = KvShape(full_elements=81920, window_elements=0, window_cells=0)
 NOT_A_CHAT_MODEL_WORDS = frozenset({"embed", "embedding", "embeddings", "rerank", "reranker"})
 UNIT = {"b": BILLION, "m": MILLION}
 EXPERTS = re.compile(r"(?<![a-z0-9])(?:\d+x\d+(?:\.\d+)?b|\d+e)(?![a-z0-9])|moe(?![a-z])", re.I)
+OWNER_PREFIX = re.compile(r"([a-z0-9.-]+)_(?=[a-z]{2}[^_]*$)")
+FAMILY_OWNER_PREFIX = "meta-"
+SAME_SIZE_MARGIN = 0.1
 SPEED_NOTE = "speed is ranked by how much of a model is read for each token, not measured"
 
 
@@ -29,6 +33,14 @@ class Room:
     usable_mb: int | None
     spill_mb: int = 0
     is_weak: bool = True
+
+
+@dataclass(frozen=True)
+class Identity:
+    base_name: str = ""
+    named_parameters: int = 0
+    active_size: str = ""
+    architecture: str = ""
 
 
 @dataclass(frozen=True)
@@ -47,7 +59,7 @@ class Candidate:
     speed: float | None = None
     naming: dict = field(default_factory=dict)
     loss: float = 0.0
-    model_words: frozenset = frozenset()
+    identity: Identity = Identity()
     size_unknown: bool = False
 
     @property
@@ -86,9 +98,24 @@ def refusal(candidate: Candidate, room: Room) -> str:
     return ""
 
 
+def sizes_agree(candidate: Candidate, other: Candidate) -> bool:
+    named, other_named = candidate.identity.named_parameters, other.identity.named_parameters
+    if named and other_named:
+        return named == other_named
+    smaller, larger = sorted((candidate.parameters, other.parameters))
+    return not smaller or larger - smaller <= SAME_SIZE_MARGIN * larger
+
+
+def is_same_model(candidate: Candidate, other: Candidate) -> bool:
+    own, others = candidate.identity, other.identity
+    architectures_differ = own.architecture and others.architecture and own.architecture != others.architecture
+    named_alike = bool(own.base_name) and (own.base_name, own.active_size) == (others.base_name, others.active_size)
+    return named_alike and not architectures_differ and sizes_agree(candidate, other)
+
+
 def better_quant_of(candidate: Candidate, candidates: list[Candidate], room: Room) -> Candidate | None:
-    better = [other for other in candidates if candidate.model_words and other.model_words == candidate.model_words
-              and other.loss < candidate.loss - SAME_LOSS and fit_of(other, room) == FITS]
+    better = [other for other in candidates if is_same_model(candidate, other) and other.loss < candidate.loss - SAME_LOSS
+              and fit_of(other, room) == FITS]
     return min(better, key=lambda other: other.loss, default=None)
 
 
@@ -175,8 +202,43 @@ def expert_share_read(info) -> float:
     return used / count if 0 < used <= count else 1.0
 
 
-def model_words(name: str, quant: str) -> frozenset:
-    return name_words(name.rpartition("/")[2].replace(":", "-")) - {"latest", quant_short(quant)}
+def parameters_named(size: str) -> int:
+    return int(float(size[:-1]) * UNIT[size[-1]]) if size else 0
+
+
+def without_owner(name: str) -> str:
+    found = OWNER_PREFIX.match(name)
+    if found:
+        prefix = found.group(1)
+        describes_the_model = SIZE.search(prefix) or family_in(prefix) or prefix in ROLE_WORDS
+        name = name if describes_the_model else name[found.end():]
+    return name.removeprefix(FAMILY_OWNER_PREFIX)
+
+
+def identity_of(name: str, quant: str, architecture: str = "") -> Identity:
+    model_name = name.rpartition("/")[2].lower().replace(":", "-").replace(" ", "-")
+    model_name = without_owner(FORMAT_TOKEN.sub("", model_name))
+    size, active = size_of("", [model_name], 0)
+    left_out = {"latest", quant_short(quant)}
+    parts = [part for part in name_parts(ACTIVE.sub("", SIZE.sub("", model_name))) if part not in left_out]
+    return Identity("".join(parts), parameters_named(size), active_size_of(active, [model_name]), architecture)
+
+
+def name_in_file(metadata: dict) -> str:
+    name, basename = text_of(metadata.get("general.name")), text_of(metadata.get("general.basename"))
+    if SIZE.search(name) or not basename:
+        return name
+    described = [basename, *(text_of(metadata.get(f"general.{key}")) for key in ("size_label", "finetune", "version"))]
+    return "-".join(part for part in described if part)
+
+
+def installed_identity(model, quant: str) -> Identity:
+    architecture = model.gguf.architecture.lower()
+    name = text_of(installed_source_of(model.manifest)) or name_in_file(model.gguf.metadata)
+    says_family_and_size = family_in(model.name) and SIZE.search(model.name)
+    if not name and says_family_and_size:
+        name = model.name
+    return identity_of(name or architecture, quant, architecture)
 
 
 def loss_in_file(info, quant: str, weights: int) -> float:
@@ -193,12 +255,11 @@ def installed_candidate(engine, model, asked: int | None, report: dict, kind: st
     weights, experts = model.model_path.stat().st_size, model.gguf.expert_bytes
     read = weights - experts + experts * expert_share_read(model.gguf)
     quant = quant_of([], model.gguf.metadata.get("general.file_type"))
-    source = text_of(installed_source_of(model.manifest)) or model.name
     return Candidate(name=model.name, parameters=model.gguf.parameter_count, weights_mb=weights // gpu.MIB,
                      read_mb=int(read) // gpu.MIB, beside_mb=beside, context=context, sparse=read < weights,
                      kept_on_card_mb=(weights - experts) // gpu.MIB, checks=code_checks(engine, report, model.name),
                      speed=bench_rate(engine, report, model.name, kind), naming=engine.naming_of(model),
-                     loss=loss_in_file(model.gguf, quant, weights), model_words=model_words(source, quant))
+                     loss=loss_in_file(model.gguf, quant, weights), identity=installed_identity(model, quant))
 
 
 def listed_candidate(engine, name: str, source: str, asked: int | None) -> Candidate | None:
@@ -214,15 +275,15 @@ def listed_candidate(engine, name: str, source: str, asked: int | None) -> Candi
     naming = {"restricted": True} if engine.is_listed_name_restricted(name, source) else {}
     if is_sparse and not (size and active_billions):
         return Candidate(name=name, parameters=0, weights_mb=0, read_mb=0, beside_mb=0, context=context, sparse=True,
-                         installed=False, naming=naming, loss=ranked_loss(known), model_words=model_words(source, quant),
+                         installed=False, naming=naming, loss=ranked_loss(known), identity=identity_of(source, quant),
                          size_unknown=True)
-    parameters = int(float(size[:-1]) * UNIT[size[-1]])
+    parameters = parameters_named(size)
     read_parameters = min(parameters, int(float(active_billions) * BILLION)) if active_billions else parameters
     read_mb = int(read_parameters * known.bits / 8) // gpu.MIB
     return Candidate(name=name, parameters=parameters, weights_mb=int(parameters * known.bits / 8) // gpu.MIB, read_mb=read_mb,
                      beside_mb=typical_cache_mb(engine, context), context=context, sparse=read_parameters < parameters,
                      kept_on_card_mb=read_mb, installed=False, estimated=True, naming=naming,
-                     loss=ranked_loss(known), model_words=model_words(source, quant))
+                     loss=ranked_loss(known), identity=identity_of(source, quant))
 
 
 def installed_candidates(engine, asked: int | None, report: dict, kind: str) -> tuple[list, list]:

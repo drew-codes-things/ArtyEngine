@@ -13,7 +13,7 @@ from arty_engine.autoctx import VISION_BUFFER_MB
 from arty_engine.gguf import GgufInfo
 from arty_engine.server import make_handler
 from arty_engine.store import Model
-from arty_engine.suggest import Candidate, Room, answer_for, fit_of, ranked
+from arty_engine.suggest import Candidate, Room, answer_for, fit_of, identity_of, ranked
 from engine_harness import error_of, http_json
 from fake_machines import big_desktop, engine_on, integrated_amd, old_nvidia, small_laptop
 from fake_store import EMBED, INLINE_VISION, QWEN3, add_model
@@ -351,3 +351,71 @@ def test_an_installed_model_whose_file_cannot_be_read_is_left_out(tmp_path, monk
     readable = installed("small", QWEN3, 1000, 3_000_000_000)
     answer = ask(with_installed(small_laptop(tmp_path, monkeypatch), unreadable, readable))
     assert names_in(answer) == ["small"] and why_left_out(answer)["broken"] == "its file could not be read (Input/output error)"
+
+
+def roomy_but_weak(tmp_path, monkeypatch, **settings):
+    engine = integrated_amd(tmp_path, monkeypatch, vram_budget_mb=64000, **settings)
+    engine.pool.ram = lambda: 60000
+    return engine
+
+
+LOW_QUANT = {**QWEN3, "general.file_type": 12}
+QWEN3_14B = 14_770_000_000
+
+
+@pytest.mark.parametrize("described_by", [
+    {}, {"general.name": "Qwen3 14B"}, {"general.name": "Qwen_Qwen3-14B"},
+    {"general.name": "export", "general.basename": "Qwen3", "general.size_label": "14B"},
+])
+def test_an_installed_file_of_another_name_gives_way_to_a_better_copy_of_its_model(tmp_path, monkeypatch, catalogue, ask, described_by):
+    engine = roomy_but_weak(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Qwen3-14B", "Q6_K")))
+    answer = ask(with_installed(engine, installed("mychat", {**LOW_QUANT, **described_by}, 7000, QWEN3_14B)))
+    assert answer["weak_machine"] and names_in(answer) == ["qwen3-14b-q6_k"]
+    assert "qwen3-14b-q6_k:latest is the same model" in why_left_out(answer)["mychat"]
+
+
+@pytest.mark.parametrize("metadata, parameters", [
+    ({**LOW_QUANT, "general.architecture": "llama"}, QWEN3_14B),
+    (LOW_QUANT, 8_190_000_000),
+    ({**LOW_QUANT, "general.name": "Qwen3 14B Tuned"}, QWEN3_14B),
+    ({**LOW_QUANT, "general.basename": "Qwen3", "general.size_label": "14B", "general.finetune": "Tuned"}, QWEN3_14B),
+])
+def test_an_installed_file_of_another_model_is_kept(tmp_path, monkeypatch, catalogue, ask, metadata, parameters):
+    engine = roomy_but_weak(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Qwen3-14B", "Q6_K")))
+    answer = ask(with_installed(engine, installed("mychat", metadata, 7000, parameters)))
+    assert set(names_in(answer)) == {"mychat", "qwen3-14b-q6_k"}
+
+
+def test_two_installed_files_of_one_name_but_another_architecture_are_both_kept(tmp_path, monkeypatch, ask):
+    low, high = {**LOW_QUANT, "general.name": "Model"}, {**QWEN3, "general.name": "Model", "general.architecture": "llama"}
+    engine = with_installed(roomy_but_weak(tmp_path, monkeypatch), installed("low", low, 7000, QWEN3_14B),
+                            installed("high", high, 9000, QWEN3_14B))
+    assert set(names_in(ask(engine))) == {"low", "high"}
+
+
+def test_the_source_of_an_installed_file_says_more_than_the_name_it_inherited(tmp_path, monkeypatch, catalogue, ask):
+    engine = roomy_but_weak(tmp_path, monkeypatch, short_names_file=catalogue(quants_of("Qwen3-14B", "Q6_K")))
+    tuned = installed("own", {**LOW_QUANT, "general.name": "Qwen3 14B"}, 7000, QWEN3_14B, source="hf.co/acme/Qwen3-14B-Tuned-GGUF:Q3_K_M")
+    assert set(names_in(ask(with_installed(engine, tuned)))) == {"own", "qwen3-14b-q6_k"}
+
+
+def test_listed_copies_from_different_owners_are_one_model(tmp_path, monkeypatch, catalogue, ask):
+    sources = {"low": "hf.co/acme/Qwen_Qwen3-14B-GGUF:Q4_0", "high": "hf.co/other/Qwen3-14B-GGUF:Q6_K"}
+    assert names_in(ask(roomy_but_weak(tmp_path, monkeypatch, short_names_file=catalogue(sources)))) == ["high"]
+
+
+@pytest.mark.parametrize("one, other", [
+    ("Qwen_Qwen3-14B-GGUF:Q4_0", "Qwen3-14B-GGUF:Q6_K"), ("qwen-3_14b:latest", "Qwen3-14B-UD-Q4_K_XL"),
+    ("acme-lab_Some-Model-1.5B-GGUF", "somemodel 1.5b"), ("meta-llama_Llama-3.1-8B", "Meta-Llama-3.1-8B-Q8_0-GGUF"),
+    ("Sparse-30B-A3B-Instruct", "Sparse-Instruct-30B-A3B"), ("Small-0.6B", "small-600m"),
+])
+def test_two_spellings_of_a_name_are_one_model(one, other):
+    assert identity_of(f"hf.co/acme/{one}", "") == identity_of(f"hf.co/other/{other}", "")
+
+
+@pytest.mark.parametrize("one, other", [
+    ("Qwen3-14B", "Qwen3-8B"), ("Qwen3-14B", "Qwen2.5-14B"), ("Qwen3-14B-Coder", "Qwen3-14B"), ("Qwen3_Coder-14B", "Coder-14B"),
+    ("Coder_Some-14B", "Some-14B"), ("Sparse-30B-A3B", "Sparse-30B"), ("Some-3-1B", "Some-31B"), ("Small-6B", "Small-6M"),
+])
+def test_different_models_keep_different_identities(one, other):
+    assert identity_of(f"hf.co/acme/{one}-GGUF:Q4_K_M", "Q4_K_M") != identity_of(f"hf.co/acme/{other}-GGUF:Q4_K_M", "Q4_K_M")
