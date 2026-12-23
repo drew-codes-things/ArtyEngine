@@ -26,6 +26,7 @@ from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
+from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, RecentLog, RecentLogReader
 from .model_settings import LOADS_WITH
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import derive_model_name, names_a_restricted_word
@@ -34,7 +35,7 @@ from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
-from .scrub import scrub
+from .scrub import hide_secrets, scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
 from .warm import WarmKeeper
 
@@ -55,6 +56,9 @@ PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 SUCCESS = {"status": "success"}
 LAST_ANSWERS_SECONDS = 2
+MOST_LOG_FOLLOWERS = 8
+LOG_POLL_SECONDS = 0.5
+QUIET_LOG_SECONDS = 15
 
 
 class ApiError(Exception):
@@ -142,6 +146,8 @@ class Engine:
         self.remotes = remote.Remotes(config.remote_models)
         self.warm = WarmKeeper(self.pool, self.store)
         self.open_answers = OpenAnswers()
+        self.recent_log = RecentLog()
+        self.log_followers = threading.BoundedSemaphore(MOST_LOG_FOLLOWERS)
 
     def report_leak_signs(self, model_name: str, splitter: translate.LeakSplitter | None) -> None:
         if splitter is None:
@@ -648,7 +654,7 @@ def make_handler(engine: Engine):
 
         def do_GET(self):
             self._dispatch({"/": self.root, "/api/tags": self.tags, "/api/ps": self.ps, "/api/version": self.version,
-                            "/api/workers": self.workers, "/api/status": self.status, "/v1/models": self.v1_models,
+                            "/api/workers": self.workers, "/api/status": self.status, "/api/logs": self.logs, "/v1/models": self.v1_models,
                             "/v1/models/": self.v1_model, "/props": self.props, "/slots": self.slots, "/metrics": self.metrics,
                             "/lora-adapters": self.lora_adapters, "/health": self.health})
 
@@ -719,6 +725,59 @@ def make_handler(engine: Engine):
             if not self._query_switch("gpu"):
                 return {}
             return {"gpus": [{"index": index, **card.describe()} for index, card in enumerate(engine.pool.card_metrics())]}
+
+        def _refuse_to_show_logs(self) -> str:
+            if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
+                return "logs can hold private details, so only a request from the engine's own machine that no proxy passed on gets them"
+            if hostname_of(self.headers.get("Host") or "") not in LOCAL_HOSTNAMES:
+                return "logs can hold private details, so they are only shown under a localhost address"
+            return ""
+
+        def logs(self):
+            refusal = self._refuse_to_show_logs()
+            if refusal:
+                raise ApiError(403, refusal)
+            name = self._query().get("model")
+            count = lines_asked(self._query().get("lines"))
+            follow = self._query_switch("follow")
+            if name:
+                model = engine.model(name)
+                if remote.is_remote(model):
+                    raise ApiError(400, f"{model.name} runs on a remote server, so there is no log of it here")
+                name, reader = model.name, engine.pool.log_reader(model.name)
+            else:
+                reader = RecentLogReader(engine.recent_log)
+            if not follow:
+                self._send_json(200, {"model": name, "lines": self._safe_lines(reader.last(count, with_unfinished=True))})
+                return
+            if not engine.log_followers.acquire(blocking=False):
+                raise ApiError(429, f"{MOST_LOG_FOLLOWERS} requests are following logs already; close one first")
+            try:
+                self._follow_log(reader, count)
+            finally:
+                engine.log_followers.release()
+
+        def _safe_lines(self, lines: list[str]) -> list[str]:
+            keys = engine.pool.runner_keys() if lines else set()
+            return [hide_secrets(scrub(line), keys) for line in lines]
+
+        def _follow_log(self, reader, count: int) -> None:
+            self._start_stream()
+            lines = reader.last(count, with_unfinished=False)
+            quiet_since = time.monotonic()
+            while True:
+                for line in self._safe_lines(lines):
+                    self._stream_line({"line": line})
+                if lines:
+                    quiet_since = time.monotonic()
+                elif time.monotonic() - quiet_since >= QUIET_LOG_SECONDS:
+                    self._write_chunk(b"\n")
+                    quiet_since = time.monotonic()
+                if engine.pool.closing:
+                    break
+                time.sleep(LOG_POLL_SECONDS)
+                lines = reader.fresh()
+            self._end_stream()
 
         def show(self):
             request = self._body()
@@ -1186,6 +1245,14 @@ def prefix_route(routes: dict, path: str):
     return routes[max(prefixes, key=len)] if prefixes else None
 
 
+def lines_asked(value: str | None) -> int:
+    if value is None:
+        return DEFAULT_LINES
+    if not value.isdecimal() or len(value) > len(str(MOST_LINES)) or int(value) > MOST_LINES:
+        raise ApiError(400, f"lines must be a whole number from 0 to {MOST_LINES}")
+    return int(value)
+
+
 def refuse_remote(model, reason: str) -> None:
     if remote.is_remote(model):
         raise ApiError(501, f"{model.name}: {reason}")
@@ -1270,6 +1337,7 @@ def check_config(path: str | None) -> int:
 def serve(config: Config, settings_file: str = "") -> None:
     backend = resolve_backend(config)
     engine = Engine(config, backend=backend)
+    log.addHandler(engine.recent_log)
     engine.pool.prompts.settings_file = settings_file
     engine.pool.start_reaper()
     engine.warm.start()
@@ -1328,7 +1396,7 @@ def main(argv=None) -> None:
                         help="read the settings, short names and saved model names the way a start does, say if they are good, "
                              "and exit (0 good, 1 not) without starting anything")
     arguments = parser.parse_args(argv)
-    logging.basicConfig(level=logging.DEBUG if arguments.verbose else logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    logging.basicConfig(level=logging.DEBUG if arguments.verbose else logging.INFO, format=LOG_FORMAT,
                         stream=sys.stdout)
     if arguments.check_config:
         raise SystemExit(check_config(arguments.config))

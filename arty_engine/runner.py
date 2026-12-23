@@ -28,6 +28,7 @@ from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime,
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
 from .loadmode import LoadChoice, LoadRecords
+from .logs import LogFileReader
 from .model_settings import (FAIL, IDLE_SETTING, LOADS_WITH, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, layout_arguments, layout_for,
                              run_arguments, run_settings)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
@@ -1281,6 +1282,13 @@ class RunnerPool:
 
     def _log_path(self, name: str) -> Path:
         return self.state_dir / "logs" / f"{safe_file_name(name)}.log"
+
+    def log_reader(self, name: str) -> LogFileReader:
+        return LogFileReader(self._log_path(name))
+
+    def runner_keys(self) -> set[str]:
+        with self.state:
+            return {runner.api_key for runner in [*self.runners.values(), *self.loading.values()] if runner.api_key}
 
     def _launch(self, plan: LaunchPlan, estimate: int, restores_prompt: bool = True) -> Runner:
         if self.closing:

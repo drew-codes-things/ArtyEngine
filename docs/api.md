@@ -18,6 +18,7 @@
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
 | `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), and `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk). `GET /api/status?gpu=true` adds `gpus` ([below](#gpu-readings)) |
+| `GET /api/logs` | The engine's own log or, with `?model=<name>`, one model's runtime log; `follow=true` keeps sending new lines ([below](#logs)). Only from the engine's own machine (403) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
 | `GET /v1/models`, `GET /v1/models/<name>` | The models, the OpenAI way |
 | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` | Passed to the model's runtime with the model's own parameters as defaults; streamed as server-sent events; remote models answer chats |
@@ -59,6 +60,20 @@ Every answer carries `Server: arty-engine/<version>`.
 `null`, and the list is empty on the `cpu` backend or when no card can be read. The cards are asked at that moment, with
 `nvidia-smi` or the amdgpu driver's own files, so without `gpu=true` the status is as quick as before. On an AMD
 card the utilization, temperature and power are untested; where the driver's files are missing only the memory is shown.
+
+## Logs
+
+`GET /api/logs` answers `{"model": null, "lines": [...]}` with the newest lines of the engine's own log since it started.
+`?model=<name>` gives the log of that model's runtime instead, which also holds earlier loads; it is empty for a model
+that was never loaded. `lines` is how many (200 unless given, 0 to 5000; a model's log is read back at most 1 MB).
+
+With `follow=true` the answer is a stream of `{"line": "..."}` objects, one per line: first the newest `lines`, then every new
+one as it is written, until the client closes it or the engine stops. An empty line is sent when nothing was written for 15 s.
+At most 8 requests follow at once (429).
+
+Keys, passwords, tokens and logins in links are replaced by `(hidden)`, which goes by how they are usually written, so a
+secret in an unusual form can still get through. A log can also hold file paths and other private details, so it is only served
+to a request from the engine's own machine, under a localhost address, that no proxy passed on.
 
 ## Marking the fixed prompt
 

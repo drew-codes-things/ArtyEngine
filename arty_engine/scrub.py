@@ -18,6 +18,15 @@ UPSTREAM_WORD = re.compile(rf"(?<!meta-)\b{LIBRARY_WORD}\b(?![\s._-]*\d)(?!{MODE
 ARCHITECTURE_VALUE = re.compile(r"(?:architecture|tokenizer\.\w+\.model)[\"']?(?:\s+str)?\s*[=:]\s*[\"']?$")
 ARCHITECTURE_CONTEXT_CHARS = 80
 LINK = re.compile(r"https?://[^\s)\]>\"']+")
+HIDDEN = "(hidden)"
+SECRET_NAMES = r"api[-_ ]?key|(?:access|auth|refresh)[-_ ]?token|secret(?:[-_ ]?key)?|password|passwd"
+NAMED_SECRET = re.compile(rf"((?:{SECRET_NAMES})[\"']?\s*[=:]\s*[\"']?|--(?:api-key|[a-z-]*token|password)\s+)[^\s\"',;&]+", re.IGNORECASE)
+TOKEN_VARIABLE = re.compile(r"(_TOKEN[\"']?\s*[=:]\s*[\"']?)[^\s\"',;&]+")
+AUTHORIZATION = re.compile(r"((?:authorization[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?)|\bbearer\s+(?=\S{8}))[^\s\"',;]+",
+                           re.IGNORECASE)
+KNOWN_KEY_SHAPE = re.compile(r"\b(?:hf_|sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}")
+LINK_LOGIN = re.compile(r"(://)[^/\s:@]+:[^/\s@]+(?=@)")
+LINK_SECRET = re.compile(r"([?&](?:token|key|sig|signature|policy|x-amz-[a-z-]+)=)[^&\s\"']+", re.IGNORECASE)
 
 
 def names_upstream_project(link: str) -> bool:
@@ -35,6 +44,14 @@ def scrub(text: str) -> str:
     text = UPSTREAM_VARIABLES.sub(lambda found: NEUTRAL_WORD.upper() + "_", text)
     text = UPSTREAM_PREFIXES.sub(lambda found: "lib" + NEUTRAL_WORD if found.group(0).startswith("lib") else NEUTRAL_WORD, text)
     return UPSTREAM_WORD.sub(neutral_unless_architecture, text)
+
+
+def hide_secrets(text: str, known: set[str] = frozenset()) -> str:
+    for secret in known:
+        text = text.replace(secret, HIDDEN)
+    for named in (AUTHORIZATION, NAMED_SECRET, TOKEN_VARIABLE, LINK_LOGIN, LINK_SECRET):
+        text = named.sub(lambda found: found.group(1) + HIDDEN, text)
+    return KNOWN_KEY_SHAPE.sub(HIDDEN, text)
 
 
 def scrub_strings(value):
