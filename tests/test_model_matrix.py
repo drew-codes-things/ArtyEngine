@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import model_matrix
+from arty_engine.scrub import CORE_WORD
 from engine_harness import RunningEngine
 from every_model_type import EXPECTED_RECORDS, PLAIN, PLAIN_TEMPLATE, TENSORS, add_every_type
 from fake_store import GO_TEMPLATE, INLINE_VISION, QWEN3, add_model
@@ -138,6 +139,13 @@ def test_a_request_passed_on_to_a_model_that_cannot_serve_it_is_a_failure(bench)
     assert outcome["result"] == "failed" and "cannot serve" in outcome["why"]
 
 
+def test_a_refusal_with_another_status_is_a_failure(bench):
+    bench.run({"/v1/chat/completions": {"error": "it fell over", "status": 500}}, only="sees:1")
+    client = model_matrix.EngineClient(bench.engines[0].url, "sees:1", 30)
+    outcome = model_matrix.run_check("pictures refused", model_matrix.check_pictures_refused, client)
+    assert outcome["result"] == "failed" and "refused with the wrong error" in outcome["why"]
+
+
 def outcomes_of(entry: dict) -> dict:
     return {check["check"]: check["result"] for check in entry["checks"]}
 
@@ -157,6 +165,11 @@ def test_what_the_files_leave_open_is_not_checked(bench):
     status, entries = bench.run(only="stored-only:1")
     assert status == 0, entries
     assert outcomes_of(entries["stored-only:1"]) == {"text": "passed", "tools": "not checked", "pictures refused": "passed"}
+
+
+def test_a_reason_is_scrubbed_and_then_cut():
+    why = model_matrix.result("text", "failed", f"https://example.com/{CORE_WORD}-org/" + "x" * 1000 + " " + "y" * 1000)["why"]
+    assert why.startswith("(link removed) y") and len(why) == 300
 
 
 @pytest.mark.parametrize("fields, config_fields", [

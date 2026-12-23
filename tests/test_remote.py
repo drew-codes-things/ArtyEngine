@@ -67,6 +67,18 @@ def test_remote_entries_say_they_are_remote_and_take_no_card_memory(engine):
     assert entry["capabilities"] == ["completion", "tools"]
 
 
+def test_a_remote_model_has_no_record_and_is_not_checked(tmp_path, upstream):
+    running = RunningEngine(tmp_path, {}, remote_models=remote_settings(upstream, tmp_path), capability_records=True)
+    try:
+        listed = {**{entry["name"]: entry for entry in http_json(f"{running.url}/api/tags")["models"]},
+                  **{entry["id"]: entry for entry in http_json(f"{running.url}/v1/models")["data"]}}
+        assert QWEN in listed and "capability_record" not in listed[QWEN]
+        assert "capability_record" in listed["qwen3:14b"]
+        assert chat(running, QWEN)["message"]["content"] == "remote says: hello"
+    finally:
+        running.close()
+
+
 def test_a_chat_goes_to_the_remote_server_with_its_key_and_its_own_model_name(engine, upstream):
     reply = chat(engine, QWEN, options={"num_ctx": 8192, "top_k": 20, "temperature": 0.5, "num_predict": 64})
     assert reply["message"]["content"] == "remote says: hello"

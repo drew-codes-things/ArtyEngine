@@ -67,6 +67,37 @@ def test_an_unreadable_projector_gives_no_vision(tmp_path):
     assert not capability_record(store, store.get("sees:1")).vision
 
 
+@pytest.mark.parametrize("flags, vision, speech", [
+    ({}, True, False),
+    ({"clip.has_vision_encoder": False}, False, False),
+    ({"clip.has_vision_encoder": 1}, True, False),
+    ({"clip.has_vision_encoder": 1, "clip.has_audio_encoder": True}, False, True),
+    ({"clip.has_gen_audio_encoder": True}, False, True),
+    ({"clip.has_audio_encoder": 1}, True, False),
+])
+def test_a_projector_is_judged_by_the_flags_it_states(tmp_path, flags, vision, speech):
+    root = tmp_path / "own"
+    add_model(root, "m", "1", PLAIN, TENSORS, projector={"general.architecture": "clip", **flags})
+    store = ModelStore([root])
+    record = capability_record(store, store.get("m:1"))
+    assert (record.vision, record.speech) == (vision, speech)
+
+
+def test_vision_weights_inside_the_model_file_count(tmp_path):
+    root = tmp_path / "own"
+    add_model(root, "m", "1", PLAIN, {**TENSORS, "v.blk.0.w": (10, 10)})
+    store = ModelStore([root])
+    assert capability_record(store, store.get("m:1")).vision
+
+
+def test_expert_tensors_make_a_mixture_when_the_file_gives_no_count(tmp_path):
+    root = tmp_path / "own"
+    add_model(root, "m", "1", PLAIN, TENSORS)
+    store = ModelStore([root])
+    write_gguf(store.get("m:1").model_path, PLAIN, {"blk.0.ffn_gate_exps.weight": (10, 10)}, {"blk.0.ffn_gate_exps.weight": 64})
+    assert capability_record(store, store.get("m:1")).type == "mixture-of-experts"
+
+
 @pytest.mark.parametrize("file_type, shown", [(39, "NVFP4"), (143, "PTQ1_0"), (1024 + 15, "Q4_K_M"), (999, "999"), ("MY_MIX", "MY_MIX"),
                                               (True, None)])
 def test_the_quantisation_is_named(tmp_path, file_type, shown):

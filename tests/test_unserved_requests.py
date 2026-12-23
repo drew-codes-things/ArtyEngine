@@ -161,6 +161,26 @@ def test_a_projector_that_does_not_say_what_it_handles_gets_sound(checking):
     http_json(f"{checking.url}/v1/chat/completions", {"model": "unlabelled:1", "messages": saying(SOUND)})
 
 
+def test_media_in_a_tool_output_counts(checking):
+    body = {"input": [{"type": "function_call_output", "call_id": "c1", "output": [{"type": "input_image", "image_url": "x"}]}]}
+    assert "plain:1 does not support images" in refusal(checking, "/v1/responses", "plain:1", body)
+    http_json(f"{checking.url}/v1/responses", {"model": "sees:1", **body})
+
+
+def test_pictures_and_sound_together_need_a_model_that_takes_both(checking):
+    body = {"messages": saying(SOUND, {"type": "image_url", "image_url": {"url": "x"}})}
+    assert "sees:1 does not support audio" in refusal(checking, "/v1/chat/completions", "sees:1", body)
+    assert "hears:1 does not support images" in refusal(checking, "/v1/chat/completions", "hears:1", body)
+    http_json(f"{checking.url}/v1/chat/completions", {"model": "sees-and-hears:1", **body})
+
+
+def test_media_of_an_unnamed_kind_needs_a_model_that_takes_either(checking):
+    path, body = PICTURE_REQUESTS[-1]
+    assert "plain:1 does not support images or audio" in refusal(checking, path, "plain:1", body)
+    for model in ("sees:1", "hears:1"):
+        http_json(f"{checking.url}{path}", {"model": model, **body})
+
+
 @pytest.mark.parametrize("model", ["embedder:1", "reranker:1", "speaker:1"])
 @pytest.mark.parametrize("path, body", CHAT_REQUESTS)
 def test_a_model_that_writes_no_text_is_never_asked_for_any(checking, model, path, body):
