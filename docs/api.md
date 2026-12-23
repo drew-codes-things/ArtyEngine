@@ -80,7 +80,9 @@ a model gets one that way.
 
 `tools/model_matrix.py` is the check to run before a release. It asks a running engine for a short answer of every kind
 each installed model can give, checks that pictures and tools it cannot take are refused, prints one line per model and
-exits 1 when any model fails. It works with `capability_records` on or off, and loads every model in turn:
+exits 1 when any model fails. It reads `capability_records` from the same settings file as the engine and works with it on or
+off. What the files leave open is marked `not checked`, and so is, with the setting off, what the engine then judges
+differently from the record, such as pictures to a model whose projector only handles sound. It loads every model in turn:
 
 ```bash
 python3 tools/model_matrix.py matrix.json --config /srv/ai/arty-engine/engine.json

@@ -23,6 +23,7 @@ REFUSED = 400
 PASSED, FAILED, NOT_CHECKED = "passed", "failed", "not checked"
 SHORT_ANSWER, THINKING_ANSWER = 512, 2048
 LONGEST_REASON = 300
+LEFT_OPEN = "the model's files do not settle it, or the engine goes without them because capability_records is off"
 THINK_TAGS = ("<think", "</think")
 PICTURE_SIDE = 64
 RED_PIXEL = b"\xff\x00\x00"
@@ -160,16 +161,23 @@ def check_chat_refused(client: EngineClient) -> None:
     check_refused(lambda: client.chat("hello"))
 
 
-def checks_for(model, record) -> list[tuple]:
+def ability_check(able: bool, passed_on: bool, when_able: tuple, when_refused: tuple) -> tuple:
+    if able != passed_on:
+        return when_able[0], None
+    return when_able if able else when_refused
+
+
+def checks_for(model, record, passed_on: list[str]) -> list[tuple]:
     if record.embedding:
         return [("embedding", check_embedding), ("chat refused", check_chat_refused)]
     if record.reranker:
         return [("reranker", check_reranker), ("chat refused", check_chat_refused)]
     if is_speech_model(model):
         return []
-    return [("text", check_text), ("tools", check_tools) if record.tools else ("tools refused", check_tools_refused),
-            ("vision", check_vision) if record.vision else ("pictures refused", check_pictures_refused),
-            *([("thinking", check_thinking)] if record.thinking else [])]
+    return [("text", check_text),
+            ability_check(record.tools, "tools" in passed_on, ("tools", check_tools), ("tools refused", check_tools_refused)),
+            ability_check(record.vision, "vision" in passed_on, ("vision", check_vision), ("pictures refused", check_pictures_refused)),
+            *([("thinking", check_thinking if "thinking" in passed_on else None)] if record.thinking else [])]
 
 
 def result(check: str, outcome: str, why: str = "", seconds: float = 0.0) -> dict:
@@ -177,6 +185,8 @@ def result(check: str, outcome: str, why: str = "", seconds: float = 0.0) -> dic
 
 
 def run_check(name: str, check, client: EngineClient) -> dict:
+    if check is None:
+        return result(name, NOT_CHECKED, LEFT_OPEN)
     started = time.monotonic()
     try:
         check(client)
@@ -193,7 +203,7 @@ def outcome_of(results: list[dict]) -> str:
     return PASSED if any(entry["result"] == PASSED for entry in results) else NOT_CHECKED
 
 
-def matrix_entry(store: ModelStore, name: str, base: str, timeout: float, donors: TemplateDonors) -> dict:
+def matrix_entry(store: ModelStore, name: str, base: str, timeout: float, donors: TemplateDonors, records_on: bool) -> dict:
     try:
         model = store.get(name)
         record = capability_record(store, model, donors)
@@ -201,7 +211,8 @@ def matrix_entry(store: ModelStore, name: str, base: str, timeout: float, donors
         return {"model": name, "outcome": FAILED, "checks": [result("read", FAILED, f"its files can't be read: {error}")]}
     if model.runnable:
         client = EngineClient(base, name, timeout)
-        results = [run_check(check_name, check, client) for check_name, check in checks_for(model, record)]
+        passed_on = record.chat_capabilities(model.capabilities) if records_on else model.capabilities
+        results = [run_check(check_name, check, client) for check_name, check in checks_for(model, record, passed_on)]
     else:
         results = [result("runnable", FAILED, model.unrunnable_reason)]
     if record.speech:
@@ -218,11 +229,12 @@ def summary_line(entry: dict) -> str:
     return f"{entry['outcome'].upper():<12} {entry['model']} [{', '.join(filter(None, facts))}] {'; '.join(problems)}".rstrip()
 
 
-def run_matrix(store: ModelStore, names: list[str], base: str, timeout: float = TIMEOUT_SECONDS, show=print) -> list[dict]:
+def run_matrix(store: ModelStore, names: list[str], base: str, timeout: float = TIMEOUT_SECONDS, show=print,
+               records_on: bool = False) -> list[dict]:
     donors = TemplateDonors(store)
     entries = []
     for name in names:
-        entries.append(matrix_entry(store, name, base, timeout, donors))
+        entries.append(matrix_entry(store, name, base, timeout, donors, records_on))
         show(summary_line(entries[-1]))
     return entries
 
@@ -242,7 +254,8 @@ def main(argv: list[str] | None = None) -> int:
     if not names:
         print("no installed models, so nothing was checked", file=sys.stderr)
         return 1
-    entries = run_matrix(store, names, (arguments.engine_url or f"http://{config.listen}").rstrip("/"), arguments.timeout)
+    entries = run_matrix(store, names, (arguments.engine_url or f"http://{config.listen}").rstrip("/"), arguments.timeout,
+                         records_on=config.capability_records)
     Path(arguments.output).write_text(json.dumps({"models": entries}, indent=1))
     counts = {outcome: sum(entry["outcome"] == outcome for entry in entries) for outcome in (PASSED, FAILED, NOT_CHECKED)}
     print(", ".join(f"{count} {outcome}" for outcome, count in counts.items()))

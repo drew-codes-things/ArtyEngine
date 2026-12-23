@@ -138,6 +138,27 @@ def test_a_request_passed_on_to_a_model_that_cannot_serve_it_is_a_failure(bench)
     assert outcome["result"] == "failed" and "cannot serve" in outcome["why"]
 
 
+def outcomes_of(entry: dict) -> dict:
+    return {check["check"]: check["result"] for check in entry["checks"]}
+
+
+def test_every_type_passes_with_the_setting_off(bench):
+    add_model(bench.tmp_path / "own", "two-templates", "1", {**PLAIN, "tokenizer.chat_template.tool_use": PLAIN_TEMPLATE}, TENSORS)
+    status, entries = bench.run(records=False)
+    assert status == 0, entries
+    assert outcomes_of(entries["hears:1"]) == {"text": "passed", "tools refused": "passed", "vision": "not checked", "speech": "not checked"}
+    assert outcomes_of(entries["two-templates:1"]) == {"text": "passed", "tools": "not checked", "pictures refused": "passed"}
+    assert outcomes_of(entries["plain:1"]) == {"text": "passed", "tools refused": "passed", "pictures refused": "passed"}
+
+
+def test_what_the_files_leave_open_is_not_checked(bench):
+    add_model(bench.tmp_path / "own", "stored-only", "1", {**QWEN3, "tokenizer.chat_template": ""}, TENSORS,
+              template=GO_TEMPLATE + "{{ .Prompt }}")
+    status, entries = bench.run(only="stored-only:1")
+    assert status == 0, entries
+    assert outcomes_of(entries["stored-only:1"]) == {"text": "passed", "tools": "not checked", "pictures refused": "passed"}
+
+
 def test_the_lent_templates_are_looked_up_once_for_all_models(bench, monkeypatch):
     own = bench.tmp_path / "own"
     for number in range(3):
