@@ -1,45 +1,92 @@
 # Running the AMD check on a rented container
 
 For a Linux container on a Windows machine (WSL2) that lends out its AMD card and is paid by the second. The check and
-its steps are described in [docs/amd-check.md](../docs/amd-check.md). **No such run has been done yet.**
+its steps are described in [docs/amd-check.md](../docs/amd-check.md). **No such run has been done yet.** Follow the list
+in order; `<...>` is yours to fill in.
 
-## Start
+## 1. Before you pay
 
-As root in the container, with your own repository address, branch and models filled in. `--branch` picks the branch to
-check; without it git takes the repository's default branch, which may not hold the work you want to test.
+- The offer's image: x86-64, ROCm 7.1 or newer with `rocminfo`, Python 3.10 or newer. The check stops before any download
+  when `/opt/rocm/.info/version` (or `$ROCM_PATH`) names an older ROCm. `/dev/kfd`, `/dev/dri`, `lspci` and Vulkan are not
+  needed.
+- The offer's disk: 17 GB free for the run below, with AMD's packages at an assumed 3 GB to download
+  ([sizes](#packages-sizes-and-minutes)). Add the size of a `--big-model`.
+- The offer's network speed: at 100 Mbit/s the downloads take many paid minutes.
+- Choose the three models and write out the commands of steps 2 and 3 with them.
+- Make sure the machine can get the branch. If it isn't on the main branch yet, `--branch <branch>` in step 2 picks it, and
+  it must be pushed to the repository you clone from. Without a public branch, pack it on your own machine:
+
+  ```bash
+  git bundle create arty-engine.bundle <branch>
+  ```
+
+## 2. The first minute
+
+Start the rental and log in as root. If you packed a bundle, send it from your own machine first:
 
 ```bash
-apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git procps python3 python3-venv && git clone --branch <branch> <your copy of the ArtyEngine repository> arty-engine && cd arty-engine
+scp -P <port> arty-engine.bundle root@<machine>:
 ```
+
+Install the system packages and clone. With a bundle, write `arty-engine.bundle` in place of the repository address:
+
+```bash
+apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git procps python3 python3-venv
+git clone --branch <branch> <your copy of the ArtyEngine repository> arty-engine && cd arty-engine
+```
+
+Look at the disk and the card. When the second line shows nothing, try `/opt/rocm/bin/rocminfo | grep gfx`; when that shows
+nothing either, neither the engine nor the check can use the card, so go to step 6:
+
+```bash
+df -h . /tmp
+rocminfo | grep gfx
+```
+
+Then let the check look, which downloads no runtime, package or model:
 
 ```bash
 export AMD_CHECK_CHAT_MODEL=hf.co/<owner>/<repo>:<quant> AMD_CHECK_EMBED_MODEL=hf.co/<owner>/<repo>:<quant> AMD_CHECK_VISION_MODEL=hf.co/<owner>/<repo>:<quant>
+tools/amd-check.sh --stop-after detect --downloads ../amd-downloads
+```
+
+Go on when it says `PASS detect` and `INFO space`. On `NO USABLE AMD CARD HERE` or `FAIL space` go to step 6 and take another
+machine. If `rocminfo` works in the provider's own terminal but not over SSH, the shell may lack `LD_LIBRARY_PATH`, `PATH`,
+`PYTHONPATH` or `HSA_ENABLE_DXG_DETECTION`: compare `env` with `tr '\0' '\n' < /proc/1/environ` and export what is missing.
+Otherwise leave them as the machine sets them.
+
+## 3. The run, detached
+
+In the same shell:
+
+```bash
 nohup setsid tools/amd-check.sh --max-minutes 30 --speed --json amd-check-report.json --downloads ../amd-downloads >>amd-check.log 2>&1 </dev/null & sleep 1; tail -f amd-check.log
 ```
 
-The first lines say within a minute whether there is a usable AMD card, and then about how much will be downloaded. On a
-wrong machine the check stops there with `NO USABLE AMD CARD HERE`, before anything is downloaded.
+It runs on when the SSH session drops, and Ctrl+C ends only the `tail`. Without a network it says `FAIL network` and stops
+within seconds.
 
-The check runs on when the SSH session drops, and Ctrl+C ends only the `tail`. Log in again, `cd arty-engine` and run
-`tail -f amd-check.log`. To stop the check itself use `kill -- -<number>` with the number from the line
-`running as process`. The report files are replaced after every step, so they are always worth copying; their `result:`
-line says when the check is still running.
+## 4. Looking at its progress
 
-When the check was ended early, run the two lines again: `--downloads` keeps the runtime, AMD's packages and the models
-in that folder, so the second start goes on with what is there. AMD's packages are then on the disk twice while the
-check runs. A second start while the first still runs is refused.
+- Log in again, `cd arty-engine` and run `tail -f amd-check.log`. It is over when the line `report:` appears.
+- `cat amd-check-report.txt` works at any time: both report files are replaced after every step, and the `result:` line says
+  when the check is still running.
+- To stop it, use `kill -- -<number>` with the number from the line `running as process`.
+- When it ended early, export the models again and repeat step 3: `--downloads` keeps the runtime, AMD's packages and the
+  models, so the second start goes on with what is there. A second start while the first still runs is refused.
 
-Copy `amd-check-report.txt` and `amd-check-report.json` off the machine before you give it back. The check does not end
-the rental.
+## 5. Copying both reports off
 
-## Before you start it
+From your own machine, and look at them there before going on:
 
-- The image needs ROCm 7.1 or newer with `rocminfo`, on x86-64, with Python 3.10 or newer. The check reads the version
-  from `/opt/rocm/.info/version` (or `$ROCM_PATH`) and stops before any download when it is older.
-- `rocminfo | grep gfx` (or `/opt/rocm/bin/rocminfo | grep gfx`) must show the card. When it shows nothing, neither the engine nor the check can use the card.
-- Leave `LD_LIBRARY_PATH`, `PATH`, `PYTHONPATH` and `HSA_ENABLE_DXG_DETECTION` as the machine sets them. A shell opened
-  over SSH may lack them: compare `env` with `tr '\0' '\n' < /proc/1/environ` and export what is missing.
-- `/dev/kfd`, `/dev/dri`, `lspci` and Vulkan are not needed.
+```bash
+scp -P <port> "root@<machine>:arty-engine/amd-check-report.*" .
+```
+
+## 6. Ending the rental
+
+**End the rental in the provider's own page and check there that it is gone. The check does not do it, and the machine costs
+money until you do.**
 
 ## Packages, sizes and minutes
 
@@ -47,7 +94,7 @@ the rental.
 |---|---|---|
 | System packages: `ca-certificates curl git procps python3 python3-venv` | small | small |
 | Model runtime, ROCm build | 0.26 GB | 1.5 GB with the archive kept beside it |
-| AMD's ROCm 10.0.0 packages for the card's gfx target | several GB, not measured | more than the download, not measured |
+| AMD's ROCm 10.0.0 packages for the card's gfx target | several GB, not measured; the check assumes 3 GB | not measured; the check assumes four times the download: kept, temporary and installed |
 | The three models | 2.83 GB with the models the check was sized for | the same |
 | `--big-model` | the size of that model | the same |
 
@@ -63,11 +110,13 @@ The minutes of the steps themselves are not measured either. What is fixed are t
 | `--tune` | 10 minutes |
 | `--big-model` | its download, one load and one answer |
 
-`--max-minutes 30` is a first guess for the line above; add 10 with `--tune` and the download time with `--big-model`. At
+`--max-minutes 30` is a first guess for the run in step 3; add 10 with `--tune` and the download time with `--big-model`. At
 the limit the check stops what it is doing, removes its temporary folder and writes the report, which can take half a
 minute more.
 
-`--stop-after detect` is the cheapest first try: it answers in under a minute whether the check can use the card, and
-downloads nothing. `--stop-after download` goes one step further and proves the libraries and the device list without any
+The check compares these sizes with the free space of every folder it writes to and stops before the first download when
+one has too little. If you know better what AMD's packages take, set `AMD_CHECK_ROCM_PACKAGES_MB` to their download size in MB.
+
+`--stop-after download` goes one step further than `detect` and proves the libraries and the device list without any
 model. It needs the runtime and, unless the machine's own ROCm libraries come first anyway, AMD's packages; with
 `--downloads` the full run after it uses them again.

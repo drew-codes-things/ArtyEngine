@@ -1166,7 +1166,17 @@ def test_the_rented_guide_starts_the_check_detached_and_keeps_its_downloads():
     start = next(line for line in guide.splitlines() if "--max-minutes 30" in line)
     for part in ("nohup setsid tools/amd-check.sh", "--downloads ../amd-downloads", ">>amd-check.log 2>&1 </dev/null &", "tail -f amd-check.log"):
         assert part in start
-    assert "git clone --branch <branch>" in guide and "`--stop-after detect` is the cheapest first try" in guide
+    assert "git clone --branch <branch>" in guide
+
+
+def test_the_rented_guide_is_one_list_from_before_paying_to_ending_the_rental():
+    guide = (REPO / "tools" / "amd-rented.md").read_text()
+    in_order = ("Before you pay", "ROCm 7.1 or newer", "git bundle create", "The first minute", "scp -P <port> arty-engine.bundle", "git clone --branch",
+                "\ndf -h ", "\nrocminfo | grep gfx", "\nexport AMD_CHECK_CHAT_MODEL=",
+                "\ntools/amd-check.sh --stop-after detect --downloads ../amd-downloads\n", "\nnohup setsid", "Looking at its progress",
+                "amd-check-report.*", "Ending the rental", "**End the rental")
+    places = [guide.index(part) for part in in_order]
+    assert places == sorted(places)
 
 
 def test_the_tuning_is_not_started_when_too_little_time_is_left(rig):
