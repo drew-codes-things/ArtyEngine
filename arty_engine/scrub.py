@@ -13,15 +13,19 @@ UPSTREAM_SPELLINGS = re.compile(rf"{LIBRARY_WORD}[._ -]?c{'p'}p|{LIBRARY_WORD}[-
                                 re.IGNORECASE)
 UPSTREAM_PREFIXES = re.compile(rf"\blib(?:{LIBRARY_WORD}|{CORE_WORD})(?=[_.\s-]|$)|\b(?:{LIBRARY_WORD}|{CORE_WORD})(?=_[A-Za-z])")
 UPSTREAM_VARIABLES = re.compile(rf"(?:{LIBRARY_WORD.upper()}|{CORE_WORD.upper()})_")
-MODEL_TAG_AHEAD = r":(?=[A-Za-z0-9])(?!\d+\b)|-[\w-]*:(?:\d+[A-Za-z]|latest\b)"
+LONGEST_NAME_REST = 80
+MODEL_TAG_AHEAD = rf":(?=[A-Za-z0-9])(?!\d+\b)|-[\w-]{{0,{LONGEST_NAME_REST}}}:(?:\d+[A-Za-z]|latest\b)"
 UPSTREAM_WORD = re.compile(rf"(?<!meta-)\b{LIBRARY_WORD}\b(?![\s._-]*\d)(?!{MODEL_TAG_AHEAD})")
 ARCHITECTURE_VALUE = re.compile(r"(?:architecture|tokenizer\.\w+\.model)[\"']?(?:\s+str)?\s*[=:]\s*[\"']?$")
 ARCHITECTURE_CONTEXT_CHARS = 80
 LINK = re.compile(r"https?://[^\s)\]>\"']+")
 HIDDEN = "(hidden)"
+MOST_LINE_CHARS = 2000
+CUT = " (cut)"
 ENGINE_KEY_PREFIX = "arty-key-"
 SECRET_NAMES = r"api[-_ ]?key|(?:access|auth|refresh)[-_ ]?token|secret(?:[-_ ]?key)?|password|passwd"
-NAMED_SECRET = re.compile(rf"((?:{SECRET_NAMES})[\"']?\s*[=:]\s*[\"']?|--(?:api-key|[a-z-]*token|password)\s+)[^\s\"',;&]+", re.IGNORECASE)
+NAMED_SECRET = re.compile(rf"((?:{SECRET_NAMES})[\"']?\s*[=:]\s*[\"']?)[^\s\"',;&]+", re.IGNORECASE)
+SECRET_OPTION = re.compile(r"((?<![\w-])--[\w-]+(?:(?<=-api-key)|(?<=token)|(?<=-password))\s+)[^\s\"',;&]+", re.IGNORECASE)
 TOKEN_VARIABLE = re.compile(r"(_TOKEN[\"']?\s*[=:]\s*[\"']?)[^\s\"',;&]+")
 AUTHORIZATION = re.compile(r"((?:authorization[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?)|\bbearer\s+(?=\S{8}))[^\s\"',;]+",
                            re.IGNORECASE)
@@ -50,9 +54,15 @@ def scrub(text: str) -> str:
 def hide_secrets(text: str, known: set[str] = frozenset()) -> str:
     for secret in known:
         text = text.replace(secret, HIDDEN)
-    for named in (AUTHORIZATION, NAMED_SECRET, TOKEN_VARIABLE, LINK_LOGIN, LINK_SECRET):
+    for named in (AUTHORIZATION, NAMED_SECRET, SECRET_OPTION, TOKEN_VARIABLE, LINK_LOGIN, LINK_SECRET):
         text = named.sub(lambda found: found.group(1) + HIDDEN, text)
     return KNOWN_KEY_SHAPE.sub(HIDDEN, text)
+
+
+def capped(line: str) -> str:
+    if len(line) <= MOST_LINE_CHARS:
+        return line
+    return line[:MOST_LINE_CHARS - len(CUT)].rpartition(" ")[0] + CUT
 
 
 def scrub_strings(value):

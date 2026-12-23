@@ -36,7 +36,7 @@ from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
-from .scrub import hide_secrets, scrub
+from .scrub import capped, hide_secrets, scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
 from .warm import WarmKeeper
 
@@ -787,7 +787,7 @@ def make_handler(engine: Engine):
 
         def _safe_lines(self, lines: list[str]) -> list[str]:
             keys = engine.pool.runner_keys() if lines else set()
-            return [hide_secrets(scrub(line), keys) for line in lines]
+            return [hide_secrets(scrub(capped(line)), keys) for line in lines]
 
         def _follow_log(self, reader, count: int) -> None:
             self._start_stream()

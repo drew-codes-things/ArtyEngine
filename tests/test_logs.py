@@ -9,11 +9,14 @@ import pytest
 
 from arty_engine import logs, server
 from arty_engine.logs import LogFileReader, RecentLog, RecentLogReader
-from arty_engine.scrub import hide_secrets
+from arty_engine.scrub import CUT, MOST_LINE_CHARS, capped, hide_secrets, scrub
 from engine_harness import RunningEngine, error_of, http_json
 
 MODEL = "qwen3:14b"
 WAIT_SECONDS = 20
+MEGABYTE = 1024 * 1024
+MOST_SCRUB_SECONDS = 10
+RUNTIME_WORD = "ll" + "ama"
 
 
 @pytest.fixture
@@ -177,3 +180,37 @@ def test_a_slow_reader_of_the_engine_log_gets_what_is_still_kept(monkeypatch):
     for number in range(5):
         recent.handle(logging.makeLogRecord({"msg": f"line {number}", "levelname": "INFO", "name": "x"}))
     assert [line[-1] for line in reader.fresh()] == ["2", "3", "4"] and reader.fresh() == []
+
+
+@pytest.mark.parametrize("piece", ["-", "--", "--a", "--token", "--token ", "-token", " --", "a-", "x-", "_", " ", "\t", "=", ":", "?", "&", "#", "/", "://",
+                                   "https://", "://a:", "://a@", "&x-amz-", "?token=", "token", "token ", "token:", "token\"", "\"", "'", "\\",
+                                   "authorization", "authorization:", "authorization: bearer ", "bearer ", "cookie", "x-a", "key ", "key=",
+                                   "secret", "password", "prompt", "a", "A1", "a.", "eyJ", "sk-", "ghp_", "-----BEGIN ", "PRIVATE KEY",
+                                   f"{RUNTIME_WORD}-", f"{RUNTIME_WORD} ", f"{RUNTIME_WORD}:", RUNTIME_WORD, f"lib{RUNTIME_WORD}"])
+def test_a_hostile_line_of_a_megabyte_is_scrubbed_in_linear_time(piece):
+    line = "/" + piece * (MEGABYTE // len(piece)) + "\n"
+    started = time.perf_counter()
+    hide_secrets(scrub(line))
+    assert time.perf_counter() - started < MOST_SCRUB_SECONDS
+
+
+def test_logs_with_hostile_paths_are_shown_quickly(tmp_path):
+    engine = RunningEngine(tmp_path, {})
+    server.log.addHandler(engine.engine.recent_log)
+    try:
+        for _ in range(3):
+            server.log.warning("refused GET /%s from 192.0.2.7: no valid API key", "-" * 30000)
+        started = time.perf_counter()
+        lines = http_json(f"{engine.url}/api/logs")["lines"]
+        assert time.perf_counter() - started < MOST_SCRUB_SECONDS
+        assert len(lines) == 3 and all(line.endswith("refused GET" + CUT) for line in lines)
+    finally:
+        server.log.removeHandler(engine.engine.recent_log)
+        engine.close()
+
+
+def test_a_long_line_is_cut_before_the_word_that_does_not_fit():
+    fits = "a" * MOST_LINE_CHARS
+    assert capped(fits) == fits and capped("b " + fits) == "b" + CUT
+    cut = capped("some words " * MOST_LINE_CHARS)
+    assert len(cut) <= MOST_LINE_CHARS and cut.endswith("words" + CUT) and capped(cut) == cut
