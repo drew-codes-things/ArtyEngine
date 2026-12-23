@@ -141,15 +141,15 @@ class FakeProcess:
 
 
 class FakeLauncher:
-    def __init__(self, replies: dict | None = None, fail: bool = False, loading_when=None):
+    def __init__(self, replies: dict | None = None, fail: bool = False, loading_when=None, fail_when=None):
         self.replies = replies or {}
-        self.fail = fail
+        self.fail_when = fail_when or (lambda arguments: fail)
         self.loading_when = loading_when or (lambda arguments: False)
         self.launched: list[FakeProcess] = []
         self.environments: list[dict] = []
 
     def __call__(self, arguments, **kwargs):
-        process = FakeProcess(arguments, self.replies, self.fail, self.loading_when(arguments))
+        process = FakeProcess(arguments, self.replies, self.fail_when(arguments), self.loading_when(arguments))
         self.launched.append(process)
         self.environments.append(kwargs.get("env") or {})
         return process

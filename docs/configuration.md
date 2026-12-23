@@ -350,7 +350,8 @@ streamed answer the stop takes effect at the first piece.
 
 `"parallel": "auto"` picks the slots when a model loads: as many as fit in the free memory with the engine's own
 memory estimate, at most 4, each with the context one slot would have had (the runtime is given that context times
-the slots). Loaded models are not unloaded to make room for extra slots. It takes one slot when free memory can't be
+the slots). Loaded models are not unloaded to make room for extra slots. When the runtime exits while it loads with
+them, the engine tries 2 slots and then 1, and `slots_note` says which number loaded. It takes one slot when free memory can't be
 read, for embedding models, with `speculative` set (guessing ahead), when the model is spread over `rpc_workers`,
 when the file doesn't give the attention shape, and when `extra_args` set the slots, the context or the guessing by
 hand. `/api/ps` and `/api/status` show `slots` and, for `auto`, `slots_note` with the reason. The automatic context

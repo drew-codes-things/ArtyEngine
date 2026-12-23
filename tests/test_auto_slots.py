@@ -4,7 +4,7 @@ import pytest
 
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
-from arty_engine.runner import RunnerPool
+from arty_engine.runner import LoadError, RunnerPool
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, http_json
 from fake_runner import FakeLauncher
@@ -86,3 +86,55 @@ def test_slots_set_by_hand_in_extra_args_are_the_slots_the_engine_hands_out(tmp_
     assert runner.slots == 3 and arguments[arguments.index("-np") + 1] == "1"
     assert arguments[-2:] == ["--parallel", "3"] and "by hand" in runner.plan.slots_note
     pool.shutdown()
+
+
+def slots_asked(process) -> int:
+    return int(process.arguments[process.arguments.index("-np") + 1])
+
+
+@pytest.mark.parametrize("free_mb, most_that_load, tried", [(24000, 2, [4, 2]), (24000, 1, [4, 2, 1]), (2400, 1, [2, 1]),
+                                                            (24000, 4, [4])])
+def test_fewer_slots_are_tried_when_the_fitted_ones_do_not_load(tmp_path, free_mb, most_that_load, tried):
+    pool, launcher = auto_engine(tmp_path, free_mb)
+    launcher.fail_when = lambda arguments: int(arguments[arguments.index("-np") + 1]) > most_that_load
+    runner_slots, argument_slots, total_ctx, ctx, note = loaded_with(pool, launcher)
+    assert [slots_asked(process) for process in launcher.launched] == tried
+    assert (runner_slots, argument_slots, total_ctx, ctx) == (tried[-1], tried[-1], 8192 * tried[-1], 8192)
+    assert ("did not load" in note) == (len(tried) > 1)
+    if len(tried) > 1:
+        assert note == f"{tried[-1]} slots of 8192 tokens loaded; {' and '.join(map(str, tried[:-1]))} did not load"
+
+
+def test_the_estimate_follows_the_slots_that_loaded(tmp_path):
+    pool, launcher = auto_engine(tmp_path, 24000)
+    launcher.fail_when = lambda arguments: int(arguments[arguments.index("-np") + 1]) > 2
+    runner, _ = pool.acquire(pool.store.get("auto:latest"), None)
+    fixed, _ = auto_engine(tmp_path / "fixed", 24000)
+    fixed.config.parallel, fixed.config.default_ctx = 2, 2 * 8192
+    assert runner.estimate_mb == fixed.estimate_mb(fixed.plan(fixed.store.get("auto:latest"), None))
+    pool.shutdown()
+
+
+def test_a_model_that_never_loads_gives_the_error_of_its_last_try(tmp_path):
+    pool, launcher = auto_engine(tmp_path, 24000)
+    launcher.fail_when = lambda arguments: True
+    with pytest.raises(LoadError, match="exited with 1 while loading"):
+        pool.acquire(pool.store.get("auto:latest"), None)
+    assert [slots_asked(process) for process in launcher.launched] == [4, 2, 1]
+
+
+def test_a_load_that_only_takes_too_long_is_not_tried_again_with_fewer_slots(tmp_path):
+    pool, launcher = auto_engine(tmp_path, 24000, load_timeout_seconds=1)
+    launcher.loading_when = lambda arguments: True
+    with pytest.raises(LoadError, match="did not finish loading"):
+        pool.acquire(pool.store.get("auto:latest"), None)
+    assert [slots_asked(process) for process in launcher.launched] == [4]
+
+
+def test_a_fixed_slot_count_is_never_lowered(tmp_path):
+    pool, launcher = auto_engine(tmp_path, 24000)
+    pool.config.parallel = 4
+    launcher.fail_when = lambda arguments: True
+    with pytest.raises(LoadError):
+        pool.acquire(pool.store.get("auto:latest"), None)
+    assert [slots_asked(process) for process in launcher.launched] == [4]

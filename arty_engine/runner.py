@@ -68,6 +68,10 @@ class LoadAborted(LoadError):
     pass
 
 
+class RunnerExited(LoadError):
+    pass
+
+
 class LoadTestRefused(LoadError):
     pass
 
@@ -114,6 +118,7 @@ UNKNOWN_LIMIT_FOR_DEFAULT = 2 ** 31 - 1
 ON_THE_CPU = "=CPU"
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
 MOST_AUTO_SLOTS = 4
+FEWER_AUTO_SLOTS = (2, 1)
 SLOT_FLAGS = ("-np", "--parallel")
 OWN_CONTEXT_OR_GUESSING_FLAGS = ("-c", "--ctx-size", "--spec-type", "-md", "--model-draft", "--rpc")
 UNREADABLE_SLOTS = "one slot: free memory could not be read"
@@ -935,10 +940,24 @@ class RunnerPool:
         if not purpose:
             self._make_room(estimate, plan.model.name)
         if asks_for_auto_slots(self.config, plan):
-            plan = self._with_fitted_slots(plan)
-            estimate = self.estimate_mb(plan)
+            return self._load_with_auto_slots(self._with_fitted_slots(plan), purpose)
+        return self._launch_with_choices(plan, purpose, estimate)
+
+    def _launch_with_choices(self, plan: LaunchPlan, purpose: str, estimate: int) -> Runner:
         plan = replace(plan, thread_choice=self._thread_choice(plan))
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
+
+    def _load_with_auto_slots(self, plan: LaunchPlan, purpose: str) -> Runner:
+        failed: list[str] = []
+        for fewer in [count for count in FEWER_AUTO_SLOTS if count < plan.fitted_slots]:
+            try:
+                return self._launch_with_choices(plan, purpose, self.estimate_mb(plan))
+            except RunnerExited as error:
+                log.warning("%s did not load with %d slots (%s); trying %d", plan.model.name, plan.fitted_slots, error, fewer)
+            failed.append(str(plan.fitted_slots))
+            plan = replace(plan, fitted_slots=fewer, slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; "
+                                                                f"{' and '.join(failed)} did not load")
+        return self._launch_with_choices(plan, purpose, self.estimate_mb(plan))
 
     def _with_fitted_slots(self, plan: LaunchPlan) -> LaunchPlan:
         obstacle = self._single_slot_reason(plan)
@@ -1403,8 +1422,8 @@ class RunnerPool:
                           runner.process.returncode, scrub(last_lines(log_path)))
                 if runner.plan.workers:
                     self._blame_unconfirmed_workers(runner)
-                raise LoadError(f"the model runner for {runner.name} exited with {runner.process.returncode} while loading; "
-                                "the engine log has the details")
+                raise RunnerExited(f"the model runner for {runner.name} exited with {runner.process.returncode} while loading; "
+                                   "the engine log has the details")
             if runner.plan.workers and time.monotonic() >= next_worker_check:
                 self._check_workers_while_loading(runner)
                 next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
