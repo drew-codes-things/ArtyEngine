@@ -8,7 +8,7 @@ FAMILY = re.compile(r"([a-z]{3,})([-_ ]?)(\d{1,2}(?:\.\d{1,2})?)(?![\d.]*\d*[bm]
 WORD_START = re.compile(r"(?:^|(?<=[-_ ]))[a-z]", re.I)
 SIZE = re.compile(r"(?<![a-z0-9.])(\d+(?:\.\d+)?)([bm])(?:-a(\d+(?:\.\d+)?)b)?(?![a-z0-9])", re.I)
 ACTIVE = re.compile(r"(?<![a-z0-9])a(\d+(?:\.\d+)?)b(?![a-z0-9])", re.I)
-QUANT = re.compile(r"(?<![a-z0-9])(iq\d+_[a-z]+|i?q\d+(?:_[a-z0-9]+)*|tq\d+_\d+|bf16|f16|f32|mxfp4)(?![a-z0-9])", re.I)
+QUANT = re.compile(r"(?<![a-z0-9])(iq\d+_[a-z]+|i?q\d+(?:_[a-z0-9]+)*|tq\d+_\d+|bf16|f16|f32|mxfp4|nvfp4)(?![a-z0-9])", re.I)
 WORD = re.compile(r"[a-z0-9]+(?:\.[0-9]+)?", re.I)
 PLAIN_WORDS = {"gguf", "instruct", "it", "chat", "model", "ud", "mtp", "ternary", "base", "qat", "hf", "meta", "text", "imatrix",
                "imat", "of", "pt", "vl", "latest", "mmproj"}

@@ -7,7 +7,7 @@ from pathlib import Path
 
 from . import gpu, pull, remote
 from .autoctx import VISION_BUFFER_MB, gpu_usable_mb, kv_shape, usable_ram_mb
-from .backend import CPU, CUDA, Machine
+from .backend import CPU, CUDA, CUDA_BUILD, Machine
 from .formats import (CARD, FITS, FORMAT_TOKEN, PROCESSOR, Hardware, Offer, alternatives, described, format_token,
                       recommend)
 from .gguf import GgufError
@@ -26,7 +26,6 @@ MOST_FILE_BYTES = 1024 ** 4
 NAME_SEPARATORS = re.compile(r"[-_]+|(?<!\d)\.|\.(?!\d)")
 PACKAGING_WORDS = frozenset({"", "gguf", "ud", "imat", "i1"})
 FULL_PRECISION_WORD = re.compile(r"(?<![a-z0-9])fp(?:16|32)(?![a-z0-9])")
-CUDA_BUILD = re.compile(r"cuda-(\d+)\.(\d+)")
 FIRST_CUDA_WITH_FP4 = (12, 8)
 NATIVE_FP4_COMPUTE_MAJOR = 12
 MIB = gpu.MIB
@@ -147,9 +146,13 @@ def weights_of(offer: Offer, fewest_bits: float = 0.0) -> float:
     return offer.size_mb / max(offer.known.bits if offer.known else MOST_BITS_PER_WEIGHT, fewest_bits)
 
 
-def name_words(name: str) -> frozenset:
+def name_parts(name: str) -> list[str]:
     without_format = FORMAT_TOKEN.sub("", name.rsplit("/", 1)[-1].lower().removesuffix(".gguf"))
-    return frozenset(NAME_SEPARATORS.split(FULL_PRECISION_WORD.sub("", without_format))) - PACKAGING_WORDS
+    return [part for part in NAME_SEPARATORS.split(FULL_PRECISION_WORD.sub("", without_format)) if part not in PACKAGING_WORDS]
+
+
+def name_words(name: str) -> frozenset:
+    return frozenset(name_parts(name))
 
 
 def seeming_weights(offer: Offer, split_mb: dict) -> float:

@@ -12,12 +12,13 @@
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
 | `POST /api/pull` | Hugging Face names (`hf.co/<owner>/<repo>:<quant>`), served under a short name read from the file, and the short names in the config's `short_names_file`, or a short name with its own `source`, with progress; one pull at a time (more below) |
 | `POST /api/formats` | Which quantisation of a model suits this machine; downloads and changes nothing ([below](#which-file-to-pull)) |
+| `POST /api/suggest` | Which of the models the engine knows suits this machine; downloads and changes nothing ([below](#which-model-to-run)) |
 | `POST /api/rename` | A new name or label for a model in the engine's own store; the old name keeps answering ([below](#model-names)) |
 | `POST /api/create` | A model made from an installed model, a sent blob or sent files, with a recipe ([below](#making-models)) |
 | `POST /api/copy` | A second name for a model |
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
-| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk), and `tuning` in [tuning a model](configuration.md#tuning-a-model-for-this-machine) |
+| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), `hardware` sums up the memory, the graphics device and the backend with its reason ([configuration.md](configuration.md#choosing-a-gpu-backend)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk), and `tuning` in [tuning a model](configuration.md#tuning-a-model-for-this-machine) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
 | `POST /api/guess-test` | `{"model": "<model>"}`: measures whether guessing ahead helps the model ([how](configuration.md#guessing-ahead)). Served like the load test: only to the engine's own machine (403), and 409 when there is nothing to measure or a model is busy |
 | `POST /api/tune` | `{"model": "<model>", "try_seconds": 180, "total_seconds": 1200}`: tries launch settings for the model and saves the fastest for this machine ([how](configuration.md#tuning-a-model-for-this-machine)). Answers when it is done, with `winner`, `why`, `tries`, `skipped`, `interrupted`, `recorded` and `result_file`. Unloads idle models, so the same limits as for the load test hold (403); 409 when the model cannot be tuned or a model is busy |
@@ -266,6 +267,41 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
   installed file of this model ([configuration.md](configuration.md)).
 - Free memory is what is free now, counting idle loaded models as free. The memory the context takes is counted only
   when some file of the model is installed, because it depends on the model's shape; otherwise `notes` says it is not.
+
+## Which model to run
+
+`POST /api/suggest` (`num_ctx` and `num_gpu: 0` as for `/api/formats`) ranks the chat models the engine knows, the
+installed ones and those in `short_names_file`, that fit this machine. It asks no other server, and nothing is downloaded,
+loaded or changed.
+
+The answer holds `suggested` (`null` when nothing fits), `why`, `models` (all that fit, best first), `left_out` (the others,
+each with `why`), `usable_mb`, `weak_machine`, `device`, `device_kind`, `backend`, `advice` and `notes`. Each model has
+`installed`, `pull` (the name for `/api/pull`), `size_mb`, `read_per_token_mb`, `memory_needed_mb`, `fits`, `sparse`,
+`size_unknown`, `checks`, `measured_tokens_per_second`, `estimated` and `why`;
+a restricted one also has `"restricted": true`, installed or not.
+
+- A model must fit with its context, after the same safety margin and `load_overhead_mb` a load leaves. A sparse model (a
+  mixture of experts) may keep its experts in RAM; a dense one must fit wholly. An integrated chip is given half of the
+  available RAM besides the memory set aside for it.
+- Expected quality is the parameter count divided by one plus the quality cost of the quant ([above](#which-file-to-pull)),
+  so a 1 or 2 bit file ranks far below a Q4 one. A lower quant is left out when a better one of the same model fits,
+  and one that keeps its experts in RAM when a copy without a large quality cost fits wholly.
+  Two files are the same model when their names agree in all but owner, separators and quant; an installed file without a
+  recorded source goes by the name in the file, or else by its architecture and parameter count.
+- On a roomy machine the best expected quality comes first. Models within 3% of the best of them count as equal: there one
+  that fits wholly comes first, then the one that reads less for each token. On a weak one (the
+  processor, an integrated chip, or a card with less than 4096 MiB usable) the fastest of the larger models comes first.
+- The fewer MiB a model reads for each token, the faster it is taken to be. A sparse model reads only the experts it uses,
+  so it counts as faster than a dense model of its size.
+  This is an estimate; a speed from `bench_report` is shown, not ranked by.
+- Models with less than half the expected quality of the best one that fits come after the others. On a weak machine one
+  that passes the checks is exempt, so the fastest model that passes them comes first.
+- The checks are the `code` part of the `bench_report`: passed means at least half of the cases. A model that failed them is
+  left out; one that was never checked comes after those that passed.
+- A model that is not installed is sized from its name (`3B`, `30B-A3B`, the quant) with a typical context cache, and says
+  `estimated`. A vision projector it would bring is not counted. One whose name gives no size is left out.
+  A name that marks a mixture of experts without its total size (`17B-16E`, `8x7B`, `A3B` alone) says `size_unknown`, has
+  `null` sizes and `fits: "unknown"`, comes last and is never `suggested`; once installed it is sized from its file.
 
 ## Model names
 

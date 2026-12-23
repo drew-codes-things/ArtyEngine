@@ -161,6 +161,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
 | `POST /api/show`, `POST /api/pull`, `DELETE /api/delete` | Model details; Hugging Face pulls; deletes from the engine's own store |
 | `POST /api/formats` | Which quantisation of a model suits this machine |
+| `POST /api/suggest` | Which model the engine knows suits this machine |
 | `POST /api/create`, `/api/copy`, `/api/blobs/<digest>` | Models made from a recipe, a model or sent files; second names; blob uploads |
 | `/v1/models`, `/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/rerank` | The OpenAI-style protocol, streamed as server-sent events |
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |

@@ -283,7 +283,7 @@ class GuessAhead:
 
     def _card_names(self) -> list:
         if not self.cards:
-            self.cards = list(self.read_cards(self.backend.name))
+            self.cards = list(self.read_cards(self.backend.memory_backend))
         return self.cards
 
     def describe(self) -> dict:

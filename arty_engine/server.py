@@ -17,11 +17,11 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
-from functools import partial
+from functools import cached_property, partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import advisor, gpu, guesstest, recipes, remote, streamcalls, toolcalls, translate
+from . import advisor, gpu, guesstest, recipes, remote, streamcalls, suggest, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .callers import VoiceCallers
@@ -29,8 +29,9 @@ from .capabilities import CapabilityRecord, capability_record, chat_refusal, emb
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
+from .hardware import FittedHardware, read_hardware
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
-from .naming import derive_model_name, names_a_restricted_word
+from .naming import DerivedName, derive_model_name, derive_name, names_a_restricted_word
 from .processor import cpu_load_choice, read_processor, summary
 from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
@@ -135,6 +136,10 @@ class Engine:
         self.remotes = remote.Remotes(config.remote_models)
         self.warm = WarmKeeper(self.pool, self.store)
 
+    @cached_property
+    def hardware(self) -> FittedHardware:
+        return read_hardware(self.config, self.pool.backend)
+
     def report_leak_signs(self, model_name: str, splitter: translate.LeakSplitter | None) -> None:
         if splitter is None:
             return
@@ -177,11 +182,16 @@ class Engine:
         return self.names.label(model.name) or derive_model_name(model, self.config.restricted_words).label
 
     def is_restricted(self, model) -> bool:
-        chosen = self.names.restricted_choice(model.name)
+        return self._is_name_restricted(model.name, derive_model_name(model, self.config.restricted_words))
+
+    def is_listed_name_restricted(self, name: str, source: str) -> bool:
+        return self._is_name_restricted(name, derive_name({}, source=source, restricted_words=self.config.restricted_words))
+
+    def _is_name_restricted(self, name: str, derived: DerivedName) -> bool:
+        chosen = self.names.restricted_choice(name)
         if chosen is not None:
             return chosen
-        has_restricted_word = names_a_restricted_word(f"{model.name} {self.names.label(model.name)}", self.config.restricted_words)
-        return has_restricted_word or derive_model_name(model, self.config.restricted_words).restricted
+        return names_a_restricted_word(f"{name} {self.names.label(name)}", self.config.restricted_words) or derived.restricted
 
     def naming_of(self, model) -> dict:
         if remote.is_remote(model):
@@ -735,7 +745,7 @@ def make_handler(engine: Engine):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,
                             "/api/embeddings": self.embeddings, "/api/pull": self.pull, "/api/tags": self.tags, "/api/ps": self.ps,
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
-                            "/api/formats": self.formats,
+                            "/api/formats": self.formats, "/api/suggest": self.suggest,
                             "/api/rename": self.rename, "/api/load-test": self.load_test, "/api/guess-test": self.guess_test,
                             "/api/tune": self.tune,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
@@ -771,10 +781,11 @@ def make_handler(engine: Engine):
             self._send_json(200, {"workers": engine.pool.workers_status()})
 
         def status(self):
-            backend = engine.pool.backend
+            backend, card = engine.pool.backend, engine.pool.memory()
             self._send_json(200, {"version": VERSION, "gpu_backend": backend.name,
+                                  "hardware": engine.hardware.describe(backend, card, engine.pool.ram()),
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
-                                  "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
+                                  "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(card),
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": engine.loaded_entries(), "workers": engine.pool.workers_status(),
@@ -801,6 +812,13 @@ def make_handler(engine: Engine):
             request = self._body()
             try:
                 self._send_json(200, advisor.advise(engine, request))
+            except advisor.AdviceError as error:
+                raise ApiError(error.status, str(error)) from error
+
+        def suggest(self):
+            request = self._body()
+            try:
+                self._send_json(200, suggest.suggest(engine, request))
             except advisor.AdviceError as error:
                 raise ApiError(error.status, str(error)) from error
 

@@ -38,7 +38,7 @@
 | `internal_models` | `[]` | Models kept out of `/api/tags` (such as a draft model); they still answer by name |
 | `model_aliases` | `{}` | Old names that keep answering as another installed model: `{"<old name>": "<model>"}`; hidden from lists, never chained ([names](#model-names)) |
 | `restricted_words` | `[]` | Words that mark a model as restricted (single words, most specific first): found in a pulled model's names or download name, they come first in its short name, and a model whose name or label holds one is listed with `restricted: true` ([names](#model-names)) |
-| `bench_report` | empty | The result file of a `bench/bench.py` run on this machine ([bench.md](bench.md)); `/api/formats` shows its speeds for installed models as measured ([which file to pull](api.md#which-file-to-pull)) |
+| `bench_report` | empty | The result file of a `bench/bench.py` run on this machine ([bench.md](bench.md)); `/api/formats` shows its speeds for installed models as measured ([which file to pull](api.md#which-file-to-pull)), and `/api/suggest` reads its code checks ([which model to run](api.md#which-model-to-run)) |
 | `short_names_file` | empty | A JSON file of short names and the Hugging Face files they download from ([names](#model-names)); empty for none, and a file that is not there counts as none (one warning at start) |
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
@@ -48,6 +48,7 @@
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
 | `gpu_backend` | `auto` | `cuda`, `rocm`, `vulkan` or `cpu`; `auto` picks one at start ([how](#choosing-a-gpu-backend)) |
+| `vulkan_for_old_cards` | `false` | `true` lets `auto` run an NVIDIA card that is too old for the configured CUDA build on the Vulkan runtime in `runtimes` ([how](#choosing-a-gpu-backend)) |
 | `runtimes` | `{}` | Per backend: `{"runner_binary": "<path>", "library_path": ["<folder>"]}`; a backend not listed uses `runner_binary` and `library_path` above |
 | `named_runtimes` | `{}` | Other runtimes a model can run on, by name: `{"<name>": {"runner_binary": "<absolute path or folder>", "library_path": ["<folder>"]}}`; a model picks one with `runtime` in its `model_settings` ([below](#a-second-runtime-for-some-models)) |
 | `remote_models` | `{}` | Outside OpenAI-compatible servers whose models the engine lists and forwards to ([below](#remote-models-outside-openai-compatible-servers)); never holds a key |
@@ -119,6 +120,20 @@ otherwise `cpu`. The engine logs its choice, the reason and the card's free memo
 devices hidden: `CUDA_VISIBLE_DEVICES` empty for `cuda`, `ROCR_VISIBLE_DEVICES` empty for `rocm` (an empty
 `HIP_VISIBLE_DEVICES` hides nothing), nothing more for `vulkan`. With `cpu` every request runs that way, with both
 variables empty.
+
+An NVIDIA card can be too old for the CUDA build: a build for CUDA 12 needs compute capability 5.0, one for CUDA 13 needs
+7.5. With `vulkan_for_old_cards` set to `true` and `runtimes.vulkan` listed, `auto` then picks `vulkan`, says so in the
+reason, and still reads the card's memory with `nvidia-smi`. The CUDA version is read from the release folder's name and
+the capability from `nvidia-smi`; when either cannot be read, or one card is new enough, `cuda` stays. This has been
+tested against fakes only, not on a real card.
+
+`/api/status` shows all of this under `hardware`: `ram` (`total_mb`, `available_mb`) and `vram` (`total_mb`, `free_mb`, the
+card the engine reads; on an integrated chip only the part set aside for it), `null` where it cannot be read; `device` (the
+one models run on) and `devices` (every one found), each with `name`, `vendor` and `kind`; `device_kind` (`discrete`,
+`integrated`, `unknown`, or `none` when models run on the processor); `backend`, `backend_reason`, and `advice`, one
+sentence that says what is used and, when a fitted device is not used or a card is too old for the CUDA build, which setting
+changes that. An AMD device is told apart by the revision of its `gpu_metrics` file, an Intel one by its place on the PCI
+bus. The devices are read once, the memory at each request. RAM and render devices are read on Linux only.
 
 ## Models on the processor
 

@@ -302,11 +302,21 @@ def cgroup_cpu_limit(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> i
     return min((limit for limit in limits if limit is not None), default=None)
 
 
-def host_memory_available_mb(meminfo: Path = MEMINFO, cgroup: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+def _meminfo_mb(meminfo: Path, key: str) -> int | None:
     try:
         lines = meminfo.read_text().splitlines()
-        available = next(int(line.split()[1]) * 1024 // MIB for line in lines if line.startswith("MemAvailable:"))
+        return next(int(line.split()[1]) * 1024 // MIB for line in lines if line.startswith(f"{key}:"))
     except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def host_memory_total_mb(meminfo: Path = MEMINFO) -> int | None:
+    return _meminfo_mb(meminfo, "MemTotal")
+
+
+def host_memory_available_mb(meminfo: Path = MEMINFO, cgroup: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+    available = _meminfo_mb(meminfo, "MemAvailable")
+    if available is None:
         return None
     room = cgroup_room_mb(cgroup, listing)
     return available if room is None else min(available, room)
