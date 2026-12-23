@@ -20,8 +20,19 @@ KFD=${AMD_CHECK_KFD:-/sys/class/kfd/kfd/topology/nodes}
 WORK_PARENT=${TMPDIR:-/var/tmp}
 ENGINE_START_SECONDS=60
 STOP_SECONDS=30
+TOOL_SECONDS=20
+DEVICE_LIST_SECONDS=60
+KILL_SECONDS=5
+MINUTE_SECONDS=${AMD_CHECK_MINUTE_SECONDS:-60}
+TUNE_TRY_SECONDS=120
+TUNE_TOTAL_SECONDS=600
+TUNE_LEAST_SECONDS=120
+TUNE_FINISH_SECONDS=30
+OLDEST_WSL_ROCM=7.1
+NO_CARD_CHOICE=-
 EXIT_FAILED=1
 EXIT_NO_AMD=2
+EXIT_TIME_UP=3
 EXIT_USAGE=64
 EXIT_INTERRUPTED=130
 STEP_ORDER="detect download config start"
@@ -34,6 +45,17 @@ BACKEND=""
 STOP_AFTER=""
 ENGINE_URL=""
 REPORT=$PWD/amd-check-report.txt
+JSON_REPORT=""
+MAX_MINUTES=""
+DEADLINE=""
+TIME_UP=false
+SPEED=false
+TUNE=false
+BIG_MODEL=""
+MEASURED=""
+MACHINE="not known"
+THROUGH_WSL=false
+SHOWN_CARDS=$NO_CARD_CHOICE
 WORK=""
 LOGS=""
 ENGINE_PID=""
@@ -53,12 +75,18 @@ RESULTS=()
 usage() {
   cat >&2 <<EOF
 usage: $0 [--dry-run] [--backend rocm|vulkan] [--stop-after detect|download|config|start]
-          [--engine-url URL] [--report FILE] [--keep] [--no-rocm-wheels] [--allow-unpinned]
+          [--engine-url URL] [--report FILE] [--json FILE] [--keep] [--no-rocm-wheels] [--allow-unpinned]
+          [--max-minutes N] [--speed] [--tune] [--big-model MODEL]
   --dry-run          print the plan and change nothing
   --backend          use this backend instead of the one the card suggests
   --stop-after       stop after that step (then clean up and write the report)
   --engine-url       check an engine that is already running instead of starting one
   --report           where the report goes (default: ./amd-check-report.txt)
+  --json             also write the report as JSON to this file
+  --max-minutes      stop after this many whole minutes, clean up and write the report
+  --speed            also measure tokens per second, reading and writing, on the card and on the CPU
+  --tune             also run the engine's own settings tuning once for the chat model, with the speeds before and after
+  --big-model        also pull this model, bigger than the card's memory, and check it is split between card and normal memory
   --keep             keep the temporary folder (runtime, models, logs) for a look afterwards
   --no-rocm-wheels   do not install AMD's ROCm $ROCM_WHEEL_VERSION libraries when the system lacks them
   --allow-unpinned   run a runtime this kit pins no digest for, trusting the release listing alone
@@ -74,6 +102,11 @@ parse_arguments() {
       --keep) KEEP=true ;;
       --no-rocm-wheels) INSTALL_ROCM_WHEELS=false ;;
       --allow-unpinned) ALLOW_UNPINNED=true ;;
+      --speed) SPEED=true ;;
+      --tune) TUNE=true ;;
+      --big-model) [ $# -ge 2 ] || usage; BIG_MODEL=$2; shift ;;
+      --json) [ $# -ge 2 ] || usage; JSON_REPORT=$2; shift ;;
+      --max-minutes) [ $# -ge 2 ] || usage; MAX_MINUTES=${2:-none}; shift ;;
       --backend) [ $# -ge 2 ] || usage; BACKEND=$2; shift ;;
       --stop-after) [ $# -ge 2 ] || usage; STOP_AFTER=$2; shift ;;
       --engine-url) [ $# -ge 2 ] || usage; ENGINE_URL=${2%/}; shift ;;
@@ -84,6 +117,7 @@ parse_arguments() {
     shift
   done
   case "$BACKEND" in "" | rocm | vulkan) ;; *) echo "--backend must be rocm or vulkan" >&2; usage ;; esac
+  [ -z "$MAX_MINUTES" ] || [[ "$MAX_MINUTES" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "--max-minutes must be a whole number from 1 to 9999" >&2; usage; }
   case " $STEP_ORDER " in *" $STOP_AFTER "*) ;; *) [ -z "$STOP_AFTER" ] || { echo "--stop-after must be one of: $STEP_ORDER" >&2; usage; } ;; esac
   [ -n "$CHAT_MODEL" ] && [ -n "$EMBED_MODEL" ] && [ -n "$VISION_MODEL" ] || {
     echo "set AMD_CHECK_CHAT_MODEL, AMD_CHECK_EMBED_MODEL and AMD_CHECK_VISION_MODEL to the models to pull, each as" \
@@ -96,24 +130,33 @@ asset_url() {
   echo "$ASSET_URL_PREFIX$1.zip"
 }
 
+print_optional_plan() {
+  $SPEED && printf '\n%s' "     then the speed of the chat model, reading and writing, on the card and on the CPU"
+  $TUNE && printf '\n%s' "     then the engine's settings tuning for the chat model, at most $((TUNE_TOTAL_SECONDS / 60)) minutes"
+  [ -n "$BIG_MODEL" ] && printf '\n%s' "     then $BIG_MODEL, which must be bigger than the card's memory and split"
+  [ -n "$MAX_MINUTES" ] && printf '\n%s' "     and stop wherever it is after $MAX_MINUTES minutes"
+  return 0
+}
+
 print_plan() {
   cat <<EOF
 AMD check plan (dry run: nothing is downloaded, started or written)
   1. detect the GPU: lspci, $DEV/kfd, amdgpu render nodes in $DRM, the card's gfx target (rocminfo, else $KFD),
-     vulkaninfo when installed; ROCm when $DEV/kfd is there and the ROCm build carries code for that target, else Vulkan
+     vulkaninfo when installed; ROCm when $DEV/kfd is there and the ROCm build carries code for that target, else Vulkan;
+     with $DEV/dxg and no $DEV/kfd (Linux inside Windows, WSL2): ROCm when rocminfo shows an AMD gfx target
   2. download release $RELEASE of the model runtime into a temporary folder under $WORK_PARENT and check its sha256
      against the release listing (no listing, no run):
 $(asset_url $ROCM_ASSET_KIND)
 $(asset_url $VULKAN_ASSET_KIND)
      ROCm only: when the system has no ROCm $ROCM_WHEEL_VERSION libraries, install AMD's
      rocm[libraries,device-<gfx target>]==$ROCM_WHEEL_VERSION packages from $ROCM_WHEEL_INDEX into that folder, as your
-     own user; then ask the runtime which devices it sees
+     own user (through WSL always, unless --no-rocm-wheels); then ask the runtime which devices it sees
   3. write a temporary engine config listening on a free 127.0.0.1 port
   4. start the engine from $REPO
   5. pull through the engine, from Hugging Face: $CHAT_MODEL, $EMBED_MODEL, $VISION_MODEL
   6. chat check (expects Paris), the same chat on the CPU (num_gpu 0), embed check (768 numbers),
      picture check on a generated picture of the text ROCK 42; after each, the runtime's log must show layers on the
-     card (none for the CPU chat)
+     card (none for the CPU chat)$(print_optional_plan)
   7. record the free card memory the engine reads
   8. write $REPORT
   9. stop the engine and remove the temporary folder
@@ -125,6 +168,44 @@ record() {
   RESULTS+=("$status $step: $detail")
   echo "$status $step: $detail"
   [ "$status" != FAIL ] || FAILED=true
+}
+
+ran_out_of_time() {
+  [ -n "$DEADLINE" ] && [ "$SECONDS" -ge "$DEADLINE" ]
+}
+
+limited() {
+  local left
+  if [ -z "$DEADLINE" ]; then
+    "$@"
+    return
+  fi
+  left=$((DEADLINE - SECONDS))
+  timeout --foreground -k $KILL_SECONDS "$((left > 0 ? left : 1))" "$@"
+}
+
+was_cut_off() {
+  { [ "$1" -eq 124 ] || [ "$1" -eq 137 ]; } && ran_out_of_time
+}
+
+record_failure() {
+  local status=$1 step=$2 detail=$3
+  if was_cut_off "$status"; then
+    TIME_UP=true
+    record INFO "$step" "not finished when the limit of $MAX_MINUTES minutes was reached"
+  else
+    record FAIL "$step" "$detail"
+  fi
+}
+
+stop_when_time_is_up() {
+  ran_out_of_time || return 0
+  TIME_UP=true
+  finish
+}
+
+ask_tool() {
+  timeout -k $KILL_SECONDS $TOOL_SECONDS "$@" 2>/dev/null
 }
 
 stops_after() {
@@ -172,17 +253,68 @@ sysfs_target() {
 
 card_target() {
   override_target && return 0
-  rocminfo 2>/dev/null | grep -o -m1 'gfx[0-9a-f]*' && return 0
+  ask_tool rocminfo | grep -o -m1 'gfx[0-9a-f]*' && return 0
   sysfs_target
 }
 
+behind_the_machine_s_libraries() {
+  if $THROUGH_WSL && [ -n "${LD_LIBRARY_PATH:-}" ]; then
+    echo "$LD_LIBRARY_PATH:$1"
+  else
+    echo "$1"
+  fi
+}
+
+is_older_than() {
+  [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1)" = "$1" ]
+}
+
+image_rocm_version() {
+  head -1 "${ROCM_PATH:-/opt/rocm}/.info/version" 2>/dev/null | grep -oE '^[0-9]+(\.[0-9]+)*'
+}
+
+detect_wsl_gpu() {
+  local found description image_rocm why=""
+  THROUGH_WSL=true
+  MACHINE="AMD card through WSL ($DEV/dxg, no $DEV/kfd)"
+  image_rocm=$(image_rocm_version) || image_rocm=""
+  GPU_SUMMARY="$DEV/dxg: yes; $DEV/kfd: no; HSA_ENABLE_DXG_DETECTION: ${HSA_ENABLE_DXG_DETECTION:-not set}; ROCm in the image: ${image_rocm:-version not readable}"
+  if ! found=$(python3 "$STEPS" wsl-card); then
+    MACHINE="WSL without a visible AMD card ($DEV/dxg, no $DEV/kfd)"
+    record FAIL detect "no AMD GPU found: $DEV/dxg is there, as on every WSL machine, but rocminfo shows no AMD gfx target (it must be installed and answer within seconds). $GPU_SUMMARY"
+    return $EXIT_NO_AMD
+  fi
+  read -r GFX SHOWN_CARDS description <<<"$found"
+  GPU_SUMMARY="$description; card target: $GFX; $GPU_SUMMARY"
+  if [ -n "$image_rocm" ] && is_older_than "$image_rocm" $OLDEST_WSL_ROCM; then
+    record FAIL detect "ROCm $image_rocm in the image is older than the $OLDEST_WSL_ROCM an AMD card through WSL needs. $GPU_SUMMARY"
+    return $EXIT_NO_AMD
+  fi
+  if [ -z "$BACKEND" ] && ! in_list "$GFX" "$ROCM_BUILD_TARGETS"; then
+    record FAIL detect "the ROCm build carries no code for card target $GFX, and Vulkan is not expected to work through WSL. $GPU_SUMMARY"
+    return $EXIT_NO_AMD
+  fi
+  BACKEND=${BACKEND:-rocm}
+  [ "$BACKEND" = rocm ] || why=" (Vulkan is not expected to work through WSL)"
+  record PASS detect "backend $BACKEND$why, AMD card through WSL. $GPU_SUMMARY"
+}
+
 detect_gpu() {
+  if [ -e "$DEV/dxg" ] && [ ! -e "$DEV/kfd" ]; then
+    detect_wsl_gpu
+    return
+  fi
+  MACHINE="ordinary Linux"
+  detect_native_gpu
+}
+
+detect_native_gpu() {
   local pci render kfd=no vulkan_device why=""
   pci=$(amd_pci_lines)
   render=$(amd_render_node) || render=""
   [ -e "$DEV/kfd" ] && kfd=yes
   GFX=$(card_target) || GFX=""
-  vulkan_device=$(vulkaninfo --summary 2>/dev/null | grep -m1 'deviceName' | sed 's/.*= *//' || true)
+  vulkan_device=$(ask_tool vulkaninfo --summary | grep -m1 'deviceName' | sed 's/.*= *//' || true)
   GPU_SUMMARY="lspci: ${pci:-no AMD display device}; render node: ${render:-none}; /dev/kfd: $kfd; card target: ${GFX:-not readable}${HSA_OVERRIDE_GFX_VERSION:+ (from HSA_OVERRIDE_GFX_VERSION)}; vulkaninfo: ${vulkan_device:-not installed or no device}"
   if [ -z "$render" ]; then
     if [ -n "$pci" ]; then
@@ -206,6 +338,7 @@ detect_gpu() {
       why=" (the ROCm build carries no code for card target ${GFX:-not readable})"
     fi
   fi
+  MACHINE="ordinary Linux with the amdgpu driver"
   record PASS detect "backend $BACKEND$why. $GPU_SUMMARY"
 }
 
@@ -223,12 +356,16 @@ pinned_digest() {
 }
 
 download_runtime() {
-  local kind=$ROCM_ASSET_KIND url published actual pinned second_check
+  local kind=$ROCM_ASSET_KIND url published actual pinned second_check status
   [ "$BACKEND" = vulkan ] && kind=$VULKAN_ASSET_KIND
   url=$(asset_url "$kind")
   ASSET=${url##*/}
   BUILD="release $RELEASE, $kind build"
-  curl -fL --retry 3 -sS -o "$WORK/runtime.zip" "$url" || { record FAIL download "could not download $url"; return 1; }
+  limited curl -fL --retry 3 -sS -o "$WORK/runtime.zip" "$url" || {
+    status=$?
+    record_failure $status download "could not download $url"
+    return 1
+  }
   actual=$(sha256sum "$WORK/runtime.zip" | cut -d' ' -f1)
   pinned=$(pinned_digest "$kind")
   if [ -n "$pinned" ] && [ "$actual" != "$pinned" ]; then
@@ -263,7 +400,12 @@ download_runtime() {
 }
 
 missing_libraries() {
-  LD_LIBRARY_PATH="$1" ldd "$2" 2>&1 | grep 'not found' | awk '{print $1}' | paste -sd' ' -
+  LD_LIBRARY_PATH="$(behind_the_machine_s_libraries "$1")" ldd "$2" 2>&1 | grep 'not found' | awk '{print $1}' | paste -sd' ' -
+}
+
+loaded_rocm_folders() {
+  LD_LIBRARY_PATH="$(behind_the_machine_s_libraries "$1")" ldd "$2" 2>/dev/null \
+    | awk '$2 == "=>" && $1 ~ /^lib(amdhip64|hipblas|rocblas|hsa-runtime64)\.so/ { sub(/\/[^\/]*$/, "", $3); print $3 }' | sort -u | paste -sd' ' -
 }
 
 make_rocm_venv() {
@@ -289,46 +431,59 @@ installed_device_packages() {
 }
 
 install_rocm_wheels() {
-  local package
+  local package status
   if [ -z "$GFX" ] || ! in_list "$GFX" "$ROCM_BUILD_TARGETS"; then
     WHEEL_PROBLEM="AMD has no kernel package for card target ${GFX:-not readable} that the ROCm build can use"
     return 1
   fi
   package="rocm[libraries,device-$GFX]==$ROCM_WHEEL_VERSION"
   echo "installing AMD's $package into $WORK/rocm-libs (a large download)"
-  if ! PIP_CACHE_DIR="$WORK/pip-cache" "$WORK/rocm-libs/bin/pip" install -q --index-url "$ROCM_WHEEL_INDEX" "$package"; then
+  limited env -u PYTHONPATH PIP_CACHE_DIR="$WORK/pip-cache" "$WORK/rocm-libs/bin/pip" install -q --no-cache-dir --no-compile \
+    --disable-pip-version-check --index-url "$ROCM_WHEEL_INDEX" "$package" || {
+    status=$?
     WHEEL_PROBLEM="AMD's ROCm packages did not install"
-    return 1
-  fi
+    return $status
+  }
   LIBRARIES=$(rocm_library_folders)
   ROCM_LIBRARIES="AMD packages $package, installed: $(installed_device_packages)"
 }
 
 check_libraries() {
-  local backend_library missing
+  local backend_library missing loaded status
   WHEEL_PROBLEM=""
   LIBRARIES=""
   [ "$BACKEND" = rocm ] && ROCM_LIBRARIES="system"
   backend_library=$(find "$WORK/runtime/" -maxdepth 1 -name "lib*-${BACKEND/rocm/hip}.so" | head -1)
   [ -n "$backend_library" ] || { record FAIL libraries "no $BACKEND backend library in the $BUILD"; return 1; }
   missing=$(missing_libraries "$WORK/runtime" "$backend_library")
-  if [ -n "$missing" ] && [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS; then
-    install_rocm_wheels || { record FAIL libraries "missing $missing, and $WHEEL_PROBLEM"; return 1; }
+  if [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS && { [ -n "$missing" ] || $THROUGH_WSL; }; then
+    install_rocm_wheels || {
+      status=$?
+      record_failure $status libraries "${missing:+missing $missing, and }$WHEEL_PROBLEM"
+      return 1
+    }
     missing=$(missing_libraries "$LIBRARIES:$WORK/runtime" "$backend_library")
   fi
   if [ -n "$missing" ]; then
     record FAIL libraries "the $BACKEND build cannot load: $missing (see docs/amd-check.md)"
     return 1
   fi
-  record PASS libraries "every library of the $BACKEND backend loads (ROCm libraries: $ROCM_LIBRARIES${LIBRARIES:+, from $LIBRARIES})"
+  $THROUGH_WSL && loaded=$(loaded_rocm_folders "${LIBRARIES:+$LIBRARIES:}$WORK/runtime" "$backend_library")
+  record PASS libraries "every library of the $BACKEND backend loads (ROCm libraries: $ROCM_LIBRARIES${LIBRARIES:+, from $LIBRARIES}${loaded:+, loaded from $loaded})"
 }
 
 check_devices() {
-  local listed prefix=ROCm amd_listed
+  local listed prefix=ROCm amd_listed card_choice=()
   [ "$BACKEND" = vulkan ] && prefix=Vulkan
-  listed=$(LD_LIBRARY_PATH="${LIBRARIES:+$LIBRARIES:}$WORK/runtime" "$RUNNER" --list-devices 2>&1 | grep -E "^ *${prefix}[0-9]+:")
+  [ "$SHOWN_CARDS" = "$NO_CARD_CHOICE" ] || card_choice=("ROCR_VISIBLE_DEVICES=$SHOWN_CARDS")
+  listed=$(timeout -k $KILL_SECONDS $DEVICE_LIST_SECONDS env "${card_choice[@]}" LD_LIBRARY_PATH="$(behind_the_machine_s_libraries "${LIBRARIES:+$LIBRARIES:}$WORK/runtime")" \
+    "$RUNNER" --list-devices 2>&1 | grep -E "^ *${prefix}[0-9]+:")
   if [ -z "$listed" ]; then
     record FAIL devices "the runtime lists no $prefix device, so models would run on the CPU"
+    return 1
+  fi
+  if [ "$SHOWN_CARDS" != "$NO_CARD_CHOICE" ] && [ "$(wc -l <<<"$listed")" -gt "$(tr ',' '\n' <<<"$SHOWN_CARDS" | wc -l)" ]; then
+    record FAIL devices "ROCR_VISIBLE_DEVICES=$SHOWN_CARDS did not hide the integrated graphics: $(paste -sd';' - <<<"$listed")"
     return 1
   fi
   amd_listed=$listed
@@ -350,15 +505,19 @@ write_config() {
   detail=$(python3 "$STEPS" write-config --out "$WORK/engine.json" --work "$WORK" --port "$port" --backend "$BACKEND" \
     --runner "$RUNNER" "${library_arguments[@]}") || { record FAIL config "$detail"; return 1; }
   record PASS config "$detail"
+  $THROUGH_WSL && [ "$BACKEND" = rocm ] || return 0
+  detail=$(python3 "$STEPS" recognise "$WORK/engine.json") || { record FAIL recognise "$detail"; return 1; }
+  record PASS recognise "$detail"
 }
 
 start_engine() {
-  local detail chosen
+  local detail chosen status
   (cd "$REPO" && XDG_CACHE_HOME="$WORK/cache" exec python3 -m arty_engine --config "$WORK/engine.json" --verbose) >"$WORK/engine.log" 2>&1 &
   ENGINE_PID=$!
   LOGS=$WORK/state/logs
-  detail=$(python3 "$STEPS" wait --url "$ENGINE_URL" --seconds $ENGINE_START_SECONDS) || {
-    record FAIL start "$detail; last log lines: $(tail -5 "$WORK/engine.log" | paste -sd'|' -)"
+  detail=$(limited python3 "$STEPS" wait --url "$ENGINE_URL" --seconds $ENGINE_START_SECONDS) || {
+    status=$?
+    record_failure $status start "$detail; last log lines: $(tail -5 "$WORK/engine.log" | paste -sd'|' -)"
     return 1
   }
   chosen=$(grep -m1 -o 'GPU backend .*' "$WORK/engine.log" | sed 's/model runner [^,]*/model runner from the download/')
@@ -372,12 +531,15 @@ start_engine() {
 }
 
 run_step() {
-  local step=$1 detail
+  local step=$1 detail status
   shift
-  if detail=$(python3 "$STEPS" "$@" --url "$ENGINE_URL"); then
+  stop_when_time_is_up
+  detail=$(limited python3 "$STEPS" "$@" --url "$ENGINE_URL")
+  status=$?
+  if [ $status -eq 0 ]; then
     record PASS "$step" "$detail"
   else
-    record FAIL "$step" "$detail"
+    record_failure $status "$step" "$detail"
     return 1
   fi
 }
@@ -388,7 +550,8 @@ check_offload() {
     NOT_CHECKED="GPU offload (the engine was started outside this check, so its runtime logs are not here)"
     return 0
   fi
-  if detail=$(python3 "$STEPS" offload --logs "$LOGS" --since "$WORK/log-sizes.json" --expect "$expect"); then
+  if detail=$(python3 "$STEPS" offload --logs "$LOGS" --since "$WORK/log-sizes.json" --expect "$expect" \
+    --numbers "$WORK/numbers/$step.json"); then
     record PASS "offload-$step" "$detail"
   else
     record FAIL "offload-$step" "$detail"
@@ -415,7 +578,35 @@ check_models() {
   $embed_ready && run_model_step embed card embed --model "$EMBED_MODEL"
   $vision_ready && run_model_step picture card picture --model "$VISION_MODEL" --image-out "$WORK/rock-42.png"
   run_step loaded loaded
+  $chat_ready && check_speeds
+  [ -z "$BIG_MODEL" ] || check_big_model
   return 0
+}
+
+check_speeds() {
+  local total=$TUNE_TOTAL_SECONDS left
+  if $SPEED; then
+    run_model_step speed-card card speed --model "$CHAT_MODEL" --numbers "$WORK/numbers/speed-card.json"
+    run_model_step speed-cpu cpu speed --model "$CHAT_MODEL" --cpu-only --numbers "$WORK/numbers/speed-cpu.json"
+  fi
+  $TUNE || return 0
+  if [ -n "$DEADLINE" ]; then
+    left=$((DEADLINE - SECONDS))
+    if [ "$left" -lt "$TUNE_LEAST_SECONDS" ]; then
+      TIME_UP=true
+      record INFO tune "not started: too little is left of the limit of $MAX_MINUTES minutes"
+      return 0
+    fi
+    left=$((left - TUNE_FINISH_SECONDS))
+    [ "$left" -ge "$total" ] || total=$left
+  fi
+  run_model_step tune card tune --model "$CHAT_MODEL" --numbers "$WORK/numbers/tune.json" \
+    --try-seconds "$((TUNE_TRY_SECONDS < total ? TUNE_TRY_SECONDS : total))" --total-seconds "$total"
+}
+
+check_big_model() {
+  run_step pull-big pull --model "$BIG_MODEL" || return 0
+  run_model_step big-model split big-model --model "$BIG_MODEL" --backend "$BACKEND" --numbers "$WORK/numbers/big-model.json"
 }
 
 record_memory() {
@@ -425,21 +616,26 @@ record_memory() {
 first_line_or() {
   local fallback=$1 line
   shift
-  line=$("$@" 2>/dev/null | head -1)
+  line=$(ask_tool "$@" | head -1)
   echo "${line:-$fallback}"
 }
 
 versions() {
   echo "  kernel: $(uname -r)"
   echo "  os: $(first_line_or unknown sed -n 's/^PRETTY_NAME=//p' /etc/os-release | tr -d '"')"
-  echo "  amdgpu driver: $(first_line_or 'in the kernel (no module version file)' cat /sys/module/amdgpu/version)"
+  if $THROUGH_WSL; then
+    echo "  amdgpu driver: none, Windows drives the card"
+    echo "  library folders set by the machine: ${LD_LIBRARY_PATH:-none}"
+  else
+    echo "  amdgpu driver: $(first_line_or 'in the kernel (no module version file)' cat /sys/module/amdgpu/version)"
+  fi
   echo "  python: $(python3 --version 2>&1)"
   echo "  engine: $(first_line_or 'not a git checkout' git -C "$REPO" rev-parse --short HEAD)"
   echo "  runtime: ${BUILD:-release $RELEASE (not downloaded)}"
   echo "  ROCm libraries: $ROCM_LIBRARIES"
   echo "  amd-smi: $(first_line_or 'not installed' amd-smi version)"
-  echo "  rocminfo: $(first_line_or 'not installed' command -v rocminfo)"
-  echo "  vulkaninfo: $(vulkaninfo --summary 2>/dev/null | grep -m1 'Vulkan Instance Version' | sed 's/.*: *//')"
+  echo "  rocminfo: $(command -v rocminfo || echo 'not installed')"
+  echo "  vulkaninfo: $(ask_tool vulkaninfo --summary | grep -m1 'Vulkan Instance Version' | sed 's/.*: *//')"
 }
 
 overall_result() {
@@ -447,6 +643,8 @@ overall_result() {
     echo FAIL
   elif $INTERRUPTED; then
     echo "INCOMPLETE (interrupted; only the steps below ran)"
+  elif $TIME_UP; then
+    echo "INCOMPLETE (stopped at the limit of $MAX_MINUTES minutes; only the steps below ran)"
   elif ! $REACHED_END; then
     echo "INCOMPLETE (the check ended before its last step)"
   elif [ -n "$STOP_AFTER" ]; then
@@ -464,12 +662,15 @@ write_report() {
   {
     echo "ArtyEngine AMD check, $(date -u '+%Y-%m-%d %H:%M UTC')"
     echo "result: $overall"
+    echo "machine: $MACHINE"
     echo "versions:"
     versions
     echo "steps:"
     for line in "${RESULTS[@]}"; do echo "  $line"; done
   } >"$REPORT"
   echo "report: $REPORT ($overall)"
+  [ -n "$JSON_REPORT" ] || return 0
+  python3 "$STEPS" json-report "$REPORT" "$JSON_REPORT" --measured "$MEASURED" || echo "the JSON report could not be written" >&2
 }
 
 stop_engine() {
@@ -488,7 +689,10 @@ stop_engine() {
 clean_up() {
   local status=$1
   trap - EXIT INT TERM
+  if $TIME_UP && ! $FAILED; then status=$EXIT_TIME_UP; fi
   stop_engine
+  [ -z "$WORK" ] || pkill -f "$WORK/rocm-libs/" 2>/dev/null
+  [ ! -d "$WORK/numbers" ] || MEASURED=$(python3 "$STEPS" numbers "$WORK/numbers")
   if [ -n "$WORK" ]; then
     if $KEEP; then
       record INFO cleanup "engine stopped, kept $WORK"
@@ -510,7 +714,7 @@ finish() {
 
 require_tools() {
   local tool missing=""
-  for tool in curl python3 sha256sum ldd; do
+  for tool in curl python3 sha256sum ldd timeout; do
     command -v "$tool" >/dev/null || missing="$missing $tool"
   done
   [ -z "$missing" ] || { record FAIL tools "missing:$missing (see docs/amd-check.md)"; return 1; }
@@ -522,6 +726,7 @@ main() {
     print_plan
     exit 0
   fi
+  [ -z "$MAX_MINUTES" ] || DEADLINE=$((SECONDS + MAX_MINUTES * MINUTE_SECONDS))
   trap 'clean_up $?' EXIT
   trap 'INTERRUPTED=true; exit $EXIT_INTERRUPTED' INT TERM
   require_tools || exit $EXIT_FAILED
@@ -532,6 +737,7 @@ main() {
     make_rocm_venv || exit $EXIT_FAILED
     download_runtime && check_libraries && check_devices || exit $EXIT_FAILED
     stops_after download && finish
+    stop_when_time_is_up
     write_config || exit $EXIT_FAILED
     stops_after config && finish
     start_engine || exit $EXIT_FAILED

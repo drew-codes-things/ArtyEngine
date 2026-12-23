@@ -17,11 +17,13 @@ from pathlib import Path
 
 import pytest
 
+from fake_machines import BIG_CARD, INTEGRATED_CARD, WSL_LIBRARIES, amd_smi_usage, printing, rocminfo_listing
+
 REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "amd-check.sh"
 KIT_FILES = [SCRIPT, REPO / "tools" / "amd_check_steps.py", REPO / "docs" / "amd-check.md"]
 SCRIPT_TIMEOUT_SECONDS = 120
-EXIT_FAILED, EXIT_NO_AMD, EXIT_USAGE = 1, 2, 64
+EXIT_FAILED, EXIT_NO_AMD, EXIT_TIME_UP, EXIT_USAGE = 1, 2, 3, 64
 AMD_PCI = "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [1002:744c]"
 INTEL_PCI = "00:02.0 VGA compatible controller [0300]: Intel Corporation TigerLake-LP GT2 [8086:9a49]"
 ROCM_DEVICES = "Available devices:\n  ROCm0: Fake Radeon (16368 MiB, 16000 MiB free)"
@@ -52,6 +54,9 @@ if [ "${{1:-}}" = -m ] && [ "${{2:-}}" = venv ]; then
   mkdir -p "$3/bin" "$3/lib/python3.13/site-packages"
   cp "$FAKE_ROOT/fake-pip" "$3/bin/pip"
   exit 0
+fi
+if [ -n "${{FAKE_ENGINE_LAYERS:-}}" ] && [ "${{1:-}}" = -m ] && [ "${{2:-}}" = arty_engine ]; then
+  exec {sys.executable} "{REPO}/tests/fake_check_engine.py" "$4"
 fi
 exec {sys.executable} "$@"
 """
@@ -663,6 +668,240 @@ def test_a_build_is_never_checked_against_the_other_build_s_pin(rig):
 def test_the_test_hook_that_replaces_the_pin_is_documented():
     guide = (SCRIPT.parents[1] / "docs" / "amd-check.md").read_text()
     assert "`AMD_CHECK_RUNTIME_SHA256`" in guide and "leave them unset on a real run" in guide
+
+
+BIG_MODEL = "hf.co/Someone/Big-GGUF:Q8_0"
+ALL_ON_THE_CARD = {"card": 30, "cpu": 0, "big": 20}
+LIBRARY_ORDER = "library-order"
+RECORDING_LDD = FAKE_LDD.replace("#!/bin/bash\n", "#!/bin/bash\n" f'echo "ldd $LD_LIBRARY_PATH" >> "$FAKE_ROOT/{LIBRARY_ORDER}"\n')
+RECORDING_SERVER = ("#!/bin/bash\n" f'echo "server $LD_LIBRARY_PATH shown=${{ROCR_VISIBLE_DEVICES-all}}" >> "$FAKE_ROOT/{LIBRARY_ORDER}"\n'
+                    + FAKE_SERVER.removeprefix("#!/bin/bash\n"))
+ENGINE_ON_THE_FAKE_MACHINE = f"""
+import os, sys
+from pathlib import Path
+sys.path.insert(0, {str(REPO)!r})
+from arty_engine import wsl
+wsl.ROOT = Path(os.environ["FAKE_ROOT"])
+wsl.TOOL_TIMEOUT_SECONDS = 2
+"""
+
+
+def amd_through_wsl(rig: Rig, *cards: dict, rocm: str = "7.1.0-84") -> None:
+    rig.device("dxg")
+    program(rig.bin, "lspci", "#!/bin/bash\nexit 1\n")
+    program(rig.bin, "rocminfo", f"#!/bin/bash\n{printing(rocminfo_listing(*(cards or (BIG_CARD,))))}\n")
+    program(rig.bin, "amd-smi", f"#!/bin/bash\n{printing(amd_smi_usage((24464, 700)))}\n")
+    program(rig.bin, "ldd", RECORDING_LDD)
+    (rig.root / "rocm" / ".info").mkdir(parents=True)
+    (rig.root / "rocm" / ".info" / "version").write_text(f"{rocm}\n")
+    patches = rig.root / "python"
+    patches.mkdir()
+    (patches / "sitecustomize.py").write_text(ENGINE_ON_THE_FAKE_MACHINE)
+    rig.environment.update(LD_LIBRARY_PATH=WSL_LIBRARIES, HSA_ENABLE_DXG_DETECTION="1", ROCM_PATH=str(rig.root / "rocm"),
+                           PYTHONPATH=str(patches))
+    for variable in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"):
+        rig.environment.pop(variable, None)
+    archive = rig.root / "runtime.zip"
+    with zipfile.ZipFile(archive, "w") as bundle:
+        bundle.writestr("arty-runtime-server", RECORDING_SERVER)
+        bundle.writestr("libfake-hip.so", "")
+    rig.runtime_digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    rig.environment["AMD_CHECK_RUNTIME_SHA256"] = rig.runtime_digest
+    rig.release_listing(rig.runtime_digest)
+
+
+def environments_seen(rig: Rig) -> list[str]:
+    return (rig.root / LIBRARY_ORDER).read_text().splitlines()
+
+
+def test_an_amd_card_through_wsl_passes_detect_libraries_devices_and_start(rig):
+    amd_through_wsl(rig)
+    finished = rig.run("--stop-after", "start")
+    assert finished.returncode == 0, finished.stdout + finished.stderr
+    steps = rig.steps()
+    for step in ("detect", "download", "libraries", "devices", "config", "recognise", "start"):
+        assert steps[step].startswith("PASS"), (step, steps[step])
+    assert steps["detect"].startswith("PASS backend rocm, AMD card through WSL.") and "card target: gfx1100" in steps["detect"]
+    assert "AMD card through WSL found" in steps["recognise"] and "models run on the AMD card through WSL with rocm" in steps["recognise"]
+    assert "23764 MiB free of 24464 MiB (amd-smi)" in steps["start"]
+    report = rig.report.read_text()
+    assert "\nmachine: AMD card through WSL (" in report and "amdgpu driver: none, Windows drives the card" in report
+
+
+def test_the_machine_s_library_folders_stay_first_in_everything_the_check_starts(rig):
+    amd_through_wsl(rig)
+    finished = rig.run("--stop-after", "config", "--keep")
+    assert finished.returncode == 0, finished.stdout
+    seen = environments_seen(rig)
+    assert [line.split()[0] for line in seen] == ["ldd", "ldd", "ldd", "server"]
+    assert all(line.split()[1].startswith(f"{WSL_LIBRARIES}:") for line in seen)
+    server = seen[-1].split()[1].removeprefix(f"{WSL_LIBRARIES}:").split(":")
+    assert [Path(folder).parent.name for folder in server[:2]] == ["_rocm_sdk_core", "_rocm_sdk_libraries"]
+    assert server[-1].endswith("/runtime")
+
+
+def test_an_empty_library_variable_through_wsl_adds_no_empty_folder(rig):
+    amd_through_wsl(rig)
+    rig.environment["LD_LIBRARY_PATH"] = ""
+    finished = rig.run("--stop-after", "start")
+    assert finished.returncode == 0, finished.stdout
+    assert not any(line.split()[1].startswith(":") or "::" in line for line in environments_seen(rig))
+
+
+def test_through_wsl_amd_s_packages_are_used_even_when_the_image_has_libraries_of_the_same_name(rig):
+    amd_through_wsl(rig)
+    assert rig.run("--stop-after", "download").returncode == 0
+    [call] = rig.pip_calls()
+    assert "rocm[libraries,device-gfx1100]==10.0.0" in call and "installed: rocm-sdk-device-gfx1100" in rig.steps()["libraries"]
+
+
+def test_the_integrated_card_is_hidden_and_the_big_one_is_checked(rig):
+    amd_through_wsl(rig, INTEGRATED_CARD, BIG_CARD)
+    finished = rig.run("--stop-after", "start")
+    assert finished.returncode == 0, finished.stdout
+    assert "card target: gfx1100" in rig.steps()["detect"] and "left out: AMD Radeon(TM) Graphics (gfx1036)" in rig.steps()["detect"]
+    assert environments_seen(rig)[-1].endswith("shown=1") and "of 24464 MiB" in rig.steps()["start"]
+
+
+def test_an_integrated_card_that_stays_visible_fails_the_device_step(rig):
+    amd_through_wsl(rig, INTEGRATED_CARD, BIG_CARD)
+    finished = rig.run(FAKE_DEVICES=f"{ROCM_DEVICES}\n  ROCm1: Fake Graphics (512 MiB, 500 MiB free)")
+    assert finished.returncode == EXIT_FAILED and "did not hide the integrated graphics" in rig.steps()["devices"]
+
+
+@pytest.mark.parametrize("rocminfo", [None, "exit 1", "sleep 30 & sleep 30", "echo 'WSL environment detected.'"],
+                         ids=["missing", "failing", "hanging", "no card"])
+def test_wsl_without_a_visible_amd_card_stops_at_detection(rig, rocminfo):
+    amd_through_wsl(rig)
+    (rig.bin / "rocminfo").unlink()
+    if rocminfo:
+        program(rig.bin, "rocminfo", f"#!/bin/bash\n{rocminfo}\n")
+    started = time.monotonic()
+    finished = rig.run()
+    assert finished.returncode == EXIT_NO_AMD and time.monotonic() - started < 20
+    assert rig.steps()["detect"].startswith("FAIL no AMD GPU found") and "as on every WSL machine" in rig.steps()["detect"]
+    assert "machine: WSL without a visible AMD card" in rig.report.read_text() and rig.curl_calls() == []
+
+
+def test_an_image_with_an_older_rocm_stops_before_anything_is_downloaded(rig):
+    amd_through_wsl(rig, rocm="7.0.2-56")
+    finished = rig.run()
+    assert finished.returncode == EXIT_NO_AMD and "ROCm 7.0.2 in the image is older than the 7.1" in rig.steps()["detect"]
+    assert rig.curl_calls() == []
+
+
+def test_a_wsl_card_the_rocm_build_has_no_code_for_is_not_sent_to_vulkan(rig):
+    amd_through_wsl(rig, {**BIG_CARD, "target": "gfx803"})
+    finished = rig.run()
+    assert finished.returncode == EXIT_NO_AMD and "no code for card target gfx803" in rig.steps()["detect"]
+
+
+def test_a_broken_amd_smi_still_starts_and_the_report_says_where_the_memory_was_read(rig):
+    amd_through_wsl(rig)
+    program(rig.bin, "amd-smi", "#!/bin/bash\nexit 1\n")
+    finished = rig.run("--stop-after", "start")
+    assert finished.returncode == 0, finished.stdout
+    assert "(rocminfo, which does not show what other programs use)" in rig.steps()["start"]
+
+
+def test_ordinary_linux_is_named_in_the_report_and_keeps_replacing_the_library_variable(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "ldd", RECORDING_LDD)
+    rig.environment["LD_LIBRARY_PATH"] = "/somewhere"
+    assert rig.run("--stop-after", "download").returncode == 0
+    assert "\nmachine: ordinary Linux with the amdgpu driver\n" in rig.report.read_text()
+    assert environments_seen(rig)[0].split()[1].endswith("/runtime") and "/somewhere" not in environments_seen(rig)[0]
+
+
+def full_run(rig, *arguments, layers=None, **extra):
+    amd_through_wsl(rig)
+    return rig.run(*arguments, FAKE_ENGINE_LAYERS=json.dumps({**ALL_ON_THE_CARD, **(layers or {})}), **extra)
+
+
+def test_a_whole_run_through_wsl_passes_and_measures_nothing_unless_asked(rig):
+    finished = full_run(rig)
+    assert finished.returncode == 0, finished.stdout
+    assert result_line(rig) == "result: PASS" and rig.steps()["offload-chat"] == "PASS 30/30 layers on the card"
+    assert not {"speed-card", "speed-cpu", "tune", "big-model", "pull-big"} & set(rig.steps())
+
+
+def test_the_optional_steps_report_their_speeds_in_the_report_and_as_json(rig):
+    json_file = rig.root / "report.json"
+    finished = full_run(rig, "--speed", "--tune", "--big-model", BIG_MODEL, "--json", str(json_file), "--max-minutes", "30",
+                        FAKE_ENGINE_MODEL_MB="30000")
+    assert finished.returncode == 0, finished.stdout + finished.stderr
+    steps = rig.steps()
+    assert steps["speed-card"].endswith("on the card: reading 1000.0 tokens/s, writing 100.0 tokens/s")
+    assert steps["speed-cpu"].endswith("on the CPU: reading 100.0 tokens/s, writing 10.0 tokens/s")
+    assert "before reading 900.0 and writing 50.0 tokens/s, after reading 1500.0 and writing 51.0" in steps["tune"]
+    assert steps["offload-big-model"] == "PASS 20/30 layers on the card" and "30000 MiB on a card with 24464 MiB" in steps["big-model"]
+    written = json.loads(json_file.read_text())
+    assert written["result"] == "PASS" and written["machine"].startswith("AMD card through WSL")
+    assert written["measured"]["speed-card"] == {"reading_tokens_per_second": 1000.0, "writing_tokens_per_second": 100.0}
+    assert written["measured"]["tune"]["settings"] == {"batch": 2048}
+    assert written["measured"]["big-model"] == {"model_mb": 30000, "card_mb": 24464}
+    assert {step["step"]: f"{step['status']} {step['detail']}" for step in written["steps"]} == steps
+    assert "python" in written["versions"] and rig.leftover_work() == []
+
+
+@pytest.mark.parametrize("layers, step", [({"card": 0}, "offload-speed-card"), ({"cpu": 3}, "offload-speed-cpu"),
+                                          ({"card": 0}, "offload-tune"), ({"big": 0}, "offload-big-model"),
+                                          ({"big": 30}, "offload-big-model")])
+def test_an_optional_step_fails_when_the_layers_are_in_the_wrong_place(rig, layers, step):
+    finished = full_run(rig, "--speed", "--tune", "--big-model", BIG_MODEL, layers=layers, FAKE_ENGINE_MODEL_MB="30000")
+    assert finished.returncode == EXIT_FAILED and rig.steps()[step].startswith("FAIL"), rig.steps()
+    assert result_line(rig) == "result: FAIL"
+
+
+def test_experts_in_normal_memory_count_as_a_split(rig):
+    finished = full_run(rig, "--big-model", BIG_MODEL, layers={"big": 30, "cpu_mb": 9000}, FAKE_ENGINE_MODEL_MB="30000")
+    assert finished.returncode == 0, finished.stdout
+    assert rig.steps()["offload-big-model"].startswith("PASS 30/30 layers on the card, 9000 MiB of the model in normal memory")
+
+
+def test_a_big_model_that_is_not_bigger_than_the_card_fails(rig):
+    finished = full_run(rig, "--big-model", BIG_MODEL, FAKE_ENGINE_MODEL_MB="20000")
+    assert finished.returncode == EXIT_FAILED and "not bigger than the card's 24464 MiB" in rig.steps()["big-model"]
+
+
+@pytest.mark.parametrize("slow, program_text, step", [("bin/curl", "#!/bin/bash\nexec sleep 60\n", "download"),
+                                                      ("fake-pip", "#!/bin/bash\nexec sleep 60\n", "libraries"), ("", "", "pull-chat")],
+                         ids=["download", "packages", "model"])
+def test_the_time_limit_stops_the_check_cleans_up_and_still_writes_both_reports(rig, slow, program_text, step):
+    json_file = rig.root / "report.json"
+    if slow:
+        program(rig.root, slow, program_text)
+    limit = "8" if slow else "18"
+    started = time.monotonic()
+    finished = full_run(rig, "--max-minutes", limit, "--json", str(json_file), AMD_CHECK_MINUTE_SECONDS="1",
+                        FAKE_ENGINE_SLOW="" if slow else "/api/pull")
+    assert finished.returncode == EXIT_TIME_UP, finished.stdout
+    assert time.monotonic() - started < 40
+    assert result_line(rig) == f"result: INCOMPLETE (stopped at the limit of {limit} minutes; only the steps below ran)"
+    assert json.loads(json_file.read_text())["result"] == "INCOMPLETE" and rig.leftover_work() == []
+    assert rig.steps()[step] == f"INFO not finished when the limit of {limit} minutes was reached"
+
+
+def test_a_failure_before_the_time_limit_stays_a_failure(rig):
+    finished = full_run(rig, "--max-minutes", "25", layers={"card": 0}, AMD_CHECK_MINUTE_SECONDS="1", FAKE_ENGINE_SLOW="/api/embed")
+    assert finished.returncode == EXIT_FAILED and result_line(rig) == "result: FAIL"
+
+
+def test_the_tuning_is_not_started_when_too_little_time_is_left(rig):
+    finished = full_run(rig, "--tune", "--max-minutes", "100", AMD_CHECK_MINUTE_SECONDS="1")
+    assert finished.returncode == EXIT_TIME_UP and rig.steps()["tune"].startswith("INFO not started")
+    assert result_line(rig).startswith("result: INCOMPLETE (stopped at the limit of 100 minutes")
+
+
+@pytest.mark.parametrize("minutes", ["0", "1.5", "soon", ""])
+def test_a_time_limit_that_is_no_whole_number_is_refused(rig, minutes):
+    assert rig.run("--dry-run", "--max-minutes", minutes).returncode == EXIT_USAGE
+
+
+def test_the_plan_names_the_optional_steps_only_when_asked(rig):
+    assert "tuning" not in rig.run("--dry-run").stdout
+    planned = rig.run("--dry-run", "--speed", "--tune", "--big-model", BIG_MODEL, "--max-minutes", "20").stdout
+    assert "speed of the chat model" in planned and "tuning" in planned and BIG_MODEL in planned and "after 20 minutes" in planned
 
 
 def test_the_unpacked_runtime_counts_as_a_pinned_release_so_it_can_be_tuned(rig):

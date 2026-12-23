@@ -7,9 +7,12 @@ that is not set, since `/tmp` is often in memory), and removes it at the end. Wi
 are pulled into that engine's own store and stay there. It writes `amd-check-report.txt` with a PASS or FAIL line per
 step, an overall result and the versions it found.
 
+The report's `machine:` line says which kind of machine it was: ordinary Linux with the amdgpu driver, or an AMD card
+reached from Linux inside Windows (WSL2). For a rented container see [tools/amd-rented.md](../tools/amd-rented.md).
+
 ## What the machine needs
 
-- An AMD GPU with the amdgpu driver loaded: `/dev/dri/renderD*` must exist. For the ROCm build `/dev/kfd` must
+- An AMD GPU. Inside WSL2 see [the next section](#inside-windows-wsl2). On ordinary Linux the amdgpu driver is loaded: `/dev/dri/renderD*` must exist. For the ROCm build `/dev/kfd` must
   exist too, and the card's gfx target (from `HSA_OVERRIDE_GFX_VERSION`, `rocminfo` or
   `/sys/class/kfd/kfd/topology/nodes/*/properties`) must be one the ROCm build carries code for; otherwise the check
   uses the Vulkan build. AMD's list of cards ROCm supports is the compatibility matrix,
@@ -27,7 +30,26 @@ step, an overall result and the versions it found.
 - Internet access to GitHub (the runtime), Hugging Face (the models) and, for ROCm without a system install, AMD's
   package index.
 
+## Inside Windows (WSL2)
+
+The card is reached through `/dev/dxg`; there is no `/dev/kfd`, no render node and nothing in `lspci`. Every WSL machine
+has `/dev/dxg`, whatever its card, so the check takes the ROCm build only when `rocminfo` shows an AMD gfx target, and
+stops otherwise. Vulkan is not expected to work there and is never picked by itself.
+
+- ROCm 7.1 or newer in the image, with `rocminfo`; an older version stops the check before any download.
+- AMD's ROCm 10.0.0 packages are always installed, since an image's ROCm 7 can have libraries of the same names. Pass
+  `--no-rocm-wheels` to try the image's own.
+- The folders the machine put in `LD_LIBRARY_PATH` stay first; the check and the engine add theirs behind them. The
+  `libraries` step names the folders the ROCm libraries were really loaded from. If the image lists its own ROCm folder
+  there, that one wins.
+- Integrated graphics beside a separate card are hidden from the runtime with `ROCR_VISIBLE_DEVICES`, unless you set that
+  variable, `HIP_VISIBLE_DEVICES`, `CUDA_VISIBLE_DEVICES` or `GPU_DEVICE_ORDINAL` yourself.
+- Memory is read with `amd-smi`; when that does not work, the total comes from `rocminfo` and the memory used by other
+  programs is unknown. `rocm-smi` is not asked.
+
 ## Driver setup (the only part that needs sudo)
+
+Skip this inside WSL2, where Windows drives the card.
 
 Skip this when `ls -l /dev/kfd /dev/dri/` already lists the devices and your user can open them (many GPU cloud
 images come ready). Otherwise:
@@ -65,30 +87,45 @@ detect|download|config|start` stops early, `--engine-url http://127.0.0.1:<port>
 against an engine you started yourself, `--no-rocm-wheels` refuses to install AMD's ROCm packages, and `--report
 <file>` writes the report elsewhere. Set `HF_TOKEN` if Hugging Face limits anonymous downloads.
 
+These are off unless you ask for them:
+
+- `--speed` measures the chat model's tokens per second, reading and writing, on the card and on the CPU.
+- `--tune` runs the engine's own [settings tuning](configuration.md#tuning-a-model-for-this-machine) once for the chat
+  model, at most 10 minutes, and reports the speeds before and after.
+- `--big-model hf.co/<owner>/<repo>:<quant>` pulls a model bigger than the card's memory and checks it is split between the
+  card and normal memory. The machine needs the disk and the normal memory for it.
+- `--max-minutes <n>` stops the check after that many minutes, cleans up and still writes the report. The result is then
+  `INCOMPLETE`, or `FAIL` when a step had failed before.
+- `--json <file>` also writes the report as JSON, with the measured numbers under `measured`.
+
 Exit codes: 0 no step failed (the `result:` line says whether the run was complete), 1 a step failed, 2 no usable
-AMD GPU was found, 64 a wrong option, 130 interrupted.
+AMD GPU was found, 3 stopped by `--max-minutes`, 64 a wrong option, 130 interrupted.
 
 ## The steps
 
 | Step | What it does | PASS means |
 |---|---|---|
 | `tools` | the programs above; for ROCm with AMD's packages, `python3 -m venv` | they are all there |
-| `detect` | `lspci`, `/dev/kfd`, the amdgpu render node, the card's gfx target and `vulkaninfo` | an amdgpu render node is there; the backend is `rocm` with `/dev/kfd` and a target the ROCm build carries code for, else `vulkan` |
+| `detect` | `lspci`, `/dev/kfd`, the amdgpu render node, the card's gfx target and `vulkaninfo` | an amdgpu render node is there; the backend is `rocm` with `/dev/kfd` and a target the ROCm build carries code for, else `vulkan`. Inside WSL2: `rocminfo` shows an AMD gfx target the ROCm build carries code for |
 | `download` | downloads `arty-runtime-linux-rocm-10.0-x64.zip` or `arty-runtime-linux-vulkan-x64.zip` from ArtyEngine's release `runtime-b12110` | its sha256 equals the digest pinned in `arty_engine/runtime_release.json`; nothing is unpacked or run otherwise. The release listing is a second check: a listing that disagrees fails the step, one that can't be read is noted and the check goes on. While no digest is pinned yet the step fails, unless `--allow-unpinned` is given: then the release listing is the only check, and a listing that can't be read fails the step |
 | `libraries` | `ldd` on the runtime's GPU backend library; for ROCm, installs AMD's `rocm[libraries,device-<gfx target>]==10.0.0` packages (the card's own kernel package, never a default one) into the temporary folder when the system lacks them, and uses both folders they put libraries in | every library it needs loads; the report names the device package installed |
-| `devices` | asks the runtime which devices it sees | it lists a `ROCm0` device, or a `Vulkan0` device that is AMD's (an Intel or other Vulkan device alone fails), so models run on the card |
+| `devices` | asks the runtime which devices it sees | it lists a `ROCm0` device, or a `Vulkan0` device that is AMD's (an Intel or other Vulkan device alone fails), so models run on the card; integrated graphics that should be hidden and are still listed fail the step |
 | `config` | writes an engine config on a free 127.0.0.1 port with `gpu_backend` and `runtimes` set | |
+| `recognise` (WSL2 only) | asks the engine what it would pick with `gpu_backend` on `auto` | it picks `rocm` and names the card |
 | `start` | starts the engine from this checkout | it answers, and its start line names the backend and the card's free memory with its source (`amd-smi`, `rocm-smi` or `sysfs`); memory it can't read fails the step |
 | `pull-chat`, `pull-embed`, `pull-vision` | pulls the models named in `AMD_CHECK_CHAT_MODEL`, `AMD_CHECK_EMBED_MODEL` and `AMD_CHECK_VISION_MODEL` (each `hf.co/<owner>/<repo>:<quant>`) through the engine | the pull succeeds |
 | `chat`, `chat-cpu-only` | asks for the capital of France, on the card and with `num_gpu: 0` | the answer says Paris |
 | `embed` | embeds a sentence | 768 numbers come back |
 | `picture` | sends a generated picture of the text ROCK 42 | the answer holds the words ROCK and 42, whatever the punctuation |
 | `offload-chat`, `offload-embed`, `offload-picture`, `offload-chat-cpu-only` | reads the "offloaded N/M layers to GPU" lines the runtime logged during that step | more than 0 layers on the card for each model; 0 for the CPU chat |
+| `speed-card`, `speed-cpu` (`--speed`) | a prompt of about 1,200 tokens with a reply of up to 128, after one to warm up; three times on the card, once on the CPU | speeds came back; `offload-speed-card` and `offload-speed-cpu` check where the layers were |
+| `tune` (`--tune`) | `/api/tune` for the chat model | the tuning was saved, also when nothing was faster (not started with under two minutes left of `--max-minutes`); `offload-tune` wants layers on the card in every try |
+| `pull-big`, `big-model` (`--big-model`) | pulls the model and asks for the capital of France | it is bigger than the card's memory and the answer says Paris; `offload-big-model` wants some layers on the card and the rest in normal memory |
 | `loaded` | the engine's `/api/ps` | (information) |
 | `memory` | the free card memory the engine reads now | (information) |
 | `cleanup` | stops the engine and its runtimes, removes the temporary folder | |
 
-The variables `AMD_CHECK_DRM`, `AMD_CHECK_DEV`, `AMD_CHECK_KFD` and `AMD_CHECK_RUNTIME_SHA256` exist for the kit's own
+The variables `AMD_CHECK_DRM`, `AMD_CHECK_DEV`, `AMD_CHECK_KFD`, `AMD_CHECK_MINUTE_SECONDS` and `AMD_CHECK_RUNTIME_SHA256` exist for the kit's own
 tests, which run it against fake folders and a fake runtime; leave them unset on a real run. `AMD_CHECK_RUNTIME_SHA256`
 replaces the pinned digest of the runtime, so with it set the `download` step no longer checks the real archive.
 
