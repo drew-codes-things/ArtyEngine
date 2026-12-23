@@ -282,6 +282,46 @@ def test_a_model_larger_than_its_card_waits_for_the_busy_model_there(tmp_path, m
     pool.shutdown()
 
 
+def pool_with_two_models_of_which_only_the_second_is_measured(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 0)
+    pool.cards = lambda: [a_card(SMALL, "Small", 2 * each,
+                                 each * sum(process.poll() is None for process in launcher.launched[:2]))]
+    second, third = pool.acquire(pool.store.get("second"), CTX)[0], load(pool, "third")
+    pool.process_memory_by_card = lambda: {second.process.pid: {SMALL: each}}
+    return pool, second, third
+
+
+def test_a_model_larger_than_its_card_leaves_an_unmeasured_model_there_beside_a_measured_one(tmp_path, monkeypatch):
+    pool, measured, unmeasured = pool_with_two_models_of_which_only_the_second_is_measured(tmp_path, monkeypatch)
+    pool.release(measured, FOREVER)
+    monkeypatch.setattr(pool.config, "load_overhead_mb", 100)
+    monkeypatch.setattr(pool, "_cache_mb", lambda plan, model: 100_000)
+    load(pool, "first")
+    assert not measured.alive and unmeasured.alive and loaded(pool) == ["first:latest", "third:latest"]
+    pool.shutdown()
+
+
+def test_an_idle_model_stays_when_only_the_busy_one_could_free_the_least_a_larger_model_needs(tmp_path, monkeypatch):
+    pool, busy, idle = pool_with_two_models_of_which_only_the_second_is_measured(tmp_path, monkeypatch)
+    monkeypatch.setattr(pool.config, "load_overhead_mb", busy.estimate_mb + 1 - pool.config.fit_target_mb)
+    monkeypatch.setattr(pool, "_cache_mb", lambda plan, model: 100_000)
+    with pytest.raises(LoadError, match="busy"):
+        load(pool, "first")
+    assert idle.alive and busy.alive
+    pool.shutdown()
+
+
+def test_a_larger_model_needs_only_its_least_from_the_budget_beside_a_busy_one(tmp_path, monkeypatch):
+    settings = {"first": {"gpu": SMALL}, "second": {"gpu": BIG}}
+    pool, _, each = pool_with_small_card_holding(tmp_path, monkeypatch, settings, lambda each: 0)
+    pool.cards = lambda: [a_card(BIG, "Big", 10 * each), a_card(SMALL, "Small", least_on_card_mb(pool))]
+    busy, _ = pool.acquire(pool.store.get("second"), CTX)
+    pool.config.vram_budget_mb = busy.estimate_mb + least_on_card_mb(pool)
+    load(pool, "first", ctx=WIDE_CTX)
+    assert busy.alive and loaded(pool) == ["first:latest", "second:latest"]
+    pool.shutdown()
+
+
 @pytest.mark.parametrize("fixed", [{"gpu": split(1, 1)}, {"gpu": SMALL, "gpu_layers": "all"}, {"gpu": SMALL, "gpu_layers": 40},
                                    {"gpu": SMALL, "cpu_moe": True}, {"gpu": SMALL, "tensor_overrides": ["blk=CUDA0"]},
                                    {"gpu": SMALL, "fit": False}])
