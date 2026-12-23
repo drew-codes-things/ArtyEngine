@@ -39,8 +39,7 @@ class VoiceCallers:
         scheme, _, given = (authorization or "").partition(" ")
         if not self.owner_key_file or scheme.lower() != KEY_SCHEME or not given.strip():
             return False
-        key = self._owner_key()
-        return bool(key) and hmac.compare_digest(given.strip().encode(), key.encode())
+        return hmac.compare_digest(given.strip().encode(), self._owner_key().encode())
 
     def _owner_key(self) -> str:
         try:

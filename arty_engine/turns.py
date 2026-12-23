@@ -88,7 +88,6 @@ class TurnQueue:
             turn.waited = not turn.granted.is_set()
             if turn.waited and self._others_that_count(turn) >= self.limit:
                 del self.waiting[turn]
-                self._pump()
                 raise TurnRefused(QUEUE_FULL_STATUS, f"{self.limit} requests are already waiting for a slot (queue_limit); "
                                                      "ask again later", RETRY_AFTER_SECONDS)
             self._stop_background_in_the_way(now, busy, slots)
