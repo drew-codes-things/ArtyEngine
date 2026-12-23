@@ -50,6 +50,12 @@ The key in `owner_key_file` is accepted in both headers without an entry in `api
   longest hold counts. It may shorten its own hold and make any longer. A key with `manage` sets the time for everybody.
 - It can't choose the slot that answers it: an `id_slot` other than `-1` (any slot) answers 403 on every route that passes
   it on, since the slot may hold another caller's chat.
+- It can have a model it may use loaded again for everybody, by asking for another `num_ctx` or other load options, and a
+  load can unload an idle model to make room. Both wait for the answers in progress. Give such a key a `models` list to
+  keep it to the models it needs.
+- It reads `/api/ps`, `/api/status`, `/api/workers` and `/metrics` for the whole engine, with the models its `models` list
+  leaves out, and `GET /slots` for every slot of a model it may use, as the runtime gives it. The engine takes nothing out
+  of `/slots`, so hand out keys only to people who may know what the others run.
 
 ## Who may go first
 

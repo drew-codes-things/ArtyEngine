@@ -469,3 +469,23 @@ def test_only_a_managing_key_chooses_the_slot_that_answers(tmp_path, path, body)
         assert engine.upstream_requests()[-1]["body"]["id_slot"] == 0
     finally:
         engine.close()
+
+
+def test_a_key_without_manage_reads_the_state_of_the_whole_engine(tmp_path):
+    slots = {"json": [{"id": 0, "is_processing": False}]}
+    engine = RunningEngine(tmp_path, {"/slots": slots}, api_keys=KEYS, default_keep_alive="-1")
+    try:
+        ask(engine, "/api/generate", MANAGER, {"model": CHAT})
+        for path in ("/api/ps", "/api/status", "/metrics"):
+            status, answer = ask(engine, path, LIMITED)
+            assert status == 200 and (path == "/metrics" or CHAT in json.dumps(answer))
+        assert ask(engine, f"/slots?model={CHAT}", PLAIN) == (200, slots["json"])
+        assert ask(engine, f"/slots?model={CHAT}", LIMITED)[0] == 403
+    finally:
+        engine.close()
+
+
+def test_a_key_without_manage_may_have_a_model_loaded_with_another_context(running):
+    for context in (4096, 2048):
+        assert ask(running, "/api/generate", PLAIN, {"model": CHAT, "options": {"num_ctx": context}})[0] == 200
+    assert [runner.plan.ctx for runner in running.engine.pool.loaded()] == [2048] and len(running.launcher.launched) == 2
