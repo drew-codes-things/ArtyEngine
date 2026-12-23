@@ -26,6 +26,7 @@
 | `main_model` | empty | A model the engine keeps loaded ([below](#the-main-model-and-idle-models)); empty for none |
 | `prompt_disk_mb` | `2048` | The most disk all saved fixed prompts together may take ([below](#the-fixed-prompt-on-disk)); `0` turns saving off for every model |
 | `drain_seconds` | `0` | How long a request that is being answered may still take once its model is unloaded or the engine is stopped ([below](#unloading-while-a-model-is-answering)); `0` sets no limit on an unload and does not wait at all when the engine stops |
+| `api_keys` | `{}` | Named keys that requests must carry, stored as hashes, each with its own limits ([below](#api-keys)); empty for no keys |
 | `trainer_url` | empty | A controller that gets `/busy` and `/done` around GPU requests; empty for none |
 | `pull_rate_bytes` | `4000000` | Download cap for pulls in bytes per second; `0` for no cap |
 | `pull_keep_free_mb` | `2048` | A pull is refused (507) before it downloads anything when it would leave less than this free on the store's disk |
@@ -176,6 +177,32 @@ With `main_model` set, that model is kept warm:
 The trainer controller (`trainer_url`) is not told about a warm load, so it never interrupts training; the load only
 happens when the card has the memory free. A model set to `rpc: always` is not kept warm. `/api/status` shows the state
 under `main_model` (`loaded`, `waiting` with the reason, or `asleep`).
+
+## API keys
+
+Without `api_keys` the engine asks for no key. With at least one, every request needs a valid one, also from the engine's
+own machine; only `/` and `/health` stay open.
+
+```
+$ python3 -m arty_engine key laptop
+key (shown this once): arty-key-...
+add to api_keys in the engine config and restart the engine: {"laptop": {"hash": "sha256:..."}}
+```
+
+The config holds the hash only, and an entry with the key itself stops the engine at start. A client sends the key as
+`Authorization: Bearer <key>` or `x-api-key: <key>`. Each entry may also have:
+
+| Setting | What it does |
+|---|---|
+| `requests_per_minute` | Requests of any kind the key may start within 60 seconds |
+| `max_concurrent` | Requests of the key that may run at the same time |
+| `models` | The only models the key may use, by any name they answer to. The lists still show the others |
+| `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test and read the logs; without it those answer 403. It reaches every model, so it can't be combined with `models` |
+
+A missing or wrong key answers 401, something the key may not do 403, and a limit that is reached 429. The counts start
+again when the engine does. `arty-engine rename` and `arty-engine formats` send the key in the environment variable
+`ARTY_ENGINE_KEY`; the scripts in `tools` and `bench` send none. The random key each model runtime gets is separate and
+works as before.
 
 ## Unloading while a model is answering
 

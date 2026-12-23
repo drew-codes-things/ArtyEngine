@@ -13,7 +13,7 @@ import urllib.request
 import os
 import uuid
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
@@ -26,6 +26,7 @@ from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
+from .keys import KeyLimitReached, KeyRing, presented_key
 from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, RecentLog, RecentLogReader
 from .model_settings import LOADS_WITH
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
@@ -55,6 +56,9 @@ EXTERNAL_RUNTIME = "external"
 PROXY_HEADERS = ("via", "x-real-ip")
 LOCAL_HOSTNAMES = ("localhost", "127.0.0.1", "::1")
 SUCCESS = {"status": "success"}
+PATHS_WITHOUT_A_KEY = ("/", "/health")
+MANAGING_PATHS = ("/api/delete", "/api/pull", "/api/create", "/api/copy", "/api/rename", "/api/load-test", "/api/logs")
+KEY_NEEDED = "an API key is needed: send a valid one as Authorization: Bearer <key> or x-api-key"
 LAST_ANSWERS_SECONDS = 2
 MOST_LOG_FOLLOWERS = 8
 LOG_POLL_SECONDS = 0.5
@@ -147,6 +151,7 @@ class Engine:
         self.warm = WarmKeeper(self.pool, self.store)
         self.open_answers = OpenAnswers()
         self.recent_log = RecentLog()
+        self.keys = KeyRing(config.keys)
         self.log_followers = threading.BoundedSemaphore(MOST_LOG_FOLLOWERS)
 
     def report_leak_signs(self, model_name: str, splitter: translate.LeakSplitter | None) -> None:
@@ -297,8 +302,10 @@ class Engine:
                   if isinstance(values, dict) and names_model(values.get("draft"), old)]
         beside = [f"model_settings.{model}.{LOADS_WITH}: {listed}" for model, values in self.config.model_settings.items()
                   for listed in values.get(LOADS_WITH, []) if names_model(listed, old)]
+        allowed = [f"api_keys.{key.name}.models: {listed}" for key in self.config.keys for listed in key.models
+                   if names_model(listed, old)]
         return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] \
-            + drafts + beside
+            + drafts + beside + allowed
 
     def is_internal_name(self, name: str) -> bool:
         return self.is_internal(self.resolved_name(name))
@@ -616,11 +623,14 @@ def make_handler(engine: Engine):
                 if refusal:
                     log.warning("refused %s %s: %s", self.command, path, refusal)
                     raise ApiError(403, refusal)
-                if handler is None:
-                    raise ApiError(404, f"no route {self.command} {path}")
-                handler()
+                with self._key_in_use(path):
+                    if handler is None:
+                        raise ApiError(404, f"no route {self.command} {path}")
+                    handler()
             except ApiError as error:
                 self._fail(error.status, error.message)
+            except KeyLimitReached as error:
+                self._fail(429, str(error))
             except translate.RequestError as error:
                 self._fail(400, str(error))
             except (RelayError, recipes.RecipeError) as error:
@@ -635,6 +645,19 @@ def make_handler(engine: Engine):
             except Exception as error:
                 log.exception("%s %s failed", self.command, path)
                 self._fail(500, f"engine error: {error}")
+
+        def _key_in_use(self, path: str):
+            self.key = None
+            if not engine.keys.keys or path in PATHS_WITHOUT_A_KEY:
+                return nullcontext()
+            key = engine.keys.find(presented_key(self.headers))
+            if key is None:
+                log.warning("refused %s %s from %s: no valid API key", self.command, path, self.client_address[0])
+                raise ApiError(401, KEY_NEEDED)
+            if not key.manage and (path in MANAGING_PATHS or path.startswith(BLOBS_PREFIX)):
+                raise ApiError(403, f"the key {key.name} may not do {path}; that needs a key with manage")
+            self.key = key
+            return engine.keys.in_use(key)
 
         def _fail(self, status: int, message: str) -> None:
             if self._streaming:
@@ -665,6 +688,9 @@ def make_handler(engine: Engine):
             if refusal:
                 log.warning("refused HEAD %s: %s", path, refusal)
                 status = 403
+            elif engine.keys.keys and path not in PATHS_WITHOUT_A_KEY and engine.keys.find(presented_key(self.headers)) is None:
+                log.warning("refused HEAD %s from %s: no valid API key", path, self.client_address[0])
+                status = 401
             else:
                 found = not path.startswith(BLOBS_PREFIX) or recipes.has_blob(engine.store, path[len(BLOBS_PREFIX):])
                 status = 200 if found else 404
@@ -727,6 +753,8 @@ def make_handler(engine: Engine):
             return {"gpus": [{"index": index, **card.describe()} for index, card in enumerate(engine.pool.card_metrics())]}
 
         def _refuse_to_show_logs(self) -> str:
+            if self.key:
+                return ""
             if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
                 return "logs can hold private details, so only a request from the engine's own machine that no proxy passed on gets them"
             if hostname_of(self.headers.get("Host") or "") not in LOCAL_HOSTNAMES:
@@ -781,7 +809,7 @@ def make_handler(engine: Engine):
 
         def show(self):
             request = self._body()
-            model = engine.model(request.get("model") or request.get("name"))
+            model = self._model(request.get("model") or request.get("name"))
             if remote.is_remote(model):
                 self._send_json(200, model.show())
                 return
@@ -952,7 +980,7 @@ def make_handler(engine: Engine):
         def chat(self):
             request = self._body()
             marked = marked_messages(request)
-            model = engine.model(request.get("model"))
+            model = self._model(request.get("model"))
             keep_alive = engine.keep_alive(request, model)
             if request.get("_debug_render_only"):
                 self._render_only(request, model, keep_alive)
@@ -989,7 +1017,7 @@ def make_handler(engine: Engine):
 
         def generate(self):
             request = self._body()
-            model = engine.model(request.get("model"))
+            model = self._model(request.get("model"))
             keep_alive = engine.keep_alive(request, model)
             if not request.get("prompt") and self._load_or_unload_checked(request, model, keep_alive, generate=True):
                 return
@@ -1115,6 +1143,7 @@ def make_handler(engine: Engine):
 
         def _embed_vectors(self, request: dict, inputs: list[str]):
             model = engine.runnable_model(request.get("model"))
+            self._refuse_other_models(model)
             if not model.is_embedding:
                 raise ApiError(400, f'"{model.name}" does not support embeddings')
             keep_alive = engine.keep_alive(request, model)
@@ -1388,7 +1417,7 @@ def exit_on_terminate(*_) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
-                                            "arty-engine formats --help")
+                                            "arty-engine formats --help, arty-engine key --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")

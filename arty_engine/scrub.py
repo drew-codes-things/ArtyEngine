@@ -19,12 +19,13 @@ ARCHITECTURE_VALUE = re.compile(r"(?:architecture|tokenizer\.\w+\.model)[\"']?(?
 ARCHITECTURE_CONTEXT_CHARS = 80
 LINK = re.compile(r"https?://[^\s)\]>\"']+")
 HIDDEN = "(hidden)"
+ENGINE_KEY_PREFIX = "arty-key-"
 SECRET_NAMES = r"api[-_ ]?key|(?:access|auth|refresh)[-_ ]?token|secret(?:[-_ ]?key)?|password|passwd"
 NAMED_SECRET = re.compile(rf"((?:{SECRET_NAMES})[\"']?\s*[=:]\s*[\"']?|--(?:api-key|[a-z-]*token|password)\s+)[^\s\"',;&]+", re.IGNORECASE)
 TOKEN_VARIABLE = re.compile(r"(_TOKEN[\"']?\s*[=:]\s*[\"']?)[^\s\"',;&]+")
 AUTHORIZATION = re.compile(r"((?:authorization[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?)|\bbearer\s+(?=\S{8}))[^\s\"',;]+",
                            re.IGNORECASE)
-KNOWN_KEY_SHAPE = re.compile(r"\b(?:hf_|sk-|ghp_|github_pat_)[A-Za-z0-9_-]{8,}")
+KNOWN_KEY_SHAPE = re.compile(rf"\b(?:{ENGINE_KEY_PREFIX}|hf_|sk-|ghp_|github_pat_)[A-Za-z0-9_-]{{8,}}")
 LINK_LOGIN = re.compile(r"(://)[^/\s:@]+:[^/\s@]+(?=@)")
 LINK_SECRET = re.compile(r"([?&](?:token|key|sig|signature|policy|x-amz-[a-z-]+)=)[^&\s\"']+", re.IGNORECASE)
 

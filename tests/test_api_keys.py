@@ -1,0 +1,241 @@
+import json
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+from arty_engine import cli, keys, server
+from arty_engine.config import Config
+from arty_engine.keys import KeyLimitReached, KeyRing, hash_of, parse_api_keys
+from arty_engine.scrub import hide_secrets
+from engine_harness import RunningEngine
+
+CHAT, EMBEDDER = "qwen3:14b", "nomic-embed-text:latest"
+PLAIN, LIMITED, MANAGER = "made-up-plain-key", "made-up-limited-key", "made-up-manager-key"
+KEYS = {"plain": {"hash": hash_of(PLAIN)}, "limited": {"hash": hash_of(LIMITED), "models": ["nomic-embed-text"]},
+        "manager": {"hash": hash_of(MANAGER), "manage": True}}
+REPLIES = {"/v1/chat/completions": {"json": {"choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]}},
+           "/v1/embeddings": {"json": {"data": [{"index": 0, "embedding": [0.5]}], "usage": {}}}, "/props": {"json": {"a": 1}}}
+MESSAGES = [{"role": "user", "content": "hi"}]
+CHAT_ROUTES = [("/api/chat", {"messages": MESSAGES, "stream": False}), ("/api/generate", {"prompt": "hi", "stream": False}),
+               ("/api/generate", {}), ("/api/show", {}), ("/api/embed", {"input": "hi"}), ("/api/embeddings", {"prompt": "hi"}),
+               ("/v1/chat/completions", {"messages": MESSAGES}), ("/v1/completions", {"prompt": "hi"}),
+               ("/v1/embeddings", {"input": "hi"}), ("/v1/rerank", {}), ("/v1/messages", {}), ("/v1/responses", {}),
+               ("/v1/messages/count_tokens", {}), ("/completion", {"prompt": "hi"}), ("/tokenize", {}), ("/detokenize", {}),
+               ("/apply-template", {}), ("/infill", {}), ("/slots/0?action=erase", {}), ("/lora-adapters", {"adapters": []})]
+
+
+@pytest.fixture
+def running(tmp_path):
+    engine = RunningEngine(tmp_path, REPLIES, api_keys=KEYS, default_keep_alive="-1")
+    yield engine
+    engine.close()
+
+
+def ask(running, path, key="", body=None, method=None, headers=None) -> tuple[int, dict]:
+    sent = headers if headers is not None else ({"Authorization": f"Bearer {key}"} if key else {})
+    data = json.dumps(body).encode() if body is not None else None
+    request = urllib.request.Request(f"{running.url}{path}", data=data, method=method, headers=sent)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, parsed(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, parsed(error.read())
+
+
+def parsed(raw: bytes):
+    try:
+        return json.loads(raw) if raw else {}
+    except ValueError:
+        return raw.decode()
+
+
+def test_without_keys_in_the_config_nothing_asks_for_one(tmp_path):
+    engine = RunningEngine(tmp_path, REPLIES)
+    try:
+        assert ask(engine, "/api/tags")[0] == 200
+        assert ask(engine, "/api/tags", "any-key-at-all")[0] == 200
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("path,method,body", [("/api/tags", "GET", None), ("/v1/models", "GET", None), ("/api/status", "GET", None),
+                                              ("/api/chat", "POST", {"model": CHAT}), ("/api/delete", "DELETE", {"model": CHAT}),
+                                              ("/no/such/route", "GET", None), ("/api/blobs/sha256:00", "HEAD", None)])
+def test_a_request_without_a_valid_key_is_refused(running, path, method, body):
+    assert ask(running, path, "", body, method)[0] == 401
+    assert ask(running, path, "made-up-wrong-key", body, method)[0] == 401
+    assert running.launcher.launched == []
+
+
+def test_only_the_liveness_routes_stay_open(running):
+    assert ask(running, "/")[0] == 200 and ask(running, "/", method="HEAD")[0] == 200
+    assert ask(running, "/health") == (200, {"status": "ok"})
+
+
+@pytest.mark.parametrize("headers", [{"Authorization": f"Bearer {PLAIN}"}, {"authorization": f"bearer  {PLAIN}"}, {"X-Api-Key": PLAIN},
+                                     {"Authorization": "Basic bWFkZTp1cA==", "x-api-key": PLAIN}])
+def test_a_key_is_taken_from_either_header(running, headers):
+    assert ask(running, "/api/tags", headers=headers)[0] == 200
+
+
+@pytest.mark.parametrize("headers", [{"Authorization": PLAIN}, {"Authorization": f"Basic {PLAIN}"}, {"Authorization": "Bearer "},
+                                     {"Authorization": f"Bearer {hash_of(PLAIN)}"}, {"x-api-key": "\u00e9"}])
+def test_anything_else_is_not_a_key(running, headers):
+    assert ask(running, "/api/tags", headers=headers)[0] == 401
+
+
+def test_a_v1_refusal_has_the_openai_shape_and_never_repeats_the_key(running, caplog):
+    status, body = ask(running, "/v1/models", "made-up-wrong-key")
+    assert status == 401 and body["error"]["type"] == "authentication_error"
+    assert "made-up-wrong-key" not in json.dumps(body) + caplog.text
+
+
+def test_a_chat_with_a_key_reaches_the_runtime_with_the_runtime_s_own_key(running):
+    status, body = ask(running, "/api/chat", PLAIN, {"model": CHAT, "messages": MESSAGES, "stream": False})
+    assert status == 200 and body["message"]["content"] == "hi"
+    process = running.launcher.launched[0]
+    assert process.api_key and process.api_key != PLAIN and process.server.refused == []
+
+
+@pytest.mark.parametrize("path,body", CHAT_ROUTES)
+def test_a_key_with_a_model_list_gets_no_other_model_on_any_route(running, path, body):
+    status, answer = ask(running, path, LIMITED, {"model": CHAT, **body})
+    assert status == 403 and "the key limited may not use qwen3:14b" in json.dumps(answer)
+    assert running.launcher.launched == []
+
+
+def test_a_key_with_a_model_list_gets_its_model_and_no_unnamed_other_one(running):
+    assert ask(running, "/api/embed", LIMITED, {"model": EMBEDDER, "input": "hi"})[0] == 200
+    assert ask(running, f"/v1/models/{CHAT}", LIMITED)[0] == 403
+    assert ask(running, "/props", LIMITED)[0] == 200
+    running.engine.pool.unload(EMBEDDER)
+    ask(running, "/api/generate", PLAIN, {"model": CHAT})
+    assert ask(running, "/props", LIMITED)[0] == 403
+
+
+def test_a_model_list_follows_an_old_name(tmp_path):
+    allowed = {"limited": {"hash": hash_of(LIMITED), "models": ["old-embedder"]}}
+    engine = RunningEngine(tmp_path, REPLIES, api_keys=allowed, model_aliases={"old-embedder": EMBEDDER})
+    try:
+        assert ask(engine, "/api/show", LIMITED, {"model": EMBEDDER})[0] == 200
+        assert ask(engine, "/api/show", LIMITED, {"model": CHAT})[0] == 403
+        assert engine.engine.settings_naming("old-embedder:latest") == ["api_keys.limited.models: old-embedder"]
+        assert "old-embedder:latest" in engine.config.named_models()
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("path,method", [("/api/delete", "DELETE"), ("/api/delete/", "DELETE"), ("/api/pull", "POST"), ("/api/create", "POST"),
+                                         ("/api/copy", "POST"), ("/api/rename", "POST"), ("/api/load-test", "POST"),
+                                         ("/api/blobs/sha256:00", "POST"), ("/api/logs", "GET")])
+def test_only_a_managing_key_changes_the_store_or_reads_logs(running, path, method):
+    body = {} if method != "GET" else None
+    status, answer = ask(running, path, PLAIN, body, method)
+    assert status == 403 and "needs a key with manage" in answer["error"]
+    assert "needs a key with manage" not in json.dumps(ask(running, path, MANAGER, body, method)[1])
+
+
+def test_a_managing_key_reads_the_logs_from_another_machine(running, monkeypatch):
+    monkeypatch.setattr(server, "is_this_machine", lambda address: False)
+    assert ask(running, "/api/logs", MANAGER)[0] == 200
+
+
+def test_a_web_page_is_still_refused_with_a_key(running):
+    headers = {"Authorization": f"Bearer {PLAIN}", "Origin": "http://attacker.example"}
+    assert ask(running, "/api/tags", headers=headers)[0] == 403
+
+
+def test_the_limits_of_one_key_do_not_touch_another(tmp_path):
+    limited = {"limited": {"hash": hash_of(LIMITED), "requests_per_minute": 2}, "plain": {"hash": hash_of(PLAIN)}}
+    engine = RunningEngine(tmp_path, REPLIES, api_keys=limited)
+    try:
+        assert [ask(engine, "/api/version", LIMITED)[0] for _ in range(3)] == [200, 200, 429]
+        assert [ask(engine, "/api/version", PLAIN)[0] for _ in range(3)] == [200, 200, 200]
+    finally:
+        engine.close()
+
+
+def test_a_key_at_its_running_limit_waits_for_its_own_request(tmp_path):
+    started, may_finish = threading.Event(), threading.Event()
+
+    def slow(body):
+        started.set()
+        may_finish.wait(20)
+        return REPLIES["/v1/chat/completions"]
+    engine = RunningEngine(tmp_path, {"/v1/chat/completions": slow},
+                           api_keys={"limited": {"hash": hash_of(LIMITED), "max_concurrent": 1}})
+    chat = {"model": CHAT, "messages": MESSAGES, "stream": False}
+    try:
+        asking = threading.Thread(target=ask, args=(engine, "/api/chat", LIMITED, chat))
+        asking.start()
+        assert started.wait(20)
+        assert ask(engine, "/api/version", LIMITED)[0] == 429
+        may_finish.set()
+        asking.join(20)
+        engine.engine.open_answers.wait_until_sent(20)
+        assert ask(engine, "/api/chat", LIMITED, chat)[0] == 200
+    finally:
+        may_finish.set()
+        engine.close()
+
+
+def test_the_minute_moves_along_and_a_failed_request_gives_its_place_back():
+    clock = [0.0]
+    ring = KeyRing(parse_api_keys({"a": {"hash": hash_of("x"), "requests_per_minute": 1, "max_concurrent": 1}}), lambda: clock[0])
+    key = ring.find("x")
+    with pytest.raises(RuntimeError):
+        with ring.in_use(key):
+            raise RuntimeError("broken on purpose")
+    clock[0] = 59.0
+    with pytest.raises(KeyLimitReached, match="try again in 2 s"):
+        with ring.in_use(key):
+            pass
+    clock[0] = 60.0
+    with ring.in_use(key):
+        with pytest.raises(KeyLimitReached, match="1 request.s. running"):
+            with ring.in_use(key):
+                pass
+
+
+def test_every_hash_is_compared_the_constant_time_way(monkeypatch):
+    compared = []
+    monkeypatch.setattr(keys.hmac, "compare_digest", lambda left, right: compared.append(left) or left == right)
+    ring = KeyRing(parse_api_keys(KEYS))
+    assert ring.find(PLAIN).name == "plain" and len(compared) == len(KEYS)
+
+
+@pytest.mark.parametrize("entry,problem", [
+    ({"a": "text"}, "must be an object"), ({"": {"hash": hash_of("x")}}, "needs a name"), ({"a": {}}, "hash"),
+    ({"a": {"hash": "abc"}}, "hash"), ({"a": {"hash": hash_of("x"), "key": "made-up-secret"}}, "only takes its hash"),
+    ({"a": {"hash": hash_of("x"), "rate": 5}}, "unknown settings rate"),
+    ({"a": {"hash": hash_of("x"), "max_concurrent": 0}}, "max_concurrent"),
+    ({"a": {"hash": hash_of("x"), "requests_per_minute": True}}, "requests_per_minute"),
+    ({"a": {"hash": hash_of("x"), "models": []}}, "would allow no model"),
+    ({"a": {"hash": hash_of("x"), "models": "qwen3"}}, "models"),
+    ({"a": {"hash": hash_of("x"), "manage": "yes"}}, "manage"),
+    ({"a": {"hash": hash_of("x"), "manage": True, "models": ["qwen3"]}}, "can't have models"),
+    ({"a": {"hash": hash_of("x")}, "b": {"hash": hash_of("x")}}, "same hash"), (["a"], "must be an object"),
+])
+def test_a_broken_entry_stops_the_engine_without_showing_a_key(entry, problem):
+    with pytest.raises(ValueError, match=problem) as raised:
+        Config(api_keys=entry)
+    assert "made-up-secret" not in str(raised.value)
+
+
+def test_the_key_command_makes_a_key_whose_entry_lets_it_in(capsys):
+    assert cli.run(["key", "laptop"]) == 0
+    shown, entry = capsys.readouterr().out.splitlines()
+    key = shown.rsplit(" ", 1)[1]
+    ring = KeyRing(Config(api_keys=json.loads(entry[entry.index("{"):])).keys)
+    assert ring.find(key).name == "laptop" and key not in entry
+    assert hide_secrets(f"started with {key}") == "started with (hidden)"
+
+
+def test_the_commands_that_ask_the_engine_send_the_key_of_the_environment(running, monkeypatch, capsys):
+    monkeypatch.delenv(keys.KEY_VARIABLE, raising=False)
+    rename = ["rename", EMBEDDER, "--label", "Embedder", "--engine", running.url]
+    assert cli.run(rename) == 1 and "API key is needed" in capsys.readouterr().err
+    monkeypatch.setenv(keys.KEY_VARIABLE, MANAGER)
+    assert cli.run(rename) == 1 and "API key is needed" not in capsys.readouterr().err

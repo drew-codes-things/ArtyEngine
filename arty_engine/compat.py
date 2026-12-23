@@ -366,6 +366,19 @@ def engine_samples(loaded: int, workers: list[dict]) -> list[str]:
 
 class CompatRoutes:
     engine = None
+    key = None
+
+    def _model(self, name):
+        model = self.engine.model(name)
+        self._refuse_other_models(model)
+        return model
+
+    def _refuse_other_models(self, model) -> None:
+        if self.key and self.key.models and not any(self._names(listed, model) for listed in self.key.models):
+            raise RelayError(403, f"the key {self.key.name} may not use {model.name}")
+
+    def _names(self, listed: str, model) -> bool:
+        return self.engine.resolved_name(listed) == model.name
 
     def _query(self) -> dict:
         return {key: values[-1] for key, values in parse_qs(urlsplit(self.path).query).items()}
@@ -432,7 +445,7 @@ class CompatRoutes:
                 raise relay_cut(events, "")
 
     def _openai_model(self, request: dict):
-        model = self.engine.model(request.get("model"))
+        model = self._model(request.get("model"))
         return model, self.engine.keep_alive(request, model)
 
     def _with_local(self, model, request: dict, keep_alive, work):
@@ -479,7 +492,7 @@ class CompatRoutes:
 
     def v1_model(self):
         name = unquote(urlsplit(self.path).path[len(f"{OPENAI_PREFIX}models/"):])
-        self._send_json(200, model_entry(self.engine.model(name)))
+        self._send_json(200, model_entry(self._model(name)))
 
     def v1_chat(self):
         request = self._body()
@@ -606,9 +619,10 @@ class CompatRoutes:
     def _named_model(self, request: dict | None = None):
         name = (request or {}).get("model") or self._query().get("model")
         if name:
-            return self.engine.model(name)
+            return self._model(name)
         loaded = self.engine.pool.loaded()
         if len(loaded) == 1:
+            self._refuse_other_models(loaded[0].plan.model)
             return loaded[0].plan.model
         raise RelayError(400, "name the model with ?model=<name> (it is needed when not exactly one model is loaded)")
 

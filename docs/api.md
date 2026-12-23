@@ -18,7 +18,7 @@
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
 | `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), and `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk). `GET /api/status?gpu=true` adds `gpus` ([below](#gpu-readings)) |
-| `GET /api/logs` | The engine's own log or, with `?model=<name>`, one model's runtime log; `follow=true` keeps sending new lines ([below](#logs)). Only from the engine's own machine (403) |
+| `GET /api/logs` | The engine's own log or, with `?model=<name>`, one model's runtime log; `follow=true` keeps sending new lines ([below](#logs)). Only from the engine's own machine, or with a key that may manage (403) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
 | `GET /v1/models`, `GET /v1/models/<name>` | The models, the OpenAI way |
 | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` | Passed to the model's runtime with the model's own parameters as defaults; streamed as server-sent events; remote models answer chats |
@@ -51,6 +51,9 @@ not only an error event, has its whole text cleaned of the runtime's names as it
 line over 8 MB gets no `event: error`, because that line may have been the end; and a real end over 8 MB that is
 followed by anything else, such as a keepalive, or that arrives without its newline, gets a false `event: error`.
 
+With `api_keys` in the config, a request without a valid key answers 401, one the key may not make 403, and one over the
+key's limits 429 ([configuration.md](configuration.md#api-keys)).
+
 Every answer carries `Server: arty-engine/<version>`.
 
 ## GPU readings
@@ -73,7 +76,8 @@ At most 8 requests follow at once (429).
 
 Keys, passwords, tokens and logins in links are replaced by `(hidden)`, which goes by how they are usually written, so a
 secret in an unusual form can still get through. A log can also hold file paths and other private details, so it is only served
-to a request from the engine's own machine, under a localhost address, that no proxy passed on.
+to a request from the engine's own machine, under a localhost address, that no proxy passed on. With
+[`api_keys`](configuration.md#api-keys) set, a key with `manage` is needed instead, and gets it from anywhere.
 
 ## Marking the fixed prompt
 
