@@ -846,3 +846,11 @@ def test_a_container_that_sees_only_its_own_root_is_read_at_the_root(tmp_path):
     assert gpu.cgroup_room_mb(root, listing) == 1536
     assert gpu.cgroup_room_mb(root, tmp_path / "unreadable") == 1536
     assert gpu.cgroup_room_mb(tmp_path / "empty", tmp_path / "unreadable") is None
+
+
+def test_a_default_left_out_of_the_config_is_told_from_the_same_value_written_in_it(tmp_path):
+    path = tmp_path / "engine.json"
+    path.write_text(json.dumps({"batch": 1024, "kv_cache_type": "q8_0"}))
+    config = load_config(str(path))
+    assert [config.is_given(name) for name in ("batch", "kv_cache_type", "ubatch")] == [True, True, False]
+    assert (config.batch, config.kv_cache_type, config.ubatch) == (Config().batch, Config().kv_cache_type, Config().ubatch)

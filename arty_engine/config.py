@@ -49,6 +49,17 @@ class ImpliedContext(int):
     pass
 
 
+class ImpliedCount(int):
+    pass
+
+
+class ImpliedText(str):
+    pass
+
+
+IMPLIED = (ImpliedContext, ImpliedCount, ImpliedText)
+
+
 @dataclass
 class Config:
     listen: str = DEFAULT_LISTEN
@@ -61,10 +72,10 @@ class Config:
     load_overhead_mb: int = 700
     default_ctx: int = ImpliedContext(12288)
     auto_ctx: bool | None = None
-    kv_cache_type: str = "q8_0"
+    kv_cache_type: str = ImpliedText("q8_0")
     flash_attn: str = "auto"
-    batch: int = 1024
-    ubatch: int = 512
+    batch: int = ImpliedCount(1024)
+    ubatch: int = ImpliedCount(512)
     parallel: int | str = 1
     queue_limit: int = 256
     background_wait_seconds: int = 600
@@ -134,7 +145,10 @@ class Config:
 
     @property
     def default_ctx_given(self) -> bool:
-        return not isinstance(self.default_ctx, ImpliedContext)
+        return self.is_given("default_ctx")
+
+    def is_given(self, setting: str) -> bool:
+        return not isinstance(getattr(self, setting), IMPLIED)
 
     @property
     def runtime_folder(self) -> Path:

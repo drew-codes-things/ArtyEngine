@@ -52,6 +52,7 @@ class Guess:
     setting: str = OFF
     why: str = ""
     arguments: tuple = ()
+    is_settled: bool = False
 
     def describe(self) -> dict:
         return {"setting": self.setting, "on": bool(self.arguments), "why": self.why}
@@ -193,7 +194,7 @@ class GuessAhead:
         setting = plan.settings.get(GUESS_AHEAD, AUTO)
         off = self.ruled_out(plan, setting, resolve)
         if off:
-            return Guess(setting, off)
+            return Guess(setting, off, is_settled=True)
         record = self.records.get(plan.model.name)
         if setting == ON:
             return self._switched_on(plan, record)
@@ -208,9 +209,9 @@ class GuessAhead:
         if problem == HELP_UNREAD:
             threading.Thread(target=self.learn_lookup, args=(plan.runtime,), name="runtime-help", daemon=True).start()
         if problem:
-            return Guess(ON, problem)
+            return Guess(ON, problem, is_settled=True)
         differed = record is not None and record.get("same_text") is False
-        return Guess(ON, f"{SET_ON}; {DIFFERED}" if differed else SET_ON, lookup.arguments)
+        return Guess(ON, f"{SET_ON}; {DIFFERED}" if differed else SET_ON, lookup.arguments, True)
 
     def _as_measured(self, plan, record: dict) -> Guess:
         if installed_server(plan.runtime) is None:
@@ -225,7 +226,7 @@ class GuessAhead:
         if changed:
             return Guess(AUTO, f"the measurement is void because the {' and the '.join(changed)} changed; "
                                f"run {COMMAND} {plan.model.name}")
-        return Guess(AUTO, record["why"], tuple(record["arguments"]) if record["helps"] else ())
+        return Guess(AUTO, record["why"], tuple(record["arguments"]) if record["helps"] else (), True)
 
     def ruled_out(self, plan, setting: str, resolve=None) -> str:
         if setting == OFF:

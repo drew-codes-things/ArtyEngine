@@ -38,6 +38,7 @@ from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, 
 from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, TemplateDonors, iso_time, parse_name, roots_in_older_layout
+from .tuning import DEFAULT_TOTAL_SECONDS, DEFAULT_TRY_SECONDS, Limits
 from .turns import BACKGROUND, INTERIM_ANSWER, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
 from .warm import WarmKeeper
 
@@ -507,12 +508,13 @@ def ps_entry(runner: Runner) -> dict:
             "expires_at": iso_time(expires) if expires else FAR_FUTURE, "size_vram": measured * gpu.MIB if measured else size,
             "context_length": runner.plan.ctx, "context_origin": runner.plan.ctx_origin,
             "context_free_mb": runner.plan.ctx_free_mb, "context_placement": runner.plan.ctx_placement,
-            "context_note": runner.plan.ctx_note, "speculative": runner.plan.speculative.draft or runner.plan.speculative.spec_type or "",
+            "context_note": runner.plan.ctx_note, "speculative": runner.plan.guessing.draft or runner.plan.guessing.spec_type or "",
             "rpc_workers": [{"label": worker.label, "address": worker.address} for worker in runner.plan.workers],
             "runtime": runner.plan.runtime_name, "runtime_release": runtime_release_name(runner.plan.runtime.runner_binary),
             "processor": processor_entry(runner),
             "load_mode": {"mode": runner.plan.run.get("load_mode"), "why": runner.plan.load_choice.why},
             "slots": runner.slots, "slots_note": runner.plan.slots_note,
+            "tuned": runner.plan.tuned.describe(),
             "load_seconds": round(runner.load_seconds, 3), "guess_ahead": runner.plan.guess.describe()}
 
 
@@ -735,6 +737,7 @@ def make_handler(engine: Engine):
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
                             "/api/formats": self.formats,
                             "/api/rename": self.rename, "/api/load-test": self.load_test, "/api/guess-test": self.guess_test,
+                            "/api/tune": self.tune,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
                             "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/apply-template": self.apply_template,
@@ -777,7 +780,8 @@ def make_handler(engine: Engine):
                                   "loaded": engine.loaded_entries(), "workers": engine.pool.workers_status(),
                                   "queue": engine.turns.status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
-                                  "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe()})
+                                  "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe(),
+                                  "tuning": engine.pool.tuning.describe()})
 
         def show(self):
             request = self._body()
@@ -841,23 +845,36 @@ def make_handler(engine: Engine):
                                 "from Hugging Face pulls, /api/create and /api/copy")
 
         def load_test(self):
-            self._test_on_an_idle_engine("a load test", engine.pool.time_load_modes)
+            self._run_test("load test", lambda model, request: engine.pool.time_load_modes(model))
 
         def guess_test(self):
-            self._test_on_an_idle_engine("a guess test", partial(guesstest.measure, engine.pool))
+            self._run_test("guess test", lambda model, request: guesstest.measure(engine.pool, model))
 
-        def _test_on_an_idle_engine(self, what: str, test):
+        def tune(self):
+            self._run_test("tuning", self._tune_model)
+
+        def _tune_model(self, model, request: dict) -> dict:
+            try:
+                limits = Limits(request.get("try_seconds", DEFAULT_TRY_SECONDS), request.get("total_seconds", DEFAULT_TOTAL_SECONDS))
+            except ValueError as error:
+                raise ApiError(400, str(error)) from error
+            options = translate.merged_options(model.params, None)
+            return engine.pool.tune(model, limits, options.get("num_gpu") == 0, translate.load_settings(options),
+                                    ClientWatch(self.connection, self._begin_answer).gone)
+
+        def _run_test(self, test: str, run) -> None:
             if not is_this_machine(self.client_address[0]):
-                raise ApiError(403, f"{what} unloads idle models, so only a request from the engine's own machine starts one")
+                raise ApiError(403, f"a {test} unloads idle models, so only a request from the engine's own machine starts one")
             if came_through_a_proxy(self.headers):
-                raise ApiError(403, f"{what} unloads idle models, so a request passed on by a proxy does not start one")
-            model = engine.runnable_model(self._body().get("model"))
+                raise ApiError(403, f"a {test} unloads idle models, so a request passed on by a proxy does not start one")
+            request = self._body()
+            model = engine.runnable_model(request.get("model"))
             if remote.is_remote(model):
                 raise ApiError(400, f"{model.name} is loaded by a remote server, so there is nothing to time here")
             request_id = uuid.uuid4().hex
             engine.trainer.busy(request_id)
             try:
-                result = test(model)
+                result = run(model, request)
             except LoadTestRefused as error:
                 raise ApiError(409, str(error)) from error
             except LoadError as error:
@@ -1389,7 +1406,7 @@ def exit_on_terminate(*_) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
-                                            "arty-engine formats --help")
+                                            "arty-engine formats --help, arty-engine tune --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")

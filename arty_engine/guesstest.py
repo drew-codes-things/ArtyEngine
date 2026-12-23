@@ -12,11 +12,10 @@ from functools import partial
 from http.client import HTTPException
 from pathlib import Path
 
-from .config import DEFAULT_RUNTIME_NAME, SpeculativeSettings, load_config
+from .config import load_config
 from .guessahead import AUTO, UNKNOWN_CARD, Guess
-from .model_settings import RPC_ALWAYS, RPC_NEVER, RUNTIME_CHOICE
 from .rename import error_text
-from .runner import STOP_GRACE_SECONDS, TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool, slots_of
+from .runner import GUESS_TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool, slots_of
 
 log = logging.getLogger("arty-engine.guess-test")
 
@@ -145,11 +144,8 @@ def own_memory_mb(pid: int) -> int | None:
 
 
 def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int) -> dict:
-    runner = pool._launch(replace(plan, purpose=TEST), estimate)
-    with pool.state:
-        pool.loading[id(runner)] = runner
     thinks = "thinking" in plan.model.capabilities
-    try:
+    with pool._test_runner(plan, estimate) as runner:
         ask_together(pool, runner, [chat(prompt_for(THROWN_AWAY_KIND, ALL_RUNS + run), thinks)])
         replies = {kind: ask_together(pool, runner, [chat(prompt_for(kind, run), thinks)])[0] for kind in KIND_PROMPTS}
         timings = {kind: reply["timings"] for kind, reply in replies.items()}
@@ -159,10 +155,6 @@ def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int) -> dict
                     "texts": {kind: said(reply) for kind, reply in replies.items()}}
         checks = run_checks(pool, runner, slots) if run == 0 else {}
         return {**measured, "checks": checks, "card_mb": runner.vram_mb() or None, "ram_mb": own_memory_mb(runner.process.pid)}
-    finally:
-        pool._stop(runner)
-        with pool.state:
-            pool.loading.pop(id(runner), None)
 
 
 def run_checks(pool: RunnerPool, runner: Runner, slots: int) -> dict:
@@ -230,25 +222,8 @@ def judged(rounds: list) -> dict:
 
 
 def measure(pool: RunnerPool, model) -> dict:
-    if not pool.test_lock.acquire(blocking=False):
-        raise LoadTestRefused("a load test or guess test is already running")
-    try:
-        read_help_without_the_load_lock(pool, model)
-        if not pool.load_lock.acquire(timeout=STOP_GRACE_SECONDS):
-            raise LoadTestRefused("a model is loading; start the guess test when it is done")
-        try:
-            return _measure(pool, model)
-        finally:
-            pool.load_lock.release()
-    finally:
-        pool.test_lock.release()
-
-
-def read_help_without_the_load_lock(pool: RunnerPool, model) -> None:
-    name = pool.config.settings_for(model.name, pool.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
-    plan = LaunchPlan(model=model, ctx=0, speculative=SpeculativeSettings(), runtime=pool._configured_runtime(name),
-                      runtime_name=name)
-    pool.guesses.learn_lookup(pool._installed_runtime(plan) if plan.uses_named_runtime else plan.runtime)
+    with pool._test_turn(GUESS_TEST, partial(pool.read_runtime_help, model)):
+        return _measure(pool, model)
 
 
 def _measure(pool: RunnerPool, model) -> dict:
@@ -260,11 +235,9 @@ def _measure(pool: RunnerPool, model) -> dict:
     identity = None if problem else pool.guesses.identity(plan)
     if identity is None:
         raise LoadTestRefused(f"there is nothing to measure for {model.name}: {problem or UNKNOWN_CARD}")
-    spreads = bool(pool.health.workers) and plan.rpc_mode != RPC_NEVER and (
-        plan.rpc_mode == RPC_ALWAYS or pool.full_estimate_mb(plan) > pool.config.vram_budget_mb)
-    if spreads:
+    if pool._would_use_workers(plan):
         raise LoadTestRefused(f"there is nothing to measure for {model.name}: it is spread over rpc workers")
-    pool._unload_everything_idle("the guess test")
+    pool._unload_everything_idle(GUESS_TEST)
     estimate = pool.estimate_mb(plan)
     plan = replace(plan, thread_choice=pool._thread_choice(plan))
     slots = slots_of(pool.config, plan)

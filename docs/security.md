@@ -41,9 +41,9 @@ that adds no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
 
 ## The load test
 
-`POST /api/load-test` unloads idle models and loads one several times. It is open without a key to every request that
-comes from a loopback address. A reverse proxy or tunnel on the same machine connects from loopback as well, so the
-engine cannot tell whom it speaks for by the address. Requests with a header that proxies add (`Forwarded`, any
-`X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of these still passes: block
-`/api/load-test` in the proxy, or have it require a login. `POST /api/guess-test`, which unloads idle models to measure
-[guessing ahead](configuration.md#guessing-ahead), is open in the same way and needs the same care.
+`POST /api/load-test`, `POST /api/guess-test` ([guessing ahead](configuration.md#guessing-ahead)) and `POST /api/tune`
+([tuning](configuration.md#tuning-a-model-for-this-machine)) unload idle models and load one several times. They are open
+without a key to every request that comes from a loopback address. A reverse proxy or tunnel on the same machine
+connects from loopback as well, so the engine cannot tell whom it speaks for by the address. Requests with a header that
+proxies add (`Forwarded`, any `X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of
+these still passes: block the three routes in the proxy, or have them require a login.

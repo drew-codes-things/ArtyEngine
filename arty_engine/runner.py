@@ -18,24 +18,28 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
 
-from . import gpu, loadmode, rpc
-from .autoctx import (ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING, PLACEMENT_GPU_AND_RAM,
-                      AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB, choose_on_cards, choose_spilled, gpu_usable_mb,
-                      kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
+from . import gpu, loadmode, rpc, tuning
+from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING,
+                      PLACEMENT_GPU_AND_RAM, UNKNOWN_CACHE_TYPE_BYTES, AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB,
+                      choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
 from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
-from .config import DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, depth_below
+from .config import (DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, configured_for,
+                     depth_below)
 from .durations import FOREVER, parse_keep_alive
 from .gguf import GgufError, whole_number
+from .guessahead import ON as GUESSING_ON
 from .guessahead import Guess, GuessAhead
 from .loadmode import LoadChoice, LoadRecords
-from .model_settings import (AUTO_PARALLEL, FAIL, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
-                             layout_arguments, layout_for, run_arguments, run_settings, sizing_slots)
+from .model_settings import (AUTO_PARALLEL, FAIL, GUESS_AHEAD, IDLE_SETTING, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER,
+                             RUNTIME_CHOICE, layout_arguments, layout_for, run_arguments, run_settings, sizing_slots)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
 from .store import Model, ModelNotFound, ModelStore, parse_name
-from .translate import THINKING_SWITCH
+from .translate import THINKING_SWITCH, now_iso
+from .tuning import (BATCH, CACHE_TYPE, GUESSING, MEMORY_KEYS, SPEC_TYPE, SPLIT, THREADS, Findings, Limits, Speeds, Stage,
+                     TryFailed, TryInterrupted, TunedChoice, TuningRecords)
 
 log = logging.getLogger("arty-engine.runner")
 
@@ -57,8 +61,12 @@ LOG_DRAIN_SECONDS = 2
 DEATH_WAIT_SECONDS = 3.0
 DEATH_POLL_SECONDS = 0.1
 LOAD_TIMES_FILE = "load_times.json"
+TUNING_FILE = "tuning.json"
+TUNING_FOLDER = "tuning"
+MEASURE_POLL_SECONDS = 0.1
 FIRST_ANSWER_TIMEOUT_SECONDS = 120
 WARM, TEST = "warm", "test"
+LOAD_TEST, GUESS_TEST, TUNING = "load test", "guess test", "tuning"
 LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
@@ -175,6 +183,14 @@ def slots_the_runtime_gets(config: Config, plan) -> int:
     return gate_slots(slots_of(config, plan) if by_hand is None else by_hand)
 
 
+def has_several_auto_slots(config: Config, plan) -> bool:
+    return asks_for_auto_slots(config, plan) and plan.fitted_slots > 1
+
+
+def fewer_slots(plan) -> list[int]:
+    return [count for count in FEWER_AUTO_SLOTS if count < plan.fitted_slots]
+
+
 def gate_slots(asked) -> int:
     try:
         count = int(asked)
@@ -228,6 +244,9 @@ class LaunchPlan:
     guess: Guess = Guess()
     fitted_slots: int = 1
     slots_note: str = ""
+    tuned: TunedChoice = TunedChoice()
+    ready_by: float | None = None
+    asker_left: Callable[[], bool] | None = None
 
     @property
     def key(self) -> tuple:
@@ -247,7 +266,12 @@ class LaunchPlan:
     @property
     def run(self) -> dict:
         chosen_mode = {"load_mode": self.load_choice.mode} if self.load_choice.mode else {}
-        return {**self.thread_choice.settings, **chosen_mode, **run_settings(self.settings), **self.load_options}
+        return {**self.thread_choice.settings, **chosen_mode, **run_settings(self.tuned.settings), **run_settings(self.settings),
+                **self.load_options}
+
+    @property
+    def guessing(self) -> SpeculativeSettings:
+        return replace(self.speculative, spec_type=self.tuned.settings.get(SPEC_TYPE, self.speculative.spec_type))
 
     @property
     def weight_files(self) -> list[Path]:
@@ -347,7 +371,8 @@ def is_reranker(model: Model) -> bool:
 
 def layout_of(plan: LaunchPlan) -> dict:
     asked = {key: plan.load_options[key] for key in ("gpu_layers", "main_gpu") if key in plan.load_options}
-    return {**layout_for(plan.settings, with_workers=bool(plan.workers)), **asked}
+    by_hand = {**layout_for(plan.settings, with_workers=bool(plan.workers)), **asked}
+    return {**layout_for(plan.tuned.settings, with_workers=False), **by_hand}
 
 
 def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
@@ -420,7 +445,7 @@ def start_settings(config: Config, backend_name: str, plan: LaunchPlan) -> str:
 
 
 def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) -> list[str]:
-    settings = plan.speculative
+    settings = plan.guessing
     arguments = []
     if plan.draft_path:
         arguments += ["--model-draft", str(plan.draft_path), "-ngld", "all", "--spec-draft-n-max", str(settings.draft_max),
@@ -476,6 +501,8 @@ class RunnerPool:
         self.drop_cache = drop_cache or (loadmode.drop_from_cache if hasattr(os, "posix_fadvise") else None)
         self.state_dir = Path(config.state_dir)
         self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
+        self.tuning = TuningRecords(self.state_dir / TUNING_FILE)
+        self.card_names = gpu.nvidia_names if self.backend.name in gpu.NVIDIA_BACKENDS else list
         self.prompts = PromptKeeper(self, self.state_dir / SLOTS_FOLDER, safe_file_name)
         self.guesses = GuessAhead(config, self.backend, self.state_dir / GUESS_FILE,
                                   partial(start_settings, self.config, self.backend.name))
@@ -589,29 +616,37 @@ class RunnerPool:
     def _measured_context(self, model: Model, settings: dict, speculative: SpeculativeSettings,
                           cpu_only: bool) -> tuple[AutoContext | None, str]:
         run = run_settings(settings)
-        cache_type = run.get("kv_cache_type", self.config.kv_cache_type)
-        parallel, ubatch = sizing_slots(run.get("parallel", self.config.parallel)), run.get("ubatch", self.config.ubatch)
-        models = [model] + ([self.store.get(self.resolve_name(speculative.draft))] if speculative.draft else [])
-        shapes = tuple(kv_shape(found.gguf, parallel, ubatch) for found in models)
+        shapes = self._cache_shapes(model, run, speculative)
         if any(shape.is_unknown for shape in shapes):
             return None, SHAPE_NOTE
         try:
-            weights_mb, off_device_mb = self._weights_mb(model, speculative)
+            weights = self._weights_mb(model, speculative)
             reading = self._memory_reading(model.name, settings, cpu_only)
         except (OSError, ValueError, ModelNotFound) as error:
             log.warning("could not read memory to size the context of %s (%s); using default_ctx", model.name, error)
             return None, UNREADABLE_NOTE
         if reading is None:
             return None, UNREADABLE_NOTE
+        return self._best_context(model, settings, cpu_only, self._sizing_inputs(model, run, shapes, weights, reading, cpu_only))
+
+    def _cache_shapes(self, model: Model, run: dict, speculative: SpeculativeSettings) -> tuple:
+        parallel, ubatch = sizing_slots(run.get("parallel", self.config.parallel)), run.get("ubatch", self.config.ubatch)
+        models = [model] + ([self.store.get(self.resolve_name(speculative.draft))] if speculative.draft else [])
+        return tuple(kv_shape(found.gguf, parallel, ubatch) for found in models)
+
+    def _sizing_inputs(self, model: Model, run: dict, shapes: tuple, weights: tuple[int, int], reading: MemoryReading,
+                       cpu_only: bool) -> SizingInputs:
+        cache_type = run.get("kv_cache_type", self.config.kv_cache_type)
         limit = model.context_length or UNKNOWN_LIMIT_FOR_DEFAULT
-        inputs = SizingInputs(shapes=shapes, cache_type=cache_type, weights_mb=weights_mb, off_device_mb=off_device_mb,
-                              expert_mb=int(model.gguf.expert_bytes / gpu.MIB), reading=reading, cpu_only=cpu_only,
-                              model_limit=model.context_length, overhead_mb=self.config.load_overhead_mb, ubatch=ubatch,
-                              heads=largest_count(model.gguf.arch_value("attention.head_count")),
-                              flash_attention=self._flash_attention_applies(run, cache_type, model.name),
-                              good_enough=min(self.config.default_ctx, limit),
-                              fixed_mb=VISION_BUFFER_MB if model.projector_path else 0)
-        return self._best_context(model, settings, cpu_only, inputs)
+        weights_mb, off_device_mb = weights
+        return SizingInputs(shapes=shapes, cache_type=cache_type, weights_mb=weights_mb, off_device_mb=off_device_mb,
+                            expert_mb=int(model.gguf.expert_bytes / gpu.MIB), reading=reading, cpu_only=cpu_only,
+                            model_limit=model.context_length, overhead_mb=self.config.load_overhead_mb,
+                            ubatch=run.get("ubatch", self.config.ubatch),
+                            heads=largest_count(model.gguf.arch_value("attention.head_count")),
+                            flash_attention=self._flash_attention_applies(run, cache_type, model.name),
+                            good_enough=min(self.config.default_ctx, limit),
+                            fixed_mb=VISION_BUFFER_MB if model.projector_path else 0)
 
     def _best_context(self, model: Model, settings: dict, cpu_only: bool, inputs: SizingInputs) -> tuple[AutoContext | None, str]:
         chosen = choose_on_cards(inputs)
@@ -901,25 +936,35 @@ class RunnerPool:
         return loaded_mb + estimate <= self.config.vram_budget_mb and (card is None or card.free_mb >= estimate)
 
     def time_load_modes(self, model: Model) -> dict:
+        with self._test_turn(LOAD_TEST):
+            return self._time_load_modes(model)
+
+    @contextmanager
+    def _test_turn(self, test: str, prepare: Callable[[], None] = lambda: None):
         if not self.test_lock.acquire(blocking=False):
-            raise LoadTestRefused("a load test is already running")
+            raise LoadTestRefused("a load test, a guess test or a tuning is already running")
         try:
+            prepare()
             if not self.load_lock.acquire(timeout=STOP_GRACE_SECONDS):
-                raise LoadTestRefused("a model is loading; start the load test when it is done")
+                raise LoadTestRefused(f"a model is loading; start the {test} when it is done")
             try:
-                return self._time_load_modes(model)
+                yield
             finally:
                 self.load_lock.release()
         finally:
             self.test_lock.release()
 
+    def read_runtime_help(self, model: Model) -> None:
+        name = self.config.settings_for(model.name, self.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+        plan = LaunchPlan(model=model, ctx=0, speculative=SpeculativeSettings(), runtime=self._configured_runtime(name),
+                          runtime_name=name)
+        self.guesses.learn_lookup(self._installed_runtime(plan) if plan.uses_named_runtime else plan.runtime)
+
     def _time_load_modes(self, model: Model) -> dict:
         plan = self.plan(model, None)
         if plan.uses_named_runtime:
             plan.runtime = self._installed_runtime(plan)
-        uses_workers = bool(self.health.workers) and plan.rpc_mode != RPC_NEVER and (
-            plan.rpc_mode == RPC_ALWAYS or self.full_estimate_mb(plan) > self.config.vram_budget_mb)
-        obstacle = loadmode.hand_set_or_unknown(plan.run, plan.extra_args, plan.runtime.runner_binary, uses_workers)
+        obstacle = loadmode.hand_set_or_unknown(plan.run, plan.extra_args, plan.runtime.runner_binary, self._would_use_workers(plan))
         if obstacle:
             raise LoadTestRefused(f"there is nothing to time for {model.name}: {obstacle}")
         if self.drop_cache is None:
@@ -927,7 +972,7 @@ class RunnerPool:
         facts = self._load_facts(plan)
         if facts is None:
             raise LoadTestRefused(f"there is nothing to time for {model.name}: {loadmode.UNKNOWN_DISK}")
-        self._unload_everything_idle()
+        self._unload_everything_idle(LOAD_TEST)
         estimate = self.estimate_mb(plan)
         plan = replace(plan, thread_choice=self._thread_choice(plan))
         modes = loadmode.allowed_modes(self._load_facts(plan) or facts)
@@ -948,16 +993,20 @@ class RunnerPool:
                 "interrupted": interrupted, "recorded": recorded,
                 "chosen": loadmode.fastest(seconds, modes) if recorded else ""}
 
-    def _unload_everything_idle(self, what: str = "the load test") -> None:
+    def _would_use_workers(self, plan: LaunchPlan) -> bool:
+        return bool(self.health.workers) and plan.rpc_mode != RPC_NEVER and (
+            plan.rpc_mode == RPC_ALWAYS or self.full_estimate_mb(plan) > self.config.vram_budget_mb)
+
+    def _unload_everything_idle(self, test: str) -> None:
         with self.state:
-            if any(runner.in_flight for runner in self.runners.values()):
-                raise LoadTestRefused(f"a model is answering a request; start {what} when it is done")
+            if any(runner.in_flight or self.queued(runner.name) for runner in self.runners.values()):
+                raise LoadTestRefused(f"a model is answering a request; start the {test} when it is done")
             idle = list(self.runners.values())
             for runner in idle:
                 runner.stopping = True
             self.runners.clear()
         for runner in idle:
-            log.info("unloading %s for %s", runner.name, what)
+            log.info("unloading %s for a %s", runner.name, test)
             self._stop(runner)
 
     def _time_one_load(self, plan: LaunchPlan, estimate: int) -> float:
@@ -966,23 +1015,286 @@ class RunnerPool:
         log_path = self._log_path(plan.model.name)
         offset = size_of(log_path)
         started = time.monotonic()
-        runner = self._launch(replace(plan, purpose=TEST), estimate)
-        with self.state:
-            self.loading[id(runner)] = runner
-        try:
+        with self._test_runner(plan, estimate) as runner:
             self._check_abandoned(runner)
             ask_for_a_first_answer(runner)
             self._check_abandoned(runner)
             seconds = time.monotonic() - started
+        if plan.load_choice.mode == loadmode.LOCKED and loadmode.LOCK_FAILED in text_from(log_path, offset):
+            raise LoadError("the runtime could not lock the model in memory")
+        return round(seconds, 3)
+
+    @contextmanager
+    def _test_runner(self, plan: LaunchPlan, estimate: int):
+        runner = self._launch(replace(plan, purpose=TEST), estimate)
+        with self.state:
+            self.loading[id(runner)] = runner
+        try:
+            yield runner
         finally:
             self._stop(runner)
             with self.state:
                 self.loading.pop(id(runner), None)
             if runner.log_thread:
                 runner.log_thread.join(timeout=LOG_DRAIN_SECONDS)
-        if plan.load_choice.mode == loadmode.LOCKED and loadmode.LOCK_FAILED in text_from(log_path, offset):
-            raise LoadError("the runtime could not lock the model in memory")
-        return round(seconds, 3)
+
+    def tune(self, model: Model, limits: Limits, cpu_only: bool = False, load_options: dict | None = None,
+             asker_left: Callable[[], bool] | None = None) -> dict:
+        guesses_by_hand = self.config.settings_for(model.name, self.resolve_name).get(GUESS_AHEAD) == GUESSING_ON
+        with self._test_turn(TUNING, partial(self.read_runtime_help, model) if guesses_by_hand else lambda: None):
+            return self._tune(model, limits, cpu_only, load_options, asker_left)
+
+    def _tune(self, model: Model, limits: Limits, cpu_only: bool, load_options: dict | None,
+              asker_left: Callable[[], bool] | None) -> dict:
+        self._plan_for_tuning(model, cpu_only, load_options)
+        self._unload_everything_idle(TUNING)
+        plan = self._with_guess_and_slots(self._plan_for_tuning(model, cpu_only, load_options))
+        plan = replace(plan, load_choice=self._load_choice(plan), asker_left=asker_left)
+        if shortage := self._shortage(plan, {}):
+            raise LoadTestRefused(f"{model.name} cannot be tuned: {shortage}")
+        ends = time.monotonic() + limits.total_seconds
+        found, failed = self._search_settings(plan, limits, ends), []
+        for fewer in fewer_slots(plan):
+            if found.best or found.interrupted or time.monotonic() >= ends:
+                break
+            failed += found.tries
+            plan = replace(plan, fitted_slots=fewer)
+            found = self._search_settings(plan, limits, ends)
+        found.tries = failed + found.tries
+        found.skip(tuning.EXPERT_CACHE, tuning.NO_EXPERT_CACHE)
+        return self._tuning_result(plan, self._tuning_key(plan), found, limits)
+
+    def _search_settings(self, plan: LaunchPlan, limits: Limits, ends: float) -> Findings:
+        def attempt(settings: dict) -> Speeds:
+            return self._try_settings(plan, settings, min(time.monotonic() + limits.try_seconds, ends))
+
+        def obstacle(settings: dict) -> str:
+            return tuning.OUT_OF_TIME if time.monotonic() >= ends else self._shortage(plan, settings)
+
+        return tuning.search(self._tuning_stages(plan), attempt, obstacle)
+
+    def _plan_for_tuning(self, model: Model, cpu_only: bool, load_options: dict | None) -> LaunchPlan:
+        plan = self.plan(model, None, cpu_only, load_options)
+        if plan.uses_named_runtime:
+            plan.runtime = self._installed_runtime(plan)
+        obstacle = self._tuning_obstacle(plan)
+        if obstacle:
+            raise LoadTestRefused(f"{model.name} cannot be tuned: {obstacle}")
+        return plan
+
+    def _tuning_obstacle(self, plan: LaunchPlan) -> str:
+        if plan.model.is_embedding:
+            return "it is an embedding model, which writes no replies"
+        if not runs_a_pinned_release(plan.runtime.runner_binary):
+            return "its runtime is not a release this engine pins"
+        if self._would_use_workers(plan):
+            return "it is spread over rpc workers"
+        if total_context(self.config, plan) // slots_the_runtime_gets(self.config, plan) < tuning.SHORTEST_CONTEXT:
+            return f"its context is under {tuning.SHORTEST_CONTEXT} tokens per slot, too short for the test prompt"
+        if any(shape.is_unknown for shape in self._cache_shapes(plan.model, plan.run, plan.speculative)):
+            return "its attention shape is not in its file, so the memory it needs is not known"
+        return ""
+
+    def _tuning_stages(self, plan: LaunchPlan) -> list[Stage]:
+        by_hand = self._set_by_hand(plan)
+        run = plan.run
+
+        def split(settings: dict) -> tuple[list[dict], str]:
+            inputs = self._inputs_with(plan, settings)
+            if inputs is None:
+                return [], tuning.UNREADABLE_MEMORY
+            return tuning.split_choices(inputs, total_context(self.config, plan), tuning.expert_layers(plan.model.gguf, inputs.expert_mb))
+
+        def threads(settings: dict) -> tuple[list[dict], str]:
+            chosen = self._thread_choice(replace(plan, tuned=TunedChoice(settings=settings)))
+            fast = self.processor.performance_cores or len(self.processor.cores)
+            return tuning.thread_choices(chosen.threads, self.processor.within_limit(fast))
+
+        def guessing(settings: dict) -> tuple[list[dict], str]:
+            if plan.cpu_only or plan.model.projector_path:
+                return [], "guessing ahead is only tried for text models that use a card"
+            if settled := self._guessing_is_settled(plan):
+                return [], settled
+            return [{SPEC_TYPE: kind} for kind in tuning.GUESSING_CHOICES], ""
+
+        offers = {SPLIT: split,
+                  BATCH: lambda settings: (tuning.batch_choices(run.get("batch", self.config.batch),
+                                                                run.get("ubatch", self.config.ubatch)), ""),
+                  THREADS: threads,
+                  CACHE_TYPE: lambda settings: ([{"kv_cache_type": kind} for kind in tuning.CACHE_TYPE_CHOICES], ""),
+                  GUESSING: guessing}
+        return [Stage(name, (lambda settings: ([], tuning.BY_HAND)) if name in by_hand else offer) for name, offer in offers.items()]
+
+    def _set_by_hand(self, plan: LaunchPlan) -> set[str]:
+        given = set(plan.settings) | set(plan.load_options)
+        given |= {name for name in ("batch", "ubatch", "kv_cache_type") if self.config.is_given(name)}
+        if configured_for(self.config.speculative, plan.model.name, self.resolve_name) is not None:
+            given.add("speculative")
+        return tuning.tuned_by_hand(given, plan.extra_args)
+
+    def _guessing_is_settled(self, plan: LaunchPlan) -> str:
+        if plan.guess.is_settled:
+            return f"guess_ahead decides it: {plan.guess.why}"
+        return tuning.SLOTS_BEFORE_GUESSING if has_several_auto_slots(self.config, plan) else ""
+
+    def _inputs_with(self, plan: LaunchPlan, settings: dict) -> SizingInputs | None:
+        try:
+            reading = self._memory_reading(plan.model.name, plan.settings, plan.cpu_only)
+        except (OSError, ValueError) as error:
+            log.warning("could not read the memory %s can use (%s)", plan.model.name, error)
+            return None
+        if reading is None:
+            return None
+        run = {**replace(plan, tuned=TunedChoice(settings=settings)).run, "parallel": slots_of(self.config, plan)}
+        kinds = cache_types_in(plan.extra_args, run.get("kv_cache_type", self.config.kv_cache_type))
+        largest = max(kinds, key=lambda kind: KV_BYTES_PER_ELEMENT.get(kind, UNKNOWN_CACHE_TYPE_BYTES))
+        return self._sizing_inputs(plan.model, {**run, "kv_cache_type": largest}, self._cache_shapes(plan.model, run, plan.speculative),
+                                   self._weights_mb(plan.model, plan.speculative), reading, plan.cpu_only)
+
+    def _shortage(self, plan: LaunchPlan, settings: dict) -> str:
+        inputs = self._inputs_with(plan, settings)
+        untuned = self._inputs_with(plan, {}) if settings else inputs
+        if inputs is None or untuned is None:
+            return tuning.UNREADABLE_MEMORY
+        in_ram_mb, ctx = 0, total_context(self.config, plan)
+        if "cpu_moe_layers" in settings:
+            experts = tuning.expert_layers(plan.model.gguf, inputs.expert_mb)
+            in_ram_mb = experts.in_ram_mb(settings["cpu_moe_layers"])
+            fits = tuning.split_fits(inputs, ctx, experts, settings["cpu_moe_layers"])
+        else:
+            may_use_ram = is_laid_out_on_the_cpu(plan) or not lays_out_by_hand(plan.settings, plan.load_options)
+            fits = tuning.fits_free_memory(inputs, ctx, may_use_ram)
+        if not fits:
+            return tuning.UNREADABLE_RAM if inputs.reading.ram_free_mb is None else tuning.NO_MEMORY
+        stays_on_cards = not in_ram_mb and tuning.fits_wholly_on_cards(inputs, ctx)
+        if tuning.fits_wholly_on_cards(untuned, ctx) and not stays_on_cards:
+            return tuning.LEAVES_THE_CARDS
+        needs_no_more = tuning.needed_mb(inputs, ctx) <= tuning.needed_mb(untuned, ctx)
+        if needs_no_more or not has_several_auto_slots(self.config, plan):
+            return ""
+        return "" if (plan.cpu_only or stays_on_cards) and self._holds_its_slots(plan, settings) else tuning.SLOTS_BEFORE_MEMORY
+
+    def _holds_its_slots(self, plan: LaunchPlan, settings: dict) -> bool:
+        usable = self._usable_for_slots(plan)
+        return usable is not None and self.full_estimate_mb(replace(plan, tuned=TunedChoice(settings=settings))) <= usable
+
+    def _try_settings(self, plan: LaunchPlan, settings: dict, deadline: float) -> Speeds:
+        plan = replace(plan, tuned=TunedChoice("a value being tried", settings), ready_by=deadline)
+        plan = replace(plan, thread_choice=self._thread_choice(plan))
+        try:
+            with self._test_runner(plan, self.estimate_mb(plan)) as runner:
+                return self._measured_speeds(runner, deadline)
+        except LoadAborted as error:
+            raise TryInterrupted(str(error)) from error
+        except (LoadError, OSError, ValueError, http.client.HTTPException) as error:
+            log.warning("trying %s for %s failed: %s", settings or tuning.CURRENT, plan.model.name, error)
+            raise TryFailed(str(error)) from error
+
+    def _measured_speeds(self, runner: Runner, deadline: float) -> Speeds:
+        outcome = {}
+        longer_than_allowed = max(deadline - time.monotonic(), 0) + STOP_GRACE_SECONDS
+
+        def measure() -> None:
+            try:
+                samples = []
+                for variant in range(tuning.WARM_UPS + tuning.SAMPLES):
+                    answer = ask_runner(runner, "/completion", tuning.benchmark_body(variant), longer_than_allowed)
+                    samples.append(tuning.speeds_in(json.loads(answer)))
+                outcome["speeds"] = tuning.middle_of(samples[tuning.WARM_UPS:])
+            except Exception as error:
+                outcome["error"] = error
+
+        measuring = threading.Thread(target=measure, name="tuning-measure", daemon=True)
+        measuring.start()
+        while measuring.is_alive():
+            self._check_abandoned(runner)
+            if time.monotonic() >= deadline:
+                raise LoadError("it was not measured within the time limit")
+            measuring.join(MEASURE_POLL_SECONDS)
+        self._check_abandoned(runner)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["speeds"]
+
+    def _tuning_result(self, plan: LaunchPlan, key: str, found: Findings, limits: Limits) -> dict:
+        name = plan.model.name
+        result = {"model": name, "machine": self._machine(), "context_length": plan.ctx, "tuned_at": now_iso(),
+                  "slots": slots_the_runtime_gets(self.config, plan),
+                  "limits": {"try_seconds": limits.try_seconds, "total_seconds": limits.total_seconds},
+                  "winner": found.settings, "why": found.why, "tries": found.tries, "skipped": found.skipped,
+                  "interrupted": found.interrupted, "recorded": False}
+        if found.best and not found.interrupted:
+            try:
+                self.tuning.note_winner(key, {"model": name, "settings": found.settings, "why": found.why,
+                                              "context_length": plan.ctx, "slots": result["slots"],
+                                              "tuned_at": result["tuned_at"]})
+                result["recorded"] = True
+            except OSError as error:
+                log.warning("could not save the tuning of %s: %s", name, error)
+                result["why"] = f"nothing is saved, because {self.tuning.path.name} could not be written; {found.why}"
+        report = self.state_dir / TUNING_FOLDER / f"{safe_file_name(name)}.json"
+        try:
+            tuning.write_json(report, result)
+        except OSError as error:
+            log.warning("could not write what was tried for %s to %s: %s", name, report, error)
+            return {**result, "result_file": None}
+        return {**result, "result_file": str(report)}
+
+    def _machine(self) -> dict:
+        return {"gpu_backend": self.backend.name, "cards_mb": [card.total_mb for card in self.memories()],
+                "card_names": list(self.card_names()), "cores": len(self.processor.cores),
+                "performance_cores": self.processor.performance_cores, "cpu_limit": self.processor.cpu_limit}
+
+    def _tuning_key(self, plan: LaunchPlan) -> str:
+        files = [(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in plan.weight_files]
+        return json.dumps([self._machine(), files, loadmode.runtime_identity(plan.runtime_name, plan.runtime.runner_binary),
+                           plan.cpu_only, plan.guess.arguments, plan.run.get("parallel", self.config.parallel),
+                           slots_the_runtime_gets(self.config, plan)], sort_keys=True)
+
+    def _tuned_choice(self, plan: LaunchPlan) -> TunedChoice:
+        try:
+            return self._saved_tuning(plan)
+        except Exception:
+            log.exception("could not use the saved tuning of %s", plan.model.name)
+            return TunedChoice(tuning.CHOICE_FAILED)
+
+    def _saved_tuning(self, plan: LaunchPlan) -> TunedChoice:
+        if not self.tuning.has_winners or plan.workers or plan.model.is_embedding:
+            return TunedChoice()
+        winner = self.tuning.winner(self._tuning_key(plan))
+        if winner is None or not runs_a_pinned_release(plan.runtime.runner_binary):
+            return TunedChoice()
+        if "failed" in winner:
+            return TunedChoice(tuning.WINNER_FAILED_EARLIER)
+        if not winner["settings"]:
+            return TunedChoice(tuning.NOTHING_FASTER)
+        layers = whole_number(plan.model.gguf.arch_value("block_count"))
+        if tuning.is_beyond(winner["settings"], len(self.processor.cores), layers):
+            return TunedChoice(tuning.WINNER_OUT_OF_BOUNDS)
+        decided_elsewhere = {GUESSING} if self._guessing_is_settled(plan) else set()
+        settings = tuning.without_knobs(winner["settings"], self._set_by_hand(plan) | decided_elsewhere)
+        if not settings:
+            return TunedChoice(tuning.WINNER_SET_BY_HAND)
+        settings = self._within_free_memory(plan, settings)
+        if "threads" in settings and not self._thread_choice(replace(plan, tuned=TunedChoice(settings=settings))).threads:
+            settings = tuning.without_knobs(settings, {THREADS})
+        return TunedChoice(tuning.WINNER_USED if settings else tuning.WINNER_LEFT_OUT, settings)
+
+    def _within_free_memory(self, plan: LaunchPlan, settings: dict) -> dict:
+        if not MEMORY_KEYS & set(settings):
+            return settings
+        ctx = total_context(self.config, plan)
+        inputs, untuned = self._inputs_with(plan, settings), self._inputs_with(plan, {})
+        if inputs and "cpu_moe_layers" in settings:
+            fewest = tuning.fewest_layers_in_ram(inputs, ctx, tuning.expert_layers(plan.model.gguf, inputs.expert_mb))
+            settings = {**settings, "cpu_moe_layers": max(settings["cpu_moe_layers"], fewest or 0)}
+        elif inputs and untuned and tuning.needed_mb(inputs, ctx) <= tuning.needed_mb(untuned, ctx):
+            return settings
+        shortage = self._shortage(plan, settings)
+        if not shortage:
+            return settings
+        log.warning("%s loads without the memory settings of its saved tuning: %s", plan.model.name, shortage)
+        return {key: value for key, value in settings.items() if key not in MEMORY_KEYS}
 
     def _load_facts(self, plan: LaunchPlan) -> loadmode.Facts | None:
         return loadmode.read_facts(plan.weight_files, self.disks, self.ram(), self.lock_limit(),
@@ -1022,29 +1334,49 @@ class RunnerPool:
         return self._load_as_planned(plan)
 
     def _load_as_planned(self, plan: LaunchPlan, purpose: str = "") -> Runner:
-        estimate = self.estimate_mb(plan)
         if not purpose:
-            self._make_room(estimate, plan.model.name)
-        plan = replace(plan, guess=self.guesses.choose(plan, self.resolve_name))
-        if asks_for_auto_slots(self.config, plan):
-            return self._load_with_auto_slots(self._with_fitted_slots(plan), purpose)
-        return self._launch_with_choices(plan, purpose, estimate)
-
-    def _launch_with_choices(self, plan: LaunchPlan, purpose: str, estimate: int) -> Runner:
-        plan = replace(plan, thread_choice=self._thread_choice(plan))
-        return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
-
-    def _load_with_auto_slots(self, plan: LaunchPlan, purpose: str) -> Runner:
+            self._make_room(self.estimate_mb(plan), plan.model.name)
+        plan = self._with_guess_and_slots(plan)
         failed: list[str] = []
-        for fewer in [count for count in FEWER_AUTO_SLOTS if count < plan.fitted_slots]:
+        for fewer in fewer_slots(plan):
             try:
-                return self._launch_with_choices(plan, purpose, self.estimate_mb(plan))
+                return self._load_with_tuning(plan, purpose)
             except RunnerExited as error:
                 log.warning("%s did not load with %d slots (%s); trying %d", plan.model.name, plan.fitted_slots, error, fewer)
             failed.append(str(plan.fitted_slots))
             plan = replace(plan, fitted_slots=fewer, slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; "
                                                                 f"{' and '.join(failed)} did not load")
-        return self._launch_with_choices(plan, purpose, self.estimate_mb(plan))
+        return self._load_with_tuning(plan, purpose)
+
+    def _with_guess_and_slots(self, plan: LaunchPlan) -> LaunchPlan:
+        plan = replace(plan, guess=self.guesses.choose(plan, self.resolve_name))
+        return self._with_fitted_slots(plan) if asks_for_auto_slots(self.config, plan) else plan
+
+    def _load_with_tuning(self, plan: LaunchPlan, purpose: str) -> Runner:
+        tuned = replace(plan, tuned=self._tuned_choice(plan))
+        if not tuned.tuned.settings:
+            return self._launch_as_chosen(tuned, purpose)
+        try:
+            return self._launch_as_chosen(tuned, purpose)
+        except LoadAborted:
+            raise
+        except LoadError as error:
+            log.warning("%s did not load with its saved tuning (%s); loading it without", plan.model.name, error)
+            failure = str(error)
+        runner = self._launch_as_chosen(replace(plan, tuned=TunedChoice(tuning.WINNER_DID_NOT_LOAD)), purpose)
+        self._note_failed_winner(plan, failure)
+        return runner
+
+    def _note_failed_winner(self, plan: LaunchPlan, failure: str) -> None:
+        try:
+            self.tuning.note_failure(self._tuning_key(plan), failure)
+        except Exception:
+            log.exception("could not write down that the saved tuning of %s did not load", plan.model.name)
+
+    def _launch_as_chosen(self, plan: LaunchPlan, purpose: str) -> Runner:
+        estimate = self.estimate_mb(plan)
+        plan = replace(plan, thread_choice=self._thread_choice(plan))
+        return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
 
     def _with_fitted_slots(self, plan: LaunchPlan) -> LaunchPlan:
         obstacle = self._single_slot_reason(plan)
@@ -1096,8 +1428,11 @@ class RunnerPool:
 
     def _thread_choice(self, plan: LaunchPlan) -> ThreadChoice:
         passed_on = [] if plan.model.is_embedding else plan.extra_args
-        return threads_for_load(self.processor, plan.run, passed_on, plan.runtime.runner_binary,
-                                lambda: self._runs_on_the_processor(plan))
+        set_by_hand = {**run_settings(plan.settings), **plan.load_options}
+        choice = threads_for_load(self.processor, set_by_hand, passed_on, plan.runtime.runner_binary,
+                                  lambda: self._runs_on_the_processor(plan))
+        threads = plan.tuned.settings.get("threads")
+        return replace(choice, threads=threads, why=tuning.WINNER_USED) if threads and choice.threads else choice
 
     def _runs_on_the_processor(self, plan: LaunchPlan) -> bool:
         if plan.cpu_only or plan.ctx_placement == PLACEMENT_GPU_AND_RAM or is_laid_out_on_the_cpu(plan):
@@ -1456,6 +1791,8 @@ class RunnerPool:
             raise LoadAborted("the engine is stopping")
         if runner.abandoned:
             raise LoadAborted(f"{runner.name} was unloaded while it was loading")
+        if runner.plan.asker_left and runner.plan.asker_left():
+            raise LoadAborted(f"the client that asked for the {TUNING} went away")
         purpose = runner.plan.purpose
         if not purpose:
             return
@@ -1519,7 +1856,8 @@ class RunnerPool:
             return False
 
     def _wait_until_ready(self, runner: Runner, log_path: Path) -> None:
-        deadline = time.monotonic() + self.config.load_timeout_seconds
+        load_limit = time.monotonic() + self.config.load_timeout_seconds
+        deadline = min(load_limit, runner.plan.ready_by or load_limit)
         next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
         while time.monotonic() < deadline:
             self._check_abandoned(runner)
@@ -1538,6 +1876,8 @@ class RunnerPool:
             if self.answers(runner):
                 return
             time.sleep(HEALTH_POLL_SECONDS)
+        if deadline < load_limit:
+            raise LoadError(f"{runner.name} did not finish loading within the time limit of the {TUNING}")
         raise LoadError(f"{runner.name} did not finish loading within {self.config.load_timeout_seconds}s")
 
     @staticmethod
@@ -1640,10 +1980,14 @@ def ask_for_a_first_answer(runner: Runner) -> None:
         path, body = "/v1/embeddings", {"input": ["hello"]}
     else:
         path, body = "/completion", {"prompt": "hello", "n_predict": 1}
+    ask_runner(runner, path, body, FIRST_ANSWER_TIMEOUT_SECONDS)
+
+
+def ask_runner(runner: Runner, path: str, body: dict, timeout: float) -> bytes:
     request = urllib.request.Request(f"{runner.base_url}{path}", data=json.dumps(body).encode(), headers=runner.headers,
                                      method="POST")
-    with urllib.request.urlopen(request, timeout=FIRST_ANSWER_TIMEOUT_SECONDS) as response:
-        response.read()
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        return response.read()
 
 
 def safe_file_name(name: str) -> str:
