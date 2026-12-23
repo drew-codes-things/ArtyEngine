@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
+from .callers import VoiceCallers
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import Config, load_config
 from .gguf import GgufError
@@ -34,7 +35,7 @@ from .runner import LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, 
 from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, iso_time, parse_name, roots_in_older_layout
-from .turns import ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
+from .turns import BACKGROUND, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
 from .warm import WarmKeeper
 
 log = logging.getLogger("arty-engine")
@@ -118,6 +119,7 @@ class Engine:
         self.turns = TurnQueue(self.pool, config.queue_limit, config.background_wait_seconds, config.stop_background_for_urgent)
         self.pool.queued = self.turns.queued
         self.pool.swap_began = self.turns.review
+        self.voice_callers = VoiceCallers(config.voice_callers, config.owner_key_file)
         self.pull_lock = threading.Lock()
         self.listing_lock = threading.Lock()
         self.leak_lock = threading.Lock()
@@ -579,7 +581,14 @@ def make_handler(engine: Engine):
 
         def _turn(self, request: dict, may_stop: bool = True) -> Turn:
             client = ClientWatch(self.connection, takes_interim_answers=self.request_version != "HTTP/1.0")
-            return Turn(kind_of(request), client.gone, may_stop)
+            return Turn(self._kind_allowed(kind_of(request)), client.gone, may_stop)
+
+        def _kind_allowed(self, asked: str) -> str:
+            if asked != VOICE or engine.voice_callers.allow(self.client_address[0], came_through_a_proxy(self.headers),
+                                                            self.headers.get("Authorization")):
+                return asked
+            log.info("%s asked for %s without leave to; its request counts as %s", self.client_address[0], VOICE, BACKGROUND)
+            return BACKGROUND
 
         def _body(self) -> dict:
             try:

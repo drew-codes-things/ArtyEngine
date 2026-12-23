@@ -55,8 +55,9 @@ Every answer carries `Server: arty-engine/<version>`.
 ## Priority and waiting
 
 Chat, generate, completion, infill, embedding, rerank, `/v1/responses` and `/v1/messages` requests may carry
-`"priority": "voice"`, `"chat"` or `"background"`; without it a request is `chat`. Any other value answers 400. The
-engine takes the field out before the runtime sees the request. A request waits in the engine while the model's slots
+`"priority": "voice"`, `"chat"` or `"background"`; without it a request is `chat`. A `voice` from a caller that
+[may not claim it](configuration.md#slots-the-queue-and-priority) counts as `background`. Any other value answers 400.
+The engine takes the field out before the runtime sees the request. A request waits in the engine while the model's slots
 are busy ([order and limits](configuration.md#slots-the-queue-and-priority)); it answers 429 when too many are
 waiting and 503 when the engine stops while it waits. A client that closes its connection leaves the queue at once.
 A client that only closes its sending side keeps its place; to tell the two apart, the engine sends an HTTP/1.1 client

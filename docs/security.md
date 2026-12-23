@@ -13,6 +13,13 @@ from a file only it and the runner can read (removed once the runner is up) and 
 programs on the machine can not use a runner directly. The runners' logs in `state_dir/logs` are written through a
 filter that takes out links and the runtime library's names.
 
+## Who may go first
+
+`"priority": "voice"` goes before every other request and can stop background answers, so it only counts for the
+owner's key (`owner_key_file`) and the addresses in `voice_callers`; the key is read from its file at each claim and
+never logged. Naming a loopback address lets every program on the machine claim it, and every proxy or tunnel on it
+that adds no `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
+
 ## The load test
 
 `POST /api/load-test` unloads idle models and loads one several times. It is open without a key to every request that

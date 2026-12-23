@@ -21,6 +21,8 @@
 | `queue_limit` | `256` | How many requests may wait for a slot, over all models; one more answers 429. Waiting background requests don't count against a voice or chat request |
 | `background_wait_seconds` | `600` | After waiting this long a request moves up one step (background to chat, chat to voice) |
 | `stop_background_for_urgent` | `false` | Stop a background answer when a voice or chat request needs its slot ([below](#slots-the-queue-and-priority)) |
+| `voice_callers` | `[]` | Addresses or networks (`"192.0.2.7"`, `"192.0.2.0/24"`) whose requests may claim `voice` ([below](#slots-the-queue-and-priority)) |
+| `owner_key_file` | empty | A file holding only the owner's key, readable by its owner alone (`chmod 600`); a request that carries the key may claim `voice` |
 | `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
 | `fit_target_mb` | `256` | Headroom the runtime leaves when it fits layers on the card |
 | `compact_tool_json` | `true` | Writes tool definitions into the prompt without spaces (fewer prompt tokens) |
@@ -338,6 +340,11 @@ the same time again, so a stream of more urgent requests can't hold one back for
 are waiting, the next one is told so at once (429) and changes nothing for the others. A voice or chat request counts
 only the voice and chat requests that wait, a background request counts all of them, so background work never gets a
 more urgent request refused and at most twice `queue_limit` requests wait.
+
+Only the owner and the callers in `voice_callers` may claim `voice`: a request sent with `Authorization: Bearer <key>`,
+where the key is the one in `owner_key_file`, or one that comes straight from a named address. A request with a header
+that proxies add doesn't count as coming from the address. The `voice` of anyone else counts as `background`, so with
+neither setting nobody has `voice`.
 
 A model change still waits until the running answers are done. While another model waits to be loaded, at most 4
 more waiting requests of the loaded model start ahead of it.

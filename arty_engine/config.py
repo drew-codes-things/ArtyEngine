@@ -5,6 +5,7 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 from .aliases import alias_targets
+from .callers import named_networks
 from .model_settings import AUTO_PARALLEL, RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings
 from .remote import check_remote_models, is_remote_name
 from .rpc import RpcWorker, parse_workers
@@ -68,6 +69,8 @@ class Config:
     queue_limit: int = 256
     background_wait_seconds: int = 600
     stop_background_for_urgent: bool = False
+    voice_callers: list = field(default_factory=list)
+    owner_key_file: str = ""
     cache_ram_mb: int = 1024
     fit_target_mb: int = 256
     compact_tool_json: bool = True
@@ -212,6 +215,9 @@ def check_queue_settings(config) -> None:
         raise ValueError("background_wait_seconds must be a whole number of at least 1")
     if not isinstance(config.stop_background_for_urgent, bool):
         raise ValueError("stop_background_for_urgent must be true or false")
+    named_networks(config.voice_callers)
+    if not isinstance(config.owner_key_file, str):
+        raise ValueError("owner_key_file must be the path of a file holding the owner's key, or empty for none")
 
 
 def check_main_model(name) -> None:

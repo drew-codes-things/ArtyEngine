@@ -83,7 +83,7 @@ def start(tmp_path):
 
     def make(**settings):
         runtime = Runtime()
-        settings = {"default_keep_alive": "-1", "vram_budget_mb": 100000, **settings}
+        settings = {"default_keep_alive": "-1", "vram_budget_mb": 100000, "voice_callers": ["127.0.0.1"], **settings}
         engine = RunningEngine(tmp_path / f"engine{len(running)}", runtime.replies, **settings)
         running.append((engine, runtime))
         return engine, runtime
@@ -370,7 +370,8 @@ def test_a_stop_during_a_swap_answers_everyone_and_leaves_no_lock(start):
 @pytest.mark.time_limit(120)
 def test_two_hundred_requests_at_once_get_one_answer_each(tmp_path):
     runtime = Runtime()
-    engine = RunningEngine(tmp_path, runtime.replies, default_keep_alive="-1", vram_budget_mb=100000, parallel=4)
+    engine = RunningEngine(tmp_path, runtime.replies, default_keep_alive="-1", vram_budget_mb=100000, parallel=4,
+                           voice_callers=["127.0.0.1"])
     kinds = itertools.cycle(["voice", "chat", "background", None])
     try:
         calls = [Call(engine, f"request {number}", next(kinds)) for number in range(200)]

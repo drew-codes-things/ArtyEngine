@@ -12,9 +12,10 @@ from urllib.parse import urlsplit
 from .translate import PREEMPTED, RequestError
 
 PRIORITY_FIELD = "priority"
-KINDS = ("voice", "chat", "background")
+VOICE = "voice"
 DEFAULT_KIND = "chat"
 BACKGROUND = "background"
+KINDS = (VOICE, DEFAULT_KIND, BACKGROUND)
 BACKGROUND_RANK = KINDS.index(BACKGROUND)
 POLL_SECONDS = 0.1
 HANDOVER_SECONDS = 2.0
