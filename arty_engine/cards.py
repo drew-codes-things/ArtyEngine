@@ -1,9 +1,13 @@
+import math
+import re
+
 from .backend import Backend
 from .gpu import NVIDIA_BACKENDS, Card, GpuMemory, cards_by_uuid, named_devices, names_cards_by_uuid
 from .model_settings import LIST_SEPARATOR, NO_SPLIT, CardShare
 
 NO_DEVICE = "none"
 BY_LAYER = "layer"
+BETWEEN_WEIGHTS = re.compile("[,/]+")
 
 
 def listed_card_status(card: Card) -> dict:
@@ -29,6 +33,14 @@ def visible_in_order(cards: list[Card], backend: Backend, environment) -> tuple[
     return cards, alike or backend.name not in NVIDIA_BACKENDS
 
 
+def split_weights(split: str) -> list[float] | None:
+    try:
+        weights = [float(weight) for weight in BETWEEN_WEIGHTS.split(split.rstrip(",/"))] if split else []
+    except ValueError:
+        return None
+    return weights if all(math.isfinite(weight) and weight >= 0 for weight in weights) else None
+
+
 def main_card(cards: list[Card], number: str) -> list[Card]:
     return cards[int(number):][:1] if number.isdigit() else []
 
@@ -51,13 +63,14 @@ def fractions_by_arguments(arguments: list[str], cards: list[Card], backend: Bac
         used = named_devices(used, devices.split(LIST_SEPARATOR)) or []
     if mode == NO_SPLIT:
         used = main_card(used, last_value(arguments, ("-mg", "--main-gpu")) or "0")
-    if not can_be_weighed(used):
+    weights = split_weights(split)
+    if weights is None or not can_be_weighed(used):
         return None
-    weights = [float(share) for share in split.split(LIST_SEPARATOR)][:len(used)] if split else []
+    weights = weights[:len(used)]
     if not any(weights):
         weights = [card.memory.free_mb for card in used]
     whole = sum(weights)
-    return {card.id: weight / whole for card, weight in zip(used, weights) if weight and card.id} if whole > 0 else None
+    return {card.id: weight / whole for card, weight in zip(used, weights) if weight and card.id} if 0 < whole < math.inf else None
 
 
 def choosable_cards(cards: list[Card], backend: Backend, environment) -> tuple[list[Card], str]:

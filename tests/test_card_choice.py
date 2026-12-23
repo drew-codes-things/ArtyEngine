@@ -519,6 +519,13 @@ ONE_BUSY = [a_card("GPU-a", "Twin", 24000), a_card("GPU-b", "Twin", 24000, 16000
     (TWINS, "cuda", None, ["--split-mode", "none", "--main-gpu", "1"], {"GPU-b": 1}),
     (TWINS, "cuda", None, ["-mg", "1"], {"GPU-a": 0.5, "GPU-b": 0.5}),
     (TWINS, "cuda", None, ["-ts", "3,1,4"], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (TWINS, "cuda", None, ["-ts", "3/1"], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (TWINS, "cuda", None, ["-ts", "3,1,"], {"GPU-a": 0.75, "GPU-b": 0.25}),
+    (TWINS, "cuda", None, ["-ts", "3;1"], None),
+    (TWINS, "cuda", None, ["-ts", ","], None),
+    (TWINS, "cuda", None, ["-ts", "3,-1"], None),
+    (TWINS, "cuda", None, ["-ts", "nan,inf"], None),
+    (TWINS, "cuda", None, ["-ts", "1e308,1e308"], None),
     (TWINS, "cuda", None, ["--tensor-split", "0,1"], {"GPU-b": 1}),
     (TWINS, "cuda", None, ["-ts", "0,0"], {"GPU-a": 0.5, "GPU-b": 0.5}),
     ([*TWINS, Card("", "No Id", GpuMemory(48000, 0))], "rocm", None, [], {"GPU-a": 0.25, "GPU-b": 0.25}),
@@ -572,6 +579,14 @@ def pool_with_an_auto_model_beside_a_busy_card(tmp_path, monkeypatch, pinned, ex
 @pytest.mark.parametrize("pinned", [{"gpu_layers": "all"}, {}])
 def test_an_unmeasured_model_split_beside_a_busy_card_makes_way(tmp_path, monkeypatch, pinned, forgets_the_launch):
     pool, auto = pool_with_an_auto_model_beside_a_busy_card(tmp_path, monkeypatch, pinned, forgets_the_launch=forgets_the_launch)
+    load(pool, "first")
+    assert not auto.alive and loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("split_text", ["3/1", "3,1,", "3;1"])
+def test_a_split_written_another_way_never_breaks_the_load_of_another_model(tmp_path, monkeypatch, split_text):
+    pool, auto = pool_with_an_auto_model_beside_a_busy_card(tmp_path, monkeypatch, {"gpu_layers": "all"}, ["-ts", split_text])
     load(pool, "first")
     assert not auto.alive and loaded(pool) == ["first:latest"]
     pool.shutdown()
