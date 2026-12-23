@@ -92,11 +92,14 @@ class Config:
     restricted_words: list = field(default_factory=list)
     main_model: str = ""
     prompt_disk_mb: int = 2048
+    capability_records: bool = False
 
     def __post_init__(self):
         check_gpu_settings(self.gpu_backend, self.runtimes)
         check_main_model(self.main_model)
         whole(0)(self.prompt_disk_mb, "prompt_disk_mb")
+        if not isinstance(self.capability_records, bool):
+            raise ValueError("capability_records must be true or false")
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
         check_remote_models(self.remote_models)
         alias_targets(self.model_aliases)

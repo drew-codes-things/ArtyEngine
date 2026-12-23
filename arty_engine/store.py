@@ -348,6 +348,15 @@ class ModelStore:
                 return other
         return None
 
+    def projector_info(self, model: Model) -> GgufInfo | None:
+        if not model.projector_path:
+            return None
+        try:
+            return self._gguf(model.projector_path)
+        except (GgufError, OSError) as error:
+            log.warning("the projector of %s can't be read, so it counts as having none: %s", model.name, error)
+            return None
+
     def gguf_metadata(self, model: Model) -> dict:
         return plain_metadata(model.gguf)
 

@@ -52,6 +52,25 @@ followed by anything else, such as a keepalive, or that arrives without its newl
 
 Every answer carries `Server: arty-engine/<version>`.
 
+## What a model can do
+
+With `capability_records` on in `engine.json` (off by default), every local model in `/api/tags`, `/v1/models`, `/api/ps`,
+`/api/show` and the `loaded` list of `/api/status` carries a `capability_record`, read from its model file, its projector
+file and the chat template the engine uses for it:
+
+| Field | Meaning |
+|---|---|
+| `type` | `dense` or `mixture-of-experts` |
+| `vision` | It reads pictures. A projector that only handles sound does not count |
+| `tools`, `thinking` | Its chat template takes tools; its chat template has a thinking part |
+| `embedding`, `reranker` | It answers `/api/embed` or `/v1/rerank` instead of chats |
+| `speech` | It is a speech model, or its projector handles sound |
+| `context_length` | The longest context it was made for, `null` when the file does not say |
+| `quantization` | The format of its weights, `null` when the file does not say |
+| `chat_template` | Whether the engine has a chat template for it |
+
+Remote models have no record.
+
 ## Marking the fixed prompt
 
 `fixed_prompt` is an optional field of `POST /api/chat` and `POST /v1/chat/completions`. It says which part of the request

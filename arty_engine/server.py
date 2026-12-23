@@ -22,6 +22,7 @@ from urllib.parse import urlsplit
 from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
+from .capabilities import CapabilityRecord, capability_record
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
@@ -172,7 +173,19 @@ class Engine:
         return {"label": self.label_for(model), **({"restricted": True} if self.is_restricted(model) else {})}
 
     def list_entry(self, model) -> dict:
-        return {**model.describe(), **self.naming_of(model)}
+        return {**model.describe(), **self.naming_of(model), **self.shown_record(model)}
+
+    def loaded_entry(self, runner: Runner) -> dict:
+        return {**ps_entry(runner), **self.shown_record(runner.plan.model)}
+
+    def record_of(self, model) -> CapabilityRecord | None:
+        if not self.config.capability_records or remote.is_remote(model):
+            return None
+        return capability_record(self.store, model)
+
+    def shown_record(self, model) -> dict:
+        record = self.record_of(model)
+        return {"capability_record": record.describe()} if record else {}
 
     def is_installed(self, name: str) -> bool:
         parsed = parse_name(name)
@@ -450,8 +463,8 @@ def model_list_entries(models: list, entry_of=lambda model: model.describe()) ->
     return built_one_by_one(models, lambda model: model.name, entry_of, "model list")
 
 
-def loaded_list_entries(runners: list) -> list[dict]:
-    return built_one_by_one(runners, lambda runner: runner.plan.model.name, ps_entry, "loaded model list")
+def loaded_list_entries(runners: list, entry_of=ps_entry) -> list[dict]:
+    return built_one_by_one(runners, lambda runner: runner.plan.model.name, entry_of, "loaded model list")
 
 
 def hostname_of(authority: str) -> str:
@@ -658,7 +671,7 @@ def make_handler(engine: Engine):
             self._send_json(200, {"models": model_list_entries(engine.listed_models() + engine.remotes.models(), engine.list_entry)})
 
         def ps(self):
-            self._send_json(200, {"models": loaded_list_entries(engine.pool.loaded())})
+            self._send_json(200, {"models": loaded_list_entries(engine.pool.loaded(), engine.loaded_entry)})
 
         def workers(self):
             self._send_json(200, {"workers": engine.pool.workers_status()})
@@ -670,7 +683,7 @@ def make_handler(engine: Engine):
                                   "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(engine.pool.memory()),
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
-                                  "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
+                                  "loaded": loaded_list_entries(engine.pool.loaded(), engine.loaded_entry), "workers": engine.pool.workers_status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe()})
 
@@ -686,7 +699,7 @@ def make_handler(engine: Engine):
                                   "template": model.stored_template or model.gguf.chat_template, "system": model.system,
                                   "details": model.details, "model_info": engine.store.gguf_metadata(model),
                                   "capabilities": model.capabilities, "modified_at": iso_time(model.modified_at),
-                                  "runnable": model.runnable, **recorded_source(model)})
+                                  "runnable": model.runnable, **recorded_source(model), **engine.shown_record(model)})
 
         def formats(self):
             request = self._body()
