@@ -337,6 +337,10 @@ its `model_settings`:
   different cards still unload each other.
 - When a chosen card is not there, loading the model fails with a message that names the missing id and the cards the
   engine can use. The model never moves to another card by itself, and nothing is unloaded for it.
+- A chosen card has to have room for the model. When it would not even with the loaded models gone, because other programs
+  fill it or the model is larger than it, the load fails with the room there is and nothing is unloaded. When only busy
+  models are in the way, the load waits for them and unloads nothing meanwhile. A model whose settings or automatic
+  context keep part of it in RAM (`gpu_layers`, `cpu_moe` and the like) is not held to this.
 - It works with the `cuda` and `rocm` backends; on another backend a model with a chosen card is refused when it loads. If
   the engine itself runs with `CUDA_VISIBLE_DEVICES` (`cuda`) or `ROCR_VISIBLE_DEVICES` (`rocm`), that variable must list
   card ids, not numbers, and only those cards can be chosen. On `rocm`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`

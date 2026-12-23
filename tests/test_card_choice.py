@@ -72,6 +72,23 @@ def cards_filled_by(launcher, totals, each_mb):
     return read
 
 
+def pool_with_small_card_holding(tmp_path, monkeypatch, settings, small_mb_beside_models, budget=100_000):
+    monkeypatch.setattr("arty_engine.runner.WAIT_FOR_IDLE_SECONDS", 0.2)
+    pool, launcher = make_pool(tmp_path, settings, budget=budget)
+    each = pool.estimate_mb(pool.plan(pool.store.get("first"), CTX))
+    pool.cards = cards_filled_by(launcher, {BIG: 10 * each, SMALL: small_mb_beside_models(each)}, each)
+    return pool, launcher, each
+
+
+def filled_by_another_program(pool, taken_mb):
+    read = pool.cards
+    pool.cards = lambda: [a_card(card.id, card.name, card.memory.total_mb,
+                                 card.memory.used_mb + (taken_mb if card.id == SMALL else 0)) for card in read()]
+
+
+ALL_ON_SMALL = {name: {"gpu": SMALL} for name in ("first", "second", "third")}
+
+
 def test_the_status_api_lists_every_card_with_its_id_name_and_memory(tmp_path):
     running = RunningEngine(tmp_path, {})
     running.engine.pool.cards = lambda: [*two_cards(), Card("", "Unreadable Card", None)]
@@ -193,6 +210,98 @@ def test_models_on_different_cards_stay_loaded_together_and_one_card_is_freed_fo
     load(pool, "third")
     assert loaded(pool) == ["first:latest", "third:latest"]
     assert pool.warm_load(pool.store.get("second")) == NO_ROOM
+    pool.shutdown()
+
+
+def test_nothing_is_unloaded_when_another_program_fills_the_chosen_card(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 3 * each)
+    second = load(pool, "second")
+    filled_by_another_program(pool, 2 * each + 88)
+    with pytest.raises(LoadError, match=f"no room for first:latest on its chosen cards.*only {each - 88} MiB"):
+        load(pool, "first")
+    assert second.alive and loaded(pool) == ["second:latest"] and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_chosen_card_filled_by_another_program_alone_fails_the_load(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: each)
+    filled_by_another_program(pool, 1)
+    with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
+        load(pool, "first")
+    assert launcher.launched == []
+    pool.shutdown()
+
+
+def test_an_idle_model_stays_when_a_busy_one_holds_the_room_that_is_missing(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 3 * each)
+    third = load(pool, "third")
+    busy, _ = pool.acquire(pool.store.get("second"), CTX)
+    filled_by_another_program(pool, each + 1)
+    with pytest.raises(LoadError, match="busy"):
+        load(pool, "first")
+    assert third.alive and busy.alive and len(launcher.launched) == 2
+    pool.release(busy, FOREVER)
+    load(pool, "first")
+    assert loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+def test_an_idle_model_stays_when_a_busy_one_holds_the_budget_that_is_missing(tmp_path, monkeypatch):
+    settings = {"first": {"gpu": SMALL}, "second": {"gpu": BIG}, "third": {"gpu": BIG}}
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, settings, lambda each: 3 * each)
+    third = load(pool, "third")
+    busy, _ = pool.acquire(pool.store.get("second"), CTX)
+    pool.config.vram_budget_mb = 2 * each - 1
+    with pytest.raises(LoadError, match="busy"):
+        load(pool, "first")
+    assert third.alive and busy.alive and len(launcher.launched) == 2
+    pool.shutdown()
+
+
+def test_a_model_keeps_its_old_copy_when_its_card_has_no_room_for_the_new_one(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 2 * each)
+    old = load(pool, "first")
+    filled_by_another_program(pool, each + 1)
+    with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
+        load(pool, "first", ctx=2 * CTX)
+    assert old.alive and loaded(pool) == ["first:latest"] and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_load_test_unloads_nothing_when_the_chosen_card_is_full(tmp_path, monkeypatch):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, ALL_ON_SMALL, lambda each: 2 * each)
+    second = load(pool, "second")
+    filled_by_another_program(pool, each + 1)
+    monkeypatch.setattr("arty_engine.runner.loadmode.hand_set_or_unknown", lambda *facts: "")
+    monkeypatch.setattr(pool, "_load_facts", lambda plan: object())
+    pool.drop_cache = lambda path: None
+    with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
+        pool.time_load_modes(pool.store.get("first"))
+    assert second.alive and len(launcher.launched) == 1
+    pool.shutdown()
+
+
+def test_a_model_set_to_keep_layers_in_ram_still_loads_on_a_card_smaller_than_it(tmp_path, monkeypatch):
+    settings = {"first": {"gpu": SMALL, "gpu_layers": 0}}
+    pool, launcher, _ = pool_with_small_card_holding(tmp_path, monkeypatch, settings, lambda each: each // 2)
+    load(pool, "first")
+    assert loaded(pool) == ["first:latest"]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("on_big, on_small, fails", [(1, 0, True), (0, 1, False)])
+def test_an_auto_model_is_unloaded_only_when_it_was_measured_on_the_chosen_card(tmp_path, monkeypatch, on_big, on_small, fails):
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, {"first": {"gpu": SMALL}}, lambda each: each)
+    pool.cards = lambda: [a_card(BIG, "Big", 10 * each), a_card(SMALL, "Small", each, each if auto_is_up() else 0)]
+    auto_is_up = lambda: bool(launcher.launched) and launcher.launched[0].poll() is None
+    auto = load(pool, "second")
+    pool.process_memory_by_card = lambda: {auto.process.pid: {BIG: on_big * each, SMALL: on_small * each}}
+    if fails:
+        with pytest.raises(LoadError, match="no room for first:latest on its chosen cards"):
+            load(pool, "first")
+    else:
+        load(pool, "first")
+    assert loaded(pool) == (["second:latest"] if fails else ["first:latest"])
     pool.shutdown()
 
 

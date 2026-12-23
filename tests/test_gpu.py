@@ -51,6 +51,12 @@ def test_the_nvidia_reading_runs_the_same_query_as_before(tools):
     assert settings["timeout"] == gpu.SMI_TIMEOUT_SECONDS == 10 and settings["check"] is True
 
 
+def test_a_process_is_measured_on_each_card_it_uses(tools):
+    tools({"nvidia-smi": "41, 700, GPU-a\n41, 300, GPU-b\n42, [N/A], GPU-b\n43, 5\n"})
+    assert gpu.memory_by_process_and_card("cuda") == {41: {"GPU-a": 700, "GPU-b": 300}}
+    assert gpu.memory_by_process_and_card("rocm") == {}
+
+
 def test_no_nvidia_tool_reads_as_unknown(tools):
     tools({})
     assert gpu.card_memory("cuda") is None and gpu.memory_by_process("cuda") == {}

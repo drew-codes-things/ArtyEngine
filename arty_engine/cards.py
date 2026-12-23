@@ -49,8 +49,10 @@ def chosen_memories(shares: tuple[CardShare, ...], cards: list[Card]) -> list[Gp
     return None if None in memories else memories
 
 
-def room_mb(shares: tuple[CardShare, ...], cards: list[Card]) -> int | None:
+def room_mb(shares: tuple[CardShare, ...], cards: list[Card], returned_mb: dict[str, float] | None = None) -> int | None:
     memories = chosen_memories(shares, cards)
     if memories is None:
         return None
-    return int(min(memory.free_mb / share_on(shares, {share.id}) for share, memory in zip(shares, memories)))
+    returned = returned_mb or {}
+    return int(min(min(memory.total_mb, memory.free_mb + returned.get(share.id, 0)) / share_on(shares, {share.id})
+                   for share, memory in zip(shares, memories)))

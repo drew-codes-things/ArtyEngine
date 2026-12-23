@@ -439,3 +439,16 @@ def memory_by_process(backend: str = "cuda") -> dict[int, int]:
         except (ValueError, IndexError):
             continue
     return usage
+
+
+def memory_by_process_and_card(backend: str = "cuda") -> dict[int, dict[str, int]]:
+    if backend not in NVIDIA_BACKENDS:
+        return {}
+    usage: dict[int, dict[str, int]] = {}
+    for row in _query(["--query-compute-apps=pid,used_memory,gpu_uuid"]):
+        try:
+            pid, used_mb, card_id = int(row[0]), int(row[1]), row[2]
+        except (ValueError, IndexError):
+            continue
+        usage.setdefault(pid, {})[card_id] = used_mb
+    return usage

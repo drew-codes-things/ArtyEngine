@@ -308,6 +308,10 @@ def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
     return keeps_layers or keeps_experts or keeps_tensors or plan.run.get("kv_offload") is False
 
 
+def keeps_part_in_ram(plan: LaunchPlan) -> bool:
+    return plan.ctx_placement == PLACEMENT_GPU_AND_RAM or is_laid_out_on_the_cpu(plan)
+
+
 def placement_arguments(plan: LaunchPlan) -> list[str]:
     if plan.cpu_only:
         return ["-ngl", "0", "--device", "none"]
@@ -397,6 +401,7 @@ class RunnerPool:
         self.ram = ram or gpu.host_memory_available_mb
         self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
+        self.process_memory_by_card = partial(gpu.memory_by_process_and_card, self.backend.name)
         self.runners: dict[str, Runner] = {}
         self.loading: dict[int, Runner] = {}
         self.state = threading.Condition()
@@ -726,6 +731,7 @@ class RunnerPool:
                 self._check_chosen_cards(plan, cpu_only)
                 if plan.uses_named_runtime:
                     plan.runtime = self._installed_runtime(plan)
+                self._wait_for_chosen_cards(plan, self.estimate_mb(plan))
                 self._retire(model.name)
                 runner = self._load_and_record(plan, self._load)
                 with self.state:
@@ -880,8 +886,9 @@ class RunnerPool:
         facts = self._load_facts(plan)
         if facts is None:
             raise LoadTestRefused(f"there is nothing to time for {model.name}: {loadmode.UNKNOWN_DISK}")
-        self._unload_everything_idle()
         estimate = self.estimate_mb(plan)
+        self._idle_models_can_make_room(plan, estimate)
+        self._unload_everything_idle()
         plan = replace(plan, thread_choice=self._thread_choice(plan))
         modes = loadmode.allowed_modes(self._load_facts(plan) or facts)
         seconds, failed, interrupted = {}, {}, ""
@@ -977,7 +984,7 @@ class RunnerPool:
     def _load_as_planned(self, plan: LaunchPlan, purpose: str = "") -> Runner:
         estimate = self.estimate_mb(plan)
         if not purpose:
-            self._make_room(estimate, plan.model.name, plan.card_shares)
+            self._make_room(estimate, plan)
         plan = replace(plan, thread_choice=self._thread_choice(plan))
         return self._launch(replace(plan, load_choice=self._load_choice(plan), purpose=purpose), estimate)
 
@@ -987,7 +994,7 @@ class RunnerPool:
                                 lambda: self._runs_on_the_processor(plan))
 
     def _runs_on_the_processor(self, plan: LaunchPlan) -> bool:
-        if plan.cpu_only or plan.ctx_placement == PLACEMENT_GPU_AND_RAM or is_laid_out_on_the_cpu(plan):
+        if plan.cpu_only or keeps_part_in_ram(plan):
             return True
         return not plan.workers and self._cannot_fit_on_the_cards(plan)
 
@@ -1211,16 +1218,59 @@ class RunnerPool:
                 del self.runners[name]
         self._stop(runner)
 
-    def _make_room(self, needed_mb: int, for_name: str, shares: tuple[CardShare, ...] = ()) -> None:
+    def _mb_on_card(self, runner: Runner, card_id: str, measured: dict[int, dict[str, int]]) -> float:
+        if not runner.alive:
+            return 0
+        by_card = measured.get(runner.process.pid)
+        if by_card:
+            return by_card.get(card_id, 0)
+        return runner.estimate_mb * chosen_cards.share_on(runner.plan.card_shares, {card_id})
+
+    def _room_without(self, leaving: list[Runner], shares: tuple[CardShare, ...]) -> int | None:
+        measured = self.process_memory_by_card() if leaving else {}
+        returned = {share.id: sum(self._mb_on_card(runner, share.id, measured) for runner in leaving) for share in shares}
+        return chosen_cards.room_mb(shares, self.cards(), returned)
+
+    def _idle_models_can_make_room(self, plan: LaunchPlan, needed_mb: int) -> bool:
+        if not plan.card_shares or needed_mb == 0 or keeps_part_in_ram(plan):
+            return True
+        everything = list(self.runners.values())
+        busy_mb = sum(runner.estimate_mb for runner in everything if self._is_busy_beside(plan, runner))
+        leaving = [runner for runner in everything if not self._is_busy_beside(plan, runner)]
+        room = self._room_without(leaving, plan.card_shares)
+        within_budget = busy_mb == 0 or busy_mb + needed_mb <= self.config.vram_budget_mb
+        if room is None or room >= needed_mb:
+            return within_budget
+        most_room = self._room_without(everything, plan.card_shares)
+        if most_room is not None and most_room < needed_mb:
+            raise LoadError(f"no room for {plan.model.name} on its chosen cards: it needs ~{needed_mb} MiB, and even with every "
+                            f"loaded model unloaded there is room for only {most_room} MiB (other programs may use the rest)")
+        return False
+
+    @staticmethod
+    def _is_busy_beside(plan: LaunchPlan, runner: Runner) -> bool:
+        return runner.in_flight > 0 and runner.name != plan.model.name
+
+    def _wait_for_chosen_cards(self, plan: LaunchPlan, needed_mb: int) -> None:
+        deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
+        with self.state:
+            while not self._idle_models_can_make_room(plan, needed_mb):
+                if time.monotonic() > deadline:
+                    raise LoadError(f"no room on the GPU for {plan.model.name}: the models in its way are busy")
+                self.state.wait(timeout=1)
+
+    def _make_room(self, needed_mb: int, plan: LaunchPlan) -> None:
         if needed_mb == 0:
             return
-        wanted = {share.id for share in shares}
+        for_name = plan.model.name
+        wanted = {share.id for share in plan.card_shares}
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
         while True:
             with self.state:
+                self._wait_for_chosen_cards(plan, needed_mb)
                 ours = sum(runner.estimate_mb for runner in self.runners.values())
                 within_budget = ours + needed_mb <= self.config.vram_budget_mb
-                room = self._room_mb(shares)
+                room = self._room_mb(plan.card_shares)
                 fits_card = room is None or room >= needed_mb
                 if within_budget and fits_card:
                     return
