@@ -265,6 +265,62 @@ locking. A lock the runtime says it could not take is neither recorded nor repor
 loaded model. A memory mapped model can be ready before all of it has been read, which the load test's first answer
 counts and these two numbers may not.
 
+## Tuning a model for this machine
+
+Which launch settings are fastest depends on the card, the processor and the model. The owner can have the engine try a
+small set of them and keep the fastest. It never runs by itself:
+
+```bash
+python3 -m arty_engine tune <model>
+curl -s localhost:11438/api/tune -d '{"model": "<model>"}'
+```
+
+It unloads every idle model, then loads this one once per try and reads two fixed prompts of 1,200 tokens or so with a
+reply of 64 tokens each. The first warms the runtime up, the second is measured. The current settings come first, then
+each setting in this order, on top of the best so far:
+
+| Setting | Values tried | When |
+|---|---|---|
+| `expert_split`: expert layers kept in RAM (`cpu_moe_layers`, with `gpu_layers` `all` and `fit` off) | All of them, then half way down to the fewest that fit, then that fewest | A mixture of experts model that does not fit on the cards |
+| `batch`: `batch` and `ubatch` | 1024 and 256, 1024 and 1024, 2048 and 2048 | Always |
+| `threads` | Half and all of the performance cores | The model is known to use the processor ([when](#models-on-the-processor)) |
+| `cache_type`: `kv_cache_type` | `f16`; smaller types than the default cost quality, so they are not tried | Always |
+| `guessing_ahead`: `spec_type` | `ngram-mod` | A model without a projector that uses a card. A draft model is never picked for you |
+
+The engine has no expert cache setting, so none is tried; the result says so under `skipped`.
+
+Speeds are weighed as one request: the seconds a prompt of 1,000 tokens with a reply of 250 would take. A value replaces
+the best so far only when that is at least 5% less. How much guessing ahead helps depends on the text, so its gain in
+real chats can be smaller or larger than measured.
+
+- One try, its load included, may take `try_seconds` (180, at most 900) and all of them `total_seconds` (1200, at most
+  7200): `--try-seconds` and `--total-seconds`, or the same names in the request. When the total is used up, the best so
+  far is saved.
+- A value that would need more memory than is free, after the margin of the [automatic context
+  size](#automatic-context-size), is not tried. A model whose current settings need more than is free is refused, and so
+  is one that needs RAM on a system whose free RAM cannot be read (Windows and macOS).
+- When a value fails, the remaining values of that setting are left out.
+- It is refused while a model is answering or loading, and stops, saving nothing, as soon as a request needs the engine.
+- Embedding models, models spread over RPC workers, contexts under 2,048 tokens per slot and runtimes this engine does
+  not pin are refused.
+
+The winner is saved in `state_dir/tuning.json` for this machine (GPU backend, cards and cores), the model's files (path,
+size and time of change), the runtime, and whether it runs on the processor only. After a change of any of these the
+model runs as if it was never tuned. What was tried, the speeds, what was left out and why the winner won are in
+`state_dir/tuning/<model>.json`, which the next tuning of that model replaces.
+
+Later launches use the winner, but a value set by hand always wins: in `model_settings`, `speculative`, `extra_args`, a
+request's options, the runtime's own environment variables for the layers and threads, or `kv_cache_type`, `batch` and
+`ubatch` written in the config, even with their default value. Such a setting is not tried either. The shipped config
+names `kv_cache_type`, so take that line out to have it tuned.
+
+The context size is chosen as before. When less memory is free than during the tuning, more expert layers stay in RAM, or
+the settings that take memory are left out of that launch. A winner that does not load is left out and the model is
+loaded again without it. To forget all winners, remove `tuning.json` with the engine stopped.
+
+`/api/status` lists the winners under `tuning`; `/api/ps` shows `tuned` for each loaded model: the `settings` in use
+and `why`.
+
 ## A second runtime for some models
 
 Every model runs on the default runtime (`runner_binary`, or the backend's entry in `runtimes`) unless its

@@ -34,8 +34,8 @@ Slot files saved through `/slots` are separate: they hold whole chats, and only 
 
 ## The load test
 
-`POST /api/load-test` unloads idle models and loads one several times. It is open without a key to every request that
-comes from a loopback address. A reverse proxy or tunnel on the same machine connects from loopback as well, so the
-engine cannot tell whom it speaks for by the address. Requests with a header that proxies add (`Forwarded`, any
-`X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of these still passes: block
-`/api/load-test` in the proxy, or have it require a login.
+`POST /api/load-test` and `POST /api/tune` unload idle models and load one several times. They are open without a key
+to every request that comes from a loopback address. A reverse proxy or tunnel on the same machine connects from
+loopback as well, so the engine cannot tell whom it speaks for by the address. Requests with a header that
+proxies add (`Forwarded`, any `X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of
+these still passes: block `/api/load-test` and `/api/tune` in the proxy, or have them require a login.

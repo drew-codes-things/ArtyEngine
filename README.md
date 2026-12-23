@@ -72,6 +72,10 @@ is published as release `runtime-b12110`.
 - **Warm main model and load times.** `main_model` is loaded at start and brought back after a crash, without ever
   unloading another model for it. A load test the owner starts times the runtime's load modes and remembers the fastest
   per model file, disk and runtime ([docs/configuration.md](docs/configuration.md#load-modes-and-load-times)).
+- **Tuning per machine and model.** `python3 -m arty_engine tune <model>` tries a few layer splits, batch sizes, thread
+  counts, cache types and guessing ahead within a time limit and the free memory, and later launches use the fastest.
+  It only runs when the owner starts it, and a value set by hand always wins
+  ([docs/configuration.md](docs/configuration.md#tuning-a-model-for-this-machine)).
 - **The fixed prompt on disk.** For a model with `prompt_on_disk`, the long setup a program marks in its requests is saved
   once in its processed form and put back after a load, instead of being read again. Off by default, and nothing that is
   not marked is saved ([docs/configuration.md](docs/configuration.md#the-fixed-prompt-on-disk)).
@@ -162,6 +166,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |
 | `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times |
 | `POST /api/load-test` | Times a model's load modes, from the engine's own machine only |
+| `POST /api/tune` | Tries launch settings for a model and saves the fastest, from the engine's own machine only |
 | `POST /api/push` | **501** |
 
 Every answer carries `Server: arty-engine/<version>`. All endpoints, the cases that answer 501, 404 or 409, how leaked
