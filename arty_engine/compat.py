@@ -673,6 +673,7 @@ class CompatRoutes:
         request = self._body()
         model = self._named_model(request)
         self._refuse_remote(model)
+        self._refuse_without_manage(f"change the adapters of {model.name}")
         adapters = request.get("adapters")
         if not isinstance(adapters, list):
             raise RelayError(400, "adapters must be a list of {id, scale} objects")

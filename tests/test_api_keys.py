@@ -289,3 +289,17 @@ def test_only_a_managing_key_cuts_the_answer_of_another_key_short(tmp_path, path
 def test_a_key_without_manage_still_says_how_long_its_own_answer_keeps_the_model(running):
     chat = {"model": CHAT, "messages": MESSAGES, "stream": False, "keep_alive": 0}
     assert ask(running, "/api/chat", PLAIN, chat)[0] == 200 and ask(running, "/api/generate", PLAIN, {"model": CHAT})[0] == 200
+
+
+def test_only_a_managing_key_changes_the_adapters_everybody_shares(tmp_path):
+    scales = {"json": [{"id": 0, "scale": 0.5}]}
+    engine = RunningEngine(tmp_path, {"/lora-adapters": scales}, api_keys=KEYS, default_keep_alive="-1")
+    wanted = {"model": CHAT, "adapters": scales["json"]}
+    try:
+        status, answer = ask(engine, "/lora-adapters", PLAIN, wanted)
+        assert status == 403 and "may not change the adapters of qwen3:14b; that needs a key with manage" in json.dumps(answer)
+        assert engine.launcher.launched == []
+        assert ask(engine, "/lora-adapters", MANAGER, wanted) == (200, scales["json"])
+        assert ask(engine, f"/lora-adapters?model={CHAT}", PLAIN) == (200, scales["json"])
+    finally:
+        engine.close()
