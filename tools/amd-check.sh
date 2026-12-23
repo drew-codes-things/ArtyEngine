@@ -20,12 +20,20 @@ KFD=${AMD_CHECK_KFD:-/sys/class/kfd/kfd/topology/nodes}
 WORK_PARENT=${TMPDIR:-/var/tmp}
 ENGINE_START_SECONDS=60
 STOP_SECONDS=30
-TOOL_SECONDS=20
+TOOL_SECONDS=12
 VERSION_SECONDS=8
 DEVICE_LIST_SECONDS=60
 KILL_SECONDS=5
 MINUTE_SECONDS=${AMD_CHECK_MINUTE_SECONDS:-60}
 LISTING_SECONDS=30
+CURL_CANNOT_WRITE=23
+ROCM_ARCHIVE_MB=260
+ROCM_UNPACKED_MB=1250
+VULKAN_ARCHIVE_MB=100
+VULKAN_UNPACKED_MB=100
+ROCM_PACKAGES_MB=${AMD_CHECK_ROCM_PACKAGES_MB:-3000}
+PACKAGES_UNPACKED_TIMES=2
+SCRATCH_MB=100
 STALLED_SECONDS=60
 DOWNLOAD_TRIES=3
 RETRY_SECONDS=${AMD_CHECK_RETRY_SECONDS:-5}
@@ -83,6 +91,8 @@ ENDING=false
 AMD_SMI_VERSION=""
 VULKAN_VERSION=""
 NOT_CHECKED=""
+MODELS_MB=3370
+NO_SPACE=false
 RESULTS=()
 
 usage() {
@@ -158,7 +168,7 @@ runtime_kind() {
 }
 
 estimate_downloads() {
-  local url runtime=() packages="" sizes models=("$CHAT_MODEL" "$EMBED_MODEL" "$VISION_MODEL")
+  local url runtime=() packages="" answer sizes="not known" models=("$CHAT_MODEL" "$EMBED_MODEL" "$VISION_MODEL")
   if [ -z "$ENGINE_URL" ]; then
     url=$(asset_url "$(runtime_kind)")
     runtime=(--asset "${url##*/}")
@@ -167,8 +177,57 @@ estimate_downloads() {
     fi
   fi
   [ -z "$BIG_MODEL" ] || models+=("$BIG_MODEL")
-  sizes=$(limited python3 "$STEPS" estimate --release-url "$RELEASE_API" "${runtime[@]}" "${models[@]}" 2>/dev/null) || sizes="not known"
+  if answer=$(limited python3 "$STEPS" estimate --release-url "$RELEASE_API" "${runtime[@]}" "${models[@]}" 2>/dev/null); then
+    MODELS_MB=${answer%%$'\n'*}
+    sizes=${answer#*$'\n'}
+  fi
   record INFO download-size "$sizes$packages${DOWNLOADS:+; files already in $DOWNLOADS are not fetched again}"
+}
+
+machine_has_library() {
+  local folder folders
+  if ! $THROUGH_WSL; then
+    PATH=$PATH:/usr/sbin:/sbin ldconfig -p 2>/dev/null | grep -F "$1 " >/dev/null
+    return
+  fi
+  IFS=: read -ra folders <<<"${LD_LIBRARY_PATH:-}"
+  for folder in "${folders[@]}"; do
+    [ ! -e "$folder/$1" ] || return 0
+  done
+  return 1
+}
+
+expects_rocm_packages() {
+  local name
+  [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS || return 1
+  for name in $ROCM_LIBRARY_FILES; do
+    machine_has_library "$name" || return 0
+  done
+  return 1
+}
+
+check_space() {
+  local folder=${DOWNLOADS:-$WORK_PARENT} work=$SCRATCH_MB archive=$ROCM_ARCHIVE_MB unpacked=$ROCM_UNPACKED_MB
+  local downloaded=--need needs=() note="" detail status
+  [ -z "$DOWNLOADS" ] || downloaded=--need-beyond-kept
+  if [ -z "$ENGINE_URL" ]; then
+    [ "$BACKEND" != vulkan ] || { archive=$VULKAN_ARCHIVE_MB unpacked=$VULKAN_UNPACKED_MB; }
+    work=$((work + unpacked))
+    needs+=("$downloaded" "$archive" "$folder${DOWNLOADS:+/$(runtime_kind).zip}")
+    if expects_rocm_packages; then
+      note="; AMD's packages are counted at an assumed $ROCM_PACKAGES_MB MB to download (AMD_CHECK_ROCM_PACKAGES_MB)"
+      work=$((work + ROCM_PACKAGES_MB * (1 + PACKAGES_UNPACKED_TIMES)))
+      [ -z "$DOWNLOADS" ] || needs+=("$downloaded" "$ROCM_PACKAGES_MB" "$DOWNLOADS/pip-cache")
+    fi
+    case "$STOP_AFTER" in "" | detect) needs+=("$downloaded" "$MODELS_MB" "$folder${DOWNLOADS:+/models}") ;; esac
+  fi
+  detail=$(python3 "$STEPS" space "${needs[@]}" --need "$work" "$WORK_PARENT" --need "$SCRATCH_MB" "${TMPDIR:-/tmp}")
+  status=$?
+  if [ $status -ne 0 ]; then
+    record FAIL space "$detail$note"
+    return 1
+  fi
+  record INFO space "$detail$note"
 }
 
 print_plan() {
@@ -178,7 +237,7 @@ AMD check plan (dry run: nothing is downloaded, started or written)
      lspci, $DEV/kfd, amdgpu render nodes in $DRM, the card's gfx target (rocminfo, else $KFD),
      vulkaninfo when installed; ROCm when $DEV/kfd is there and the ROCm build carries code for that target, else Vulkan;
      with $DEV/dxg and no $DEV/kfd (Linux inside Windows, WSL2): ROCm when rocminfo shows an AMD gfx target
-     then print the estimated size of the downloads
+     then print the estimated size of the downloads, and stop when the disk of a folder they go to has too little space
   2. download release $RELEASE of the model runtime into a temporary folder under $WORK_PARENT and check its sha256
      against the release listing (no listing, no run):
 $(asset_url $ROCM_ASSET_KIND)
@@ -250,11 +309,27 @@ record_failure() {
   fi
 }
 
+says_no_space() {
+  [[ "$1" == *"No space left"* || "$1" == *"Errno 28"* ]]
+}
+
+why_it_stopped() {
+  local status=$1 folder=$2
+  if $NO_SPACE; then
+    echo ": no space left on the disk of $folder"
+  fi
+}
+
 try_downloading() {
-  local attempt status
+  local attempt status said
   for ((attempt = 1; ; attempt++)); do
-    "$@"
+    said=$("$@" 2>&1)
     status=$?
+    [ -z "$said" ] || say "$said"
+    if [ $status -eq $CURL_CANNOT_WRITE ] || { [ $status -ne 0 ] && says_no_space "$said"; }; then
+      NO_SPACE=true
+      return $status
+    fi
     if [ $status -eq 0 ] || was_cut_off $status || [ $attempt -ge $DOWNLOAD_TRIES ]; then
       return $status
     fi
@@ -445,7 +520,7 @@ fetch_runtime() {
 }
 
 download_runtime() {
-  local kind archive url published actual pinned second_check status
+  local kind archive url published actual pinned second_check status said
   kind=$(runtime_kind)
   url=$(asset_url "$kind")
   ASSET=${url##*/}
@@ -453,7 +528,7 @@ download_runtime() {
   archive=${DOWNLOADS:-$WORK}/$kind.zip
   [ -f "$archive" ] || fetch_runtime "$url" "$archive" || {
     status=$?
-    record_failure $status download "could not download $url"
+    record_failure $status download "could not download $url$(why_it_stopped $status "${archive%/*}")"
     return 1
   }
   actual=$(sha256sum "$archive" | cut -d' ' -f1)
@@ -483,7 +558,12 @@ download_runtime() {
     second_check="the release listing agrees"
   fi
   mkdir -p "$WORK/$RELEASE-$kind" && ln -s "$RELEASE-$kind" "$WORK/runtime"
-  python3 "$STEPS" unpack "$archive" "$WORK/runtime" >/dev/null || { record FAIL download "could not unpack the $BUILD"; return 1; }
+  said=$(python3 "$STEPS" unpack "$archive" "$WORK/runtime" 2>&1) || {
+    say "$said"
+    ! says_no_space "$said" || NO_SPACE=true
+    record FAIL download "could not unpack the $BUILD$(why_it_stopped 1 "$WORK")"
+    return 1
+  }
   RUNNER=$(find "$WORK/runtime/" -maxdepth 1 -type f -name 'arty-runtime-server' | head -1)
   [ -n "$RUNNER" ] || { record FAIL download "no arty-runtime-server in the $BUILD"; return 1; }
   if [ -n "$pinned" ]; then
@@ -517,6 +597,7 @@ loaded_rocm_folders() {
 make_rocm_venv() {
   [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS || return 0
   python3 -m venv "$WORK/rocm-libs" >/dev/null 2>&1 && return 0
+  check_space || return 1
   record FAIL tools "python3 -m venv does not work, and AMD's ROCm packages need it: install the python3-venv package (see docs/amd-check.md), or run with --no-rocm-wheels on a system with ROCm $ROCM_WHEEL_VERSION"
   return 1
 }
@@ -550,7 +631,7 @@ install_rocm_wheels() {
     PIP_CACHE_DIR="${DOWNLOADS:-$WORK}/pip-cache" TMPDIR="$WORK/pip-tmp" "$WORK/rocm-libs/bin/pip" install -q "${cache_choice[@]}" --no-compile \
     --disable-pip-version-check --index-url "$ROCM_WHEEL_INDEX" "$package" || {
     status=$?
-    WHEEL_PROBLEM="AMD's ROCm packages did not install"
+    WHEEL_PROBLEM="AMD's ROCm packages did not install$(why_it_stopped 1 "$WORK")"
     return $status
   }
   LIBRARIES=$(rocm_library_folders)
@@ -871,15 +952,13 @@ claim_downloads() {
     echo "another check, or a program it left behind, still uses $DOWNLOADS: follow its log, or end it with: pkill -f $DOWNLOADS" >&2
     return 1
   }
+  WORK_PARENT=$DOWNLOADS
+  rm -rf "$DOWNLOADS"/amd-check-unfinished.*
 }
 
 make_work_folder() {
   local name=amd-check
-  if [ -n "$DOWNLOADS" ]; then
-    WORK_PARENT=$DOWNLOADS
-    rm -rf "$DOWNLOADS"/amd-check-unfinished.*
-    $KEEP || name=amd-check-unfinished
-  fi
+  [ -z "$DOWNLOADS" ] || $KEEP || name=amd-check-unfinished
   WORK=$(mktemp -d "$WORK_PARENT/$name.XXXXXX")
 }
 
@@ -899,12 +978,17 @@ main() {
   say "is there a usable AMD card here? (under a minute, nothing is downloaded for it)"
   detect_gpu || { say "NO USABLE AMD CARD HERE: stopping, nothing was downloaded"; exit $EXIT_NO_AMD; }
   say "yes, there is an AMD card to check"
-  stops_after detect && finish
-  make_work_folder || { record FAIL work "no temporary folder in $WORK_PARENT"; exit $EXIT_FAILED; }
+  if stops_after detect; then
+    estimate_downloads
+    check_space || exit $EXIT_FAILED
+    finish
+  fi
+  make_work_folder || { check_space && record FAIL work "no temporary folder in $WORK_PARENT"; exit $EXIT_FAILED; }
   if [ -z "$ENGINE_URL" ]; then
     make_rocm_venv || exit $EXIT_FAILED
   fi
   estimate_downloads
+  check_space || exit $EXIT_FAILED
   if [ -z "$ENGINE_URL" ]; then
     download_runtime && check_libraries && check_devices || exit $EXIT_FAILED
     stops_after download && finish

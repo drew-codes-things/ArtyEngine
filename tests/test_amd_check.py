@@ -41,6 +41,16 @@ case "$1" in
   *) cp "$FAKE_ROOT/runtime.zip" "$out" ;;
 esac
 """
+FAKE_DF = """#!/bin/bash
+echo "Filesystem 1024-blocks Used Available Capacity Mounted on"
+for folder in "${@:3}"; do
+  if [ -n "${FAKE_SMALL_DISK:-}" ] && [[ "$folder" == "$FAKE_SMALL_DISK"* ]]; then
+    echo "/dev/small 200000000 1 $FAKE_SMALL_DISK_KB 99% /small disk"
+  else
+    echo "/dev/fake 200000000 1 ${FAKE_FREE_KB:-100000000} 1% /"
+  fi
+done
+"""
 FAKE_LDD = """#!/bin/bash
 if [ -n "${FAKE_LDD_MISSING:-}" ]; then
   [[ ":${LD_LIBRARY_PATH:-}:" == *"/_rocm_sdk_core/lib:"* ]] || printf '\\tlibamdhip64.so.7 => not found\\n'
@@ -61,7 +71,8 @@ fi
 exec {sys.executable} "$@"
 """
 FAKE_PIP = """#!/bin/bash
-echo "$* PIP_CACHE_DIR=${PIP_CACHE_DIR:-}" >> "$FAKE_ROOT/pip-calls"
+echo "PIP_NO_CACHE_DIR=${PIP_NO_CACHE_DIR-unset} $* PIP_CACHE_DIR=${PIP_CACHE_DIR:-}" >> "$FAKE_ROOT/pip-calls"
+[ -z "${FAKE_PIP_SAYS:-}" ] || echo "$FAKE_PIP_SAYS" >&2
 [ -z "${FAKE_PIP_FAILS:-}" ] || exit 1
 packages="$(dirname "$0")/../lib/python3.13/site-packages"
 mkdir -p "$packages/_rocm_sdk_core/lib" "$packages/_rocm_sdk_libraries/lib"
@@ -124,6 +135,7 @@ class Rig:
         self.environment.pop("HSA_OVERRIDE_GFX_VERSION", None)
         program(self.bin, "curl", FAKE_CURL)
         program(self.bin, "ldd", FAKE_LDD)
+        program(self.bin, "df", FAKE_DF)
         program(self.bin, "python3", FAKE_PYTHON)
         program(self.bin, "amd-smi", FAKE_AMD_SMI)
         program(root, "fake-pip", FAKE_PIP)
@@ -894,7 +906,7 @@ def test_ordinary_linux_is_named_in_the_report_and_keeps_replacing_the_library_v
 
 
 DROPPING_CURL = """#!/bin/bash
-case "${@: -1}" in *api.github.com* | *huggingface.co*) exit 22 ;; esac
+case "${@: -1}" in *api.github.com* | *huggingface.co*) exit 22 ;; https://github.com/) exit 0 ;; esac
 echo "$*" >> "$FAKE_ROOT/curl-calls"
 while [ $# -gt 1 ]; do
   [ "$1" = -o ] && { out=$2; shift; }
@@ -1051,7 +1063,14 @@ def test_a_big_model_that_is_not_bigger_than_the_card_fails(rig):
     assert finished.returncode == EXIT_FAILED and "not bigger than the card's 24464 MiB" in rig.steps()["big-model"]
 
 
-@pytest.mark.parametrize("slow, program_text, step", [("bin/curl", "#!/bin/bash\nexec sleep 60\n", "download"),
+HANGING_DOWNLOAD_CURL = """#!/bin/bash
+[ "${@: -1}" != https://github.com/ ] || exit 0
+echo "$*" >> "$FAKE_ROOT/curl-calls"
+exec sleep 60
+"""
+
+
+@pytest.mark.parametrize("slow, program_text, step", [("bin/curl", HANGING_DOWNLOAD_CURL, "download"),
                                                       ("fake-pip", "#!/bin/bash\nexec sleep 60\n", "libraries"), ("", "", "pull-chat")],
                          ids=["download", "packages", "model"])
 def test_the_time_limit_stops_the_check_cleans_up_and_still_writes_both_reports(rig, slow, program_text, step):
@@ -1079,6 +1098,7 @@ case "${@: -1}" in
   *api.github.com*) cat "$FAKE_ROOT/release.json" ;;
   *huggingface.co*Tiny-VL*) exit 22 ;;
   *huggingface.co*) cat "$FAKE_ROOT/listing.json" ;;
+  https://github.com/) exit 0 ;;
   *) exit 6 ;;
 esac
 """
@@ -1109,7 +1129,7 @@ def test_a_wrong_machine_gets_a_clear_line_and_downloads_nothing(rig):
 
 def test_the_first_answer_takes_under_a_minute_even_when_every_tool_hangs():
     tools, versions = int(script_value("TOOL_SECONDS")), int(script_value("VERSION_SECONDS"))
-    assert 2 * tools + 2 * versions < 60
+    assert 2 * tools + 2 * versions + STEPS.LISTING_SECONDS + 1 + STEPS.DISK_SECONDS < 60
 
 
 @pytest.mark.parametrize("rocblas_folder, fetched", [("/opt/rocm-host/lib", False), ("/usr/lib", True)],
@@ -1172,3 +1192,97 @@ def test_the_unpacked_runtime_counts_as_a_pinned_release_so_it_can_be_tuned(rig)
     assert rig.run("--stop-after", "config", "--keep").returncode == 0
     config = json.loads((rig.leftover_work()[0] / "engine.json").read_text())
     assert runs_a_pinned_release(config["runtimes"]["rocm"]["runner_binary"])
+
+
+def called_for_downloads(rig: Rig) -> list[str]:
+    return [call for call in rig.curl_calls() if "/releases/download/" in call]
+
+
+@pytest.mark.parametrize("arguments", [(), ("--stop-after", "detect")], ids=["whole run", "detect"])
+def test_too_little_free_space_stops_before_any_download_and_names_the_folder(rig, arguments):
+    amd_through_wsl(rig)
+    finished = rig.run(*arguments, FAKE_FREE_KB="10000000")
+    assert finished.returncode == EXIT_FAILED, finished.stdout
+    assert rig.steps()["space"].startswith(
+        f"FAIL not enough disk space: 10.2 GB free, 14.1 GB needed on the disk of {rig.root}/tmp; AMD's packages are counted")
+    assert called_for_downloads(rig) == [] and rig.pip_calls() == [] and rig.leftover_work() == []
+
+
+def test_enough_free_space_goes_on(rig):
+    amd_through_wsl(rig)
+    assert rig.run("--stop-after", "detect", FAKE_FREE_KB="14000000").returncode == 0
+    assert rig.steps()["space"].startswith("INFO 14.3 GB free, 14.1 GB needed")
+
+
+@pytest.mark.parametrize("small, needed", [("downloads/models", "3.4"), ("downloads/pip-cache", "3.0"), ("tmp", "0.1"),
+                                           ("downloads", "17.0")])
+def test_each_folder_is_held_against_the_disk_it_is_on(rig, small, needed):
+    amd_through_wsl(rig)
+    for folder in ("models", "pip-cache"):
+        (rig.root / "downloads" / folder).mkdir(parents=True)
+    finished = rig.run("--stop-after", "detect", "--downloads", "downloads", FAKE_SMALL_DISK=str(rig.root / small),
+                       FAKE_SMALL_DISK_KB="50000")
+    assert finished.returncode == EXIT_FAILED, finished.stdout
+    assert f"0.1 GB free, {needed} GB needed on the disk of {rig.root / small}" in rig.steps()["space"]
+
+
+def test_what_an_earlier_run_downloaded_needs_no_space_again(rig):
+    amd_through_wsl(rig)
+    downloads = rig.root / "downloads"
+    for name, size in ((f"{ROCM_KIND}.zip", 260), ("models/blob", 2900), ("pip-cache/wheel", 3000), ("amd-check-unfinished.gone/x", 1)):
+        (downloads / name).parent.mkdir(parents=True, exist_ok=True)
+        with open(downloads / name, "wb") as kept:
+            kept.truncate(size * 1_000_000)
+    assert rig.run("--stop-after", "detect", "--downloads", "downloads").returncode == 0
+    assert "10.9 GB needed" in rig.steps()["space"]
+    assert not list(downloads.glob("amd-check-unfinished.*"))
+
+
+def test_the_space_needed_follows_the_listed_sizes_and_the_steps_asked_for(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", LISTING_CURL)
+    files = [{"rfilename": f"tiny-{quant}.gguf", "lfs": {"sha256": "1" * 64, "size": size}}
+             for quant, size in (("Q8_0", 20_000_000_000), ("F16", 250_000_000))]
+    (rig.root / "listing.json").write_text(json.dumps({"siblings": files}))
+    rig.run("--stop-after", "detect", "--no-rocm-wheels")
+    assert "23.4 GB needed" in rig.steps()["space"]
+    rig.run("--stop-after", "download", "--no-rocm-wheels")
+    assert "1.7 GB needed" in rig.steps()["space"]
+
+
+def test_unreadable_free_space_is_said_and_does_not_stop_the_check(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "df", "#!/bin/bash\nexit 1\n")
+    assert rig.run("--stop-after", "detect").returncode == 0
+    assert "is not readable, so it was not checked" in rig.steps()["space"]
+
+
+def test_a_disk_too_full_for_the_package_folder_is_not_called_a_missing_program(rig):
+    amd_with_rocm(rig)
+    assert rig.run(FAKE_NO_VENV="1", FAKE_FREE_KB="10").returncode == EXIT_FAILED
+    assert rig.steps()["space"].startswith("FAIL not enough disk space: 0.0 GB free") and "tools" not in rig.steps()
+
+
+def test_a_disk_that_fills_up_during_the_runtime_download_is_named_and_not_tried_again(rig):
+    amd_with_rocm(rig)
+    program(rig.bin, "curl", DROPPING_CURL.replace("exit 18", "exit 23"))
+    finished = rig.run("--downloads", "downloads", FAKE_DROPS="9")
+    assert finished.returncode == EXIT_FAILED and len(rig.curl_calls()) == 1
+    assert rig.steps()["download"].endswith(f"{ROCM_KIND}.zip: no space left on the disk of {rig.root}/downloads")
+
+
+@pytest.mark.parametrize("said", ["ERROR: Could not install packages due to an OSError: [Errno 28] No space left on device",
+                                  "ERROR: [Errno 28] Auf dem Geraet ist kein Speicherplatz mehr verfuegbar"])
+def test_a_disk_that_fills_up_during_amd_s_packages_is_named_and_not_tried_again(rig, said):
+    amd_with_rocm(rig)
+    finished = rig.run(FAKE_LDD_MISSING="1", FAKE_PIP_FAILS="1", FAKE_PIP_SAYS=said)
+    assert finished.returncode == EXIT_FAILED and len(rig.pip_calls()) == 1
+    assert "did not install: no space left on the disk of" in rig.steps()["libraries"] and said in finished.stdout
+
+
+def test_a_disk_that_fills_up_during_unpacking_is_named(rig):
+    amd_with_rocm(rig)
+    failing = "[ \"${2:-}\" != unpack ] || { echo 'OSError: [Errno 28] No space left on device' >&2; exit 1; }\n"
+    program(rig.bin, "python3", FAKE_PYTHON.replace("#!/bin/bash\n", f"#!/bin/bash\n{failing}"))
+    assert rig.run().returncode == EXIT_FAILED
+    assert "could not unpack" in rig.steps()["download"] and "no space left on the disk of" in rig.steps()["download"]

@@ -25,8 +25,10 @@ reached from Linux inside Windows (WSL2). For a rented container see [tools/amd-
   and Ubuntu).
 - Free disk where the temporary folder goes: about 5 GB for the ROCm build and about 3.5 GB for the Vulkan build.
   That is the runtime (ROCm: 0.26 GB download kept beside 1.25 GB unpacked), the three models (2.83 GB) and the
-  512 MB the check's engine keeps free for pulls (`pull_keep_free_mb`); add AMD's ROCm packages when the machine
-  has no ROCm 10.0 of its own (several GB; their size was not measured). Set `TMPDIR` to a folder on a disk with room.
+  512 MB the check's engine keeps free for pulls (`pull_keep_free_mb`). When the machine has no ROCm 10.0 of its own,
+  AMD's packages come on top: their size was not measured, so the check assumes 3 GB to download and three times that on
+  the disk, or four times with `--downloads`. Set `AMD_CHECK_ROCM_PACKAGES_MB` to the download size in MB when you know
+  it better, and `TMPDIR` to a folder on a disk with room.
 - Internet access to GitHub (the runtime), Hugging Face (the models) and, for ROCm without a system install, AMD's
   package index.
 
@@ -116,6 +118,7 @@ partly on the card, 64 a wrong option, 130 interrupted.
 | `tools` | the programs above; for ROCm with AMD's packages, `python3 -m venv` | they are all there |
 | `detect` | `lspci`, `/dev/kfd`, the amdgpu render node, the card's gfx target and `vulkaninfo` | an amdgpu render node is there; the backend is `rocm` with `/dev/kfd` and a target the ROCm build carries code for, else `vulkan`. Inside WSL2: `rocminfo` shows an AMD gfx target the ROCm build carries code for |
 | `download-size` | asks the release listing and Hugging Face for the sizes | (information) |
+| `space` | compares the free space of the temporary, download, model and pip cache folders with what goes there, less what `--downloads` already holds; also with `--stop-after detect` | (information); too little stops the check before the first download, with the free and needed space and the folder |
 | `download` | downloads `arty-runtime-linux-rocm-10.0-x64.zip` or `arty-runtime-linux-vulkan-x64.zip` from ArtyEngine's release `runtime-b12110` | its sha256 equals the digest pinned in `arty_engine/runtime_release.json`; nothing is unpacked or run otherwise. The release listing is a second check: a listing that disagrees fails the step, one that can't be read is noted and the check goes on. While no digest is pinned yet the step fails, unless `--allow-unpinned` is given: then the release listing is the only check, and a listing that can't be read fails the step |
 | `libraries` | `ldd` on the runtime's GPU backend library; for ROCm, installs AMD's `rocm[libraries,device-<gfx target>]==10.0.0` packages (the card's own kernel package, never a default one) into the temporary folder when the system lacks them, and uses both folders they put libraries in | every library it needs loads; the report names the device package installed |
 | `devices` | asks the runtime which devices it sees | it lists a `ROCm0` device, or a `Vulkan0` device that is AMD's (an Intel or other Vulkan device alone fails), so models run on the card; integrated graphics that should be hidden and are still listed fail the step |
@@ -140,6 +143,8 @@ replaces the pinned digest of the runtime, so with it set the `download` step no
 
 ## When a step fails
 
+- `no space left` in `download` or `libraries`: the disk of the named folder filled up during the run, and the download is
+  not tried again. Free some space, or use another disk with `TMPDIR` or `--downloads`.
 - `libraries` names the missing files. For ROCm, a system install of ROCm 10.0 or AMD's packages (the default) fix
   it; AMD's packages need the card's gfx target, so an unreadable target fails here (set
   `HSA_OVERRIDE_GFX_VERSION`, see below). For Vulkan, the two packages above.

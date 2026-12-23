@@ -36,6 +36,10 @@ PROGRESS_SECONDS = float(os.environ.get("AMD_CHECK_PROGRESS_SECONDS", "10"))
 BYTES_PER_MB = 1_000_000
 BYTES_PER_GB = 1_000_000_000
 LISTING_SECONDS = 10
+DISK_SECONDS = 5
+DISK_LINE = re.compile(r" (\d+) +[\d-]+%? +(/.*)$")
+MB_PER_GB = 1000
+UNKNOWN_MODEL_BYTES = 950_000_000
 CHAT_QUESTION = "What is the capital of France? Answer with one word."
 CHAT_ANSWER = "PARIS"
 EMBED_LENGTH = 768
@@ -218,7 +222,9 @@ def estimate(release_url: str, asset: str, models: list[str]) -> str:
     known = {name: size.result() for name, size in sizes.items()}
     parts = ", ".join(f"{name} {size / BYTES_PER_GB:.2f} GB" if size else f"{name} of unknown size" for name, size in known.items())
     total = sum(size or 0 for size in known.values()) / BYTES_PER_GB
-    return f"{'about' if all(known.values()) else 'at least'} {total:.2f} GB: {parts}"
+    models_mb = sum(known[model] or UNKNOWN_MODEL_BYTES for model in models) // BYTES_PER_MB
+    return (f"{models_mb + CHECK_PULL_RESERVE_MB * gpu.MIB // BYTES_PER_MB}\n"
+            f"{'about' if all(known.values()) else 'at least'} {total:.2f} GB: {parts}")
 
 
 def folder_mb(folder: Path) -> int:
@@ -230,6 +236,43 @@ def folder_mb(folder: Path) -> int:
             except FileNotFoundError:
                 continue
     return total // BYTES_PER_MB
+
+
+def kept_mb(path: Path) -> int:
+    return path.stat().st_size // BYTES_PER_MB if path.is_file() else folder_mb(path)
+
+
+def nearest_existing(path: Path) -> Path:
+    return next(folder for folder in (path, *path.absolute().parents) if folder.exists())
+
+
+def disks_of(folders: list[Path]) -> list[tuple[int, str]]:
+    command = ["df", "-Pk", "--", *(str(nearest_existing(folder)) for folder in folders)]
+    try:
+        listed = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, check=True,
+                                timeout=DISK_SECONDS).stdout.splitlines()[1:]
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return []
+    found = [DISK_LINE.search(line) for line in listed]
+    if len(found) != len(folders) or not all(found):
+        return []
+    return [(int(line.group(1)) * 1024 // BYTES_PER_MB, line.group(2)) for line in found]
+
+
+def space(needs: list[tuple[int, Path]]) -> str:
+    folders = [folder for _, folder in needs]
+    disks = disks_of(folders)
+    if not disks:
+        return f"the free disk space of {', '.join(sorted(set(map(str, folders))))} is not readable, so it was not checked"
+    fits, short = [], []
+    for mount, free in {mount: free for free, mount in disks}.items():
+        on_it = [need for need, (_, its_mount) in zip(needs, disks) if its_mount == mount]
+        needed, named = sum(mb for mb, _ in on_it), ", ".join(sorted({str(folder) for _, folder in on_it}))
+        line = f"{free / MB_PER_GB:.1f} GB free, {needed / MB_PER_GB:.1f} GB needed on the disk of {named}"
+        (short if free < needed else fits).append(line)
+    if short:
+        raise CheckFailed(f"not enough disk space: {'; '.join(short)}")
+    return "; ".join(fits)
 
 
 def show_progress(label: str, folder: Path) -> str:
@@ -545,6 +588,9 @@ def parser() -> argparse.ArgumentParser:
     sizing.add_argument("--release-url", required=True)
     sizing.add_argument("--asset", default="")
     sizing.add_argument("models", nargs="+")
+    room = steps.add_parser("space")
+    for name in ("--need", "--need-beyond-kept"):
+        room.add_argument(name, nargs=2, action="append", default=[], metavar=("MB", "FOLDER"))
     progress = steps.add_parser("progress")
     progress.add_argument("label")
     progress.add_argument("folder", type=Path)
@@ -591,6 +637,10 @@ def run(arguments: argparse.Namespace) -> str:
         return loaded(arguments.url)
     if step == "estimate":
         return estimate(arguments.release_url, arguments.asset, arguments.models)
+    if step == "space":
+        needs = [(int(mb), Path(folder)) for mb, folder in arguments.need]
+        needs += [(max(int(mb) - kept_mb(Path(path)), 0), Path(path)) for mb, path in arguments.need_beyond_kept]
+        return space([need for need in needs if need[0]])
     if step == "progress":
         return show_progress(arguments.label, arguments.folder)
     if step == "log-sizes":
