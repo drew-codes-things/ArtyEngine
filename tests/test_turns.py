@@ -555,6 +555,16 @@ def test_a_voice_request_for_another_model_stops_every_background_answer_in_its_
     assert_nothing_is_left(engine)
 
 
+def test_a_voice_request_stops_the_background_answer_of_a_model_it_may_not_share_with(start):
+    engine, runtime = start(stop_background_for_urgent=True, model_settings={OTHER: {"loads_with": []}})
+    background = hold(engine, runtime, priority="background", stream=True)
+    voice = Call(engine, "voice", "voice", model=OTHER)
+    until(lambda: voice.result, "the voice request waited for the background answer")
+    assert background.lines[-1]["done_reason"] == "preempted"
+    assert voice.answer["message"]["content"] == "echo voice"
+    assert_nothing_is_left(engine)
+
+
 def test_only_an_urgent_request_that_waits_for_the_swap_stops_a_background_answer(start):
     engine, runtime = start(stop_background_for_urgent=True, vram_budget_mb=1600, parallel=2)
     OneModelAtATime(engine)

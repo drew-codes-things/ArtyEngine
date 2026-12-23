@@ -1443,7 +1443,8 @@ class RunnerPool:
 
     def _load_as_planned(self, plan: LaunchPlan, purpose: str = "") -> Runner:
         if not purpose:
-            self._unload_models_it_cannot_share_with(plan.model.name)
+            with self._swap_wait() as marked:
+                self._unload_models_it_cannot_share_with(plan.model.name, marked)
             self._make_room(self.estimate_mb(plan), plan)
         plan = self._with_guess_and_slots(plan)
         failed: list[str] = []
@@ -1907,14 +1908,14 @@ class RunnerPool:
         readings = self._read_cards()
         return [runner for runner in holders if any(self._mb_on_card(runner, card_id, readings) for card_id in wanted)]
 
-    def _unload_models_it_cannot_share_with(self, name: str) -> None:
+    def _unload_models_it_cannot_share_with(self, name: str, marked: set[str]) -> None:
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
         while True:
             with self.state:
                 unshared = [runner for runner in self.runners.values() if not self.may_share(name, runner.name)]
                 if not unshared:
                     return
-                idle = next((runner for runner in unshared if runner.in_flight == 0), None)
+                idle = next((runner for runner in unshared if runner.in_flight == 0 and not self.queued(runner.name)), None)
                 if idle is None:
                     if self.closing:
                         raise LoadAborted("the engine is stopping")
@@ -1922,6 +1923,7 @@ class RunnerPool:
                         busy = ", ".join(runner.name for runner in unshared)
                         raise LoadError(f"{name} may not be loaded beside {busy} ({LOADS_WITH}), which is still answering a "
                                         "request; try again when it is done")
+                    self._mark_awaited(unshared, marked)
                     self.state.wait(timeout=1)
                     continue
                 idle.stopping = True
