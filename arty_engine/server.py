@@ -19,9 +19,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
+from . import advisor, gpu, layout, recipes, remote, streamcalls, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
+from .cards import listed_card_status
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, load_config
 from .gguf import GgufError
@@ -607,7 +608,8 @@ def make_handler(engine: Engine):
 
         def do_GET(self):
             self._dispatch({"/": self.root, "/api/tags": self.tags, "/api/ps": self.ps, "/api/version": self.version,
-                            "/api/workers": self.workers, "/api/status": self.status, "/v1/models": self.v1_models,
+                            "/api/workers": self.workers, "/api/status": self.status, "/api/gpu-layout": self.gpu_layout,
+                            "/v1/models": self.v1_models,
                             "/v1/models/": self.v1_model, "/props": self.props, "/slots": self.slots, "/metrics": self.metrics,
                             "/lora-adapters": self.lora_adapters, "/health": self.health})
 
@@ -674,6 +676,9 @@ def make_handler(engine: Engine):
                                   "loaded": loaded_list_entries(engine.pool.loaded()), "workers": engine.pool.workers_status(),
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe()})
+
+        def gpu_layout(self):
+            self._send_json(200, layout.suggest(engine))
 
         def show(self):
             request = self._body()
@@ -1187,11 +1192,6 @@ def card_status(memory: gpu.GpuMemory | None) -> dict | None:
     return {"free_mb": memory.free_mb, "total_mb": memory.total_mb, "source": memory.source}
 
 
-def listed_card_status(card: gpu.Card) -> dict:
-    return {"id": card.id or None, "name": card.name, "free_mb": card.memory.free_mb if card.memory else None,
-            "total_mb": card.memory.total_mb if card.memory else None}
-
-
 def describe_memory(memory: gpu.GpuMemory | None) -> str:
     if memory is None:
         return "card memory not readable"
@@ -1268,7 +1268,7 @@ def exit_on_terminate(*_) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
-                                            "arty-engine formats --help")
+                                            "arty-engine formats --help, arty-engine gpu-layout --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")

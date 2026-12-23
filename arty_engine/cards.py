@@ -3,6 +3,11 @@ from .gpu import Card, GpuMemory, cards_by_uuid, names_cards_by_uuid
 from .model_settings import CardShare
 
 
+def listed_card_status(card: Card) -> dict:
+    return {"id": card.id or None, "name": card.name, "free_mb": card.memory.free_mb if card.memory else None,
+            "total_mb": card.memory.total_mb if card.memory else None}
+
+
 def share_on(shares: tuple[CardShare, ...], ids: set[str]) -> float:
     if not shares or not ids:
         return 1
