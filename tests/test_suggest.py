@@ -1,0 +1,220 @@
+import json
+import threading
+from datetime import datetime, timezone
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from arty_engine import store
+from arty_engine.gguf import GgufInfo
+from arty_engine.server import make_handler
+from arty_engine.store import Model
+from arty_engine.suggest import Candidate, Room, answer_for, fit_of, ranked
+from engine_harness import error_of, http_json
+from fake_machines import big_desktop, engine_on, integrated_amd, old_nvidia, small_laptop
+from fake_store import EMBED, INLINE_VISION, QWEN3, add_model
+from test_autoctx import MOE
+
+MIB = 1024 * 1024
+SOURCES = {"tiny": "hf.co/acme/Tiny-0.6B-GGUF:Q4_K_M", "little": "hf.co/acme/Little-1.7B-GGUF:Q4_K_M",
+           "small": "hf.co/acme/Small-3B-GGUF:Q4_K_M", "middle": "hf.co/acme/Middle-14B-GGUF:Q4_K_M",
+           "sparse": "hf.co/acme/Sparse-30B-A3B-GGUF:Q4_K_M", "huge": "hf.co/acme/Huge-70B-GGUF:Q4_K_M"}
+
+
+@pytest.fixture
+def catalogue(tmp_path):
+    def write(sources=SOURCES) -> str:
+        path = tmp_path / "names.json"
+        path.write_text(json.dumps({name: {"source": source, "model_sha256": "a" * 64} for name, source in sources.items()}))
+        return str(path)
+    return write
+
+
+@pytest.fixture
+def ask():
+    running = []
+
+    def post(engine, **body):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(engine))
+        running.append((server, engine))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return http_json(f"http://127.0.0.1:{server.server_address[1]}/api/suggest", body)
+
+    yield post
+    for server, engine in running:
+        server.shutdown()
+        server.server_close()
+        engine.pool.shutdown()
+
+
+def names_in(answer):
+    return [entry["model"].removesuffix(":latest") for entry in answer["models"]]
+
+
+def why_left_out(answer):
+    return {entry["model"].removesuffix(":latest"): entry["why"] for entry in answer["left_out"]}
+
+
+def test_a_4_gb_laptop_gets_the_fastest_of_the_larger_small_models(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(small_laptop(tmp_path, monkeypatch, short_names_file=catalogue()), num_ctx=8192)
+    assert answer["weak_machine"] and answer["usable_mb"] == 3900 - 512 - 700
+    assert names_in(answer) == ["little", "small", "tiny"]
+    assert answer["suggested"]["pull"] == "little:latest" and answer["suggested"]["estimated"]
+    assert answer["why"].startswith("little:latest comes first as the fastest")
+    assert "is usable on the card" in why_left_out(answer)["middle"]
+
+
+def test_leaving_room_for_a_longer_context_leaves_the_3b_model_out(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(small_laptop(tmp_path, monkeypatch, short_names_file=catalogue()), num_ctx=16384)
+    assert names_in(answer) == ["little", "tiny"] and "small" in why_left_out(answer)
+
+
+def test_an_integrated_amd_chip_is_sized_by_the_memory_it_shares(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(integrated_amd(tmp_path, monkeypatch, short_names_file=catalogue()))
+    assert (answer["backend"], answer["device_kind"], answer["weak_machine"]) == ("vulkan", "integrated", True)
+    assert answer["usable_mb"] == 6000 - 700
+    assert names_in(answer) == ["little", "small", "tiny"]
+    assert "integrated graphics" in answer["suggested"]["why"]
+
+
+def test_an_integrated_chip_with_plenty_of_memory_gets_the_sparse_model(tmp_path, monkeypatch, catalogue, ask):
+    engine = integrated_amd(tmp_path, monkeypatch, short_names_file=catalogue(), vram_budget_mb=64000)
+    engine.pool.ram = lambda: 60000
+    answer = ask(engine)
+    assert names_in(answer)[0] == "sparse" and answer["suggested"]["sparse"] and answer["suggested"]["fits"] == "fits"
+
+
+def test_an_old_nvidia_card_gets_a_small_model_on_vulkan(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(old_nvidia(tmp_path, monkeypatch, short_names_file=catalogue()), num_ctx=8192)
+    assert (answer["backend"], answer["device_kind"], answer["usable_mb"]) == ("vulkan", "discrete", 4000 - 512 - 700)
+    assert answer["suggested"]["model"] == "little:latest" and answer["advice"].endswith("older NVIDIA card with vulkan")
+
+
+def test_a_big_desktop_gets_the_sparse_model_over_the_dense_one_and_never_the_tiny_one(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue()))
+    assert not answer["weak_machine"] and names_in(answer)[0] == "sparse"
+    assert answer["suggested"]["read_per_token_mb"] < answer["suggested"]["size_mb"] / 5
+    assert "it is sparse" in answer["suggested"]["why"] and names_in(answer).index("tiny") > 0
+    assert "huge" in why_left_out(answer)
+
+
+def test_the_processor_is_asked_for_with_num_gpu_0(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(big_desktop(tmp_path, monkeypatch, short_names_file=catalogue()), num_gpu=0)
+    assert answer["device"] == "processor" and answer["usable_mb"] == 30000 and answer["weak_machine"]
+    assert answer["suggested"]["why"].count("in processor memory") == 1
+
+
+def test_unreadable_memory_suggests_nothing_and_says_so(tmp_path, monkeypatch, catalogue, ask):
+    answer = ask(engine_on(tmp_path, monkeypatch, tmp_path / "bare", ram=(None, None), short_names_file=catalogue()))
+    assert answer["suggested"] is None and answer["usable_mb"] is None and "could not be read" in answer["why"]
+    assert len(answer["left_out"]) == len(SOURCES)
+
+
+def test_an_engine_that_knows_no_model_says_nothing_fits(tmp_path, monkeypatch, ask):
+    answer = ask(small_laptop(tmp_path, monkeypatch))
+    assert answer["suggested"] is None and answer["models"] == [] and "no model the engine knows" in answer["why"]
+
+
+def test_a_name_without_a_size_is_left_out_and_embedding_models_are_not_listed(tmp_path, monkeypatch, catalogue, ask):
+    sources = {"nameless": "hf.co/acme/Model-GGUF:Q4_K_M", "vectors": "hf.co/acme/Vectors-Embedding-0.6B-GGUF:Q8_0",
+               "plain": "hf.co/acme/Plain-1B-GGUF"}
+    answer = ask(small_laptop(tmp_path, monkeypatch, short_names_file=catalogue(sources)))
+    assert names_in(answer) == ["plain"] and "does not say how large" in why_left_out(answer)["nameless"]
+    assert "vectors" not in why_left_out(answer)
+
+
+@pytest.mark.parametrize("value", [0, "big", 10 ** 400])
+def test_a_context_that_makes_no_sense_is_refused(tmp_path, monkeypatch, ask, value):
+    assert error_of(lambda: ask(small_laptop(tmp_path, monkeypatch), num_ctx=value))[0] == 400
+
+
+def test_installed_models_are_read_from_the_store(tmp_path, monkeypatch, catalogue, ask):
+    monkeypatch.setattr(store, "sync_folder", lambda folder: None)
+    own = tmp_path / "own"
+    add_model(own, "small", "latest", QWEN3, {"blk.0.w": (10, 10)})
+    add_model(own, "hidden", "latest", QWEN3, {"blk.0.w": (10, 10)})
+    add_model(own, "vectors", "latest", EMBED, {"blk.0.w": (10, 10)})
+    add_model(own, "inline", "latest", INLINE_VISION, {"blk.0.w": (10, 10), "v.blk.0.w": (10, 10)})
+    engine = small_laptop(tmp_path, monkeypatch, short_names_file=catalogue({"small": SOURCES["small"]}), internal_models=["hidden"])
+    answer = ask(engine)
+    assert names_in(answer) == ["small"] and list(why_left_out(answer)) == ["inline"]
+    entry = answer["suggested"]
+    assert entry["installed"] and entry["pull"] is None and not entry["estimated"] and entry["parameters"] == 100
+    assert entry["label"] and entry["memory_needed_mb"] == 1020
+
+
+def sized_file(mebibytes):
+    return SimpleNamespace(stat=lambda: SimpleNamespace(st_size=mebibytes * MIB))
+
+
+def installed(name, metadata, weights_mb, parameters, expert_mb=0):
+    info = GgufInfo(3, metadata, parameter_count=parameters, expert_bytes=expert_mb * MIB)
+    return Model(name=f"{name}:latest", root=Path("."), digest="", manifest={}, modified_at=datetime.now(timezone.utc),
+                 size=weights_mb * MIB, model_path=sized_file(weights_mb), projector_path=None, gguf=info)
+
+
+def with_installed(engine, *models):
+    engine.listed_models = lambda: list(models)
+    return engine
+
+
+def test_an_installed_sparse_model_reads_only_the_experts_it_uses_and_may_keep_them_in_ram(tmp_path, monkeypatch, ask):
+    engine = with_installed(big_desktop(tmp_path, monkeypatch), installed("experts", MOE, 40000, 80_000_000_000, expert_mb=36000),
+                            installed("dense", QWEN3, 40000, 80_000_000_000))
+    answer = ask(engine)
+    assert names_in(answer) == ["experts"] and "dense" in why_left_out(answer)
+    assert answer["suggested"]["read_per_token_mb"] == 4000 + 36000 * 8 // 128 and answer["suggested"]["fits"] == "partly"
+    assert "experts can sit in processor memory" in answer["suggested"]["why"]
+
+
+def test_the_checks_decide_on_a_weak_machine(tmp_path, monkeypatch, ask):
+    report = tmp_path / "bench.json"
+    report.write_text(json.dumps({"code:tiny": {"passed": 6, "cases": 8}, "code:little": {"passed": 1, "cases": 8},
+                                  "code:small": {"passed": 7, "cases": 8}, "speed:tiny": {"generate_tokens_per_second": 90.5}}))
+    engine = with_installed(small_laptop(tmp_path, monkeypatch, bench_report=str(report)),
+                            installed("tiny", QWEN3, 350, 600_000_000), installed("little", QWEN3, 990, 1_700_000_000),
+                            installed("small", QWEN3, 1600, 3_000_000_000))
+    answer = ask(engine)
+    assert names_in(answer) == ["tiny", "small"]
+    assert answer["suggested"]["checks"] == {"passed": 6, "cases": 8}
+    assert answer["suggested"]["measured_tokens_per_second"] == 90.5
+    assert "passed only 1 of 8" in why_left_out(answer)["little"]
+
+
+@pytest.mark.parametrize("result", [{"skipped": "no sandbox"}, {"passed": 3, "cases": 0}, {"passed": 9, "cases": 8},
+                                    {"passed": True, "cases": 1}, "text"])
+def test_a_bench_result_without_usable_counts_is_no_check(tmp_path, monkeypatch, ask, result):
+    report = tmp_path / "bench.json"
+    report.write_text(json.dumps({"code:tiny": result}))
+    engine = with_installed(small_laptop(tmp_path, monkeypatch, bench_report=str(report)), installed("tiny", QWEN3, 350, 6))
+    assert ask(engine)["suggested"]["checks"] is None
+
+
+def candidate(name, parameters, read_mb, **fields):
+    return Candidate(name, parameters, fields.pop("weights_mb", read_mb), read_mb, fields.pop("beside_mb", 0), 4096, **fields)
+
+
+def test_a_dense_model_never_counts_as_fitting_partly():
+    room = Room("on the card", 1000, 5000)
+    assert fit_of(candidate("dense", 1, 1001), room) == "too big" and fit_of(candidate("dense", 1, 1000), room) == "fits"
+    sparse = candidate("sparse", 1, 300, weights_mb=4000, sparse=True, kept_on_card_mb=900, beside_mb=100)
+    assert fit_of(sparse, room) == "partly"
+    assert fit_of(sparse, Room("on the card", 999, 5000)) == "too big"
+
+
+def test_an_installed_model_comes_before_an_equal_one_that_has_to_be_pulled():
+    models = [candidate("a", 1, 100, installed=False), candidate("b", 1, 100)]
+    assert [model.name for model in ranked(models, True)] == ["b", "a"]
+
+
+def test_a_tiny_model_that_passes_the_checks_does_not_win_on_a_roomy_machine():
+    models = [candidate("tiny", 6, 100, checks=(8, 8)), candidate("large", 300, 2000)]
+    assert [model.name for model in ranked(models, False)] == ["large", "tiny"]
+    assert [model.name for model in ranked(models, True)] == ["tiny", "large"]
+
+
+def test_every_model_left_out_says_why():
+    answer = answer_for([candidate("big", 1, 5000)], [{"model": "odd", "why": "unread"}], Room("on the card", 1000))
+    assert [entry["model"] for entry in answer["left_out"]] == ["odd", "big"] and all(entry["why"] for entry in answer["left_out"])

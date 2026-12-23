@@ -12,6 +12,7 @@
 | `POST /api/embed`, `POST /api/embeddings` | Embeddings |
 | `POST /api/pull` | Hugging Face names (`hf.co/<owner>/<repo>:<quant>`), served under a short name read from the file, and the short names in the config's `short_names_file`, or a short name with its own `source`, with progress; one pull at a time (more below) |
 | `POST /api/formats` | Which quantisation of a model suits this machine; downloads and changes nothing ([below](#which-file-to-pull)) |
+| `POST /api/suggest` | Which of the models the engine knows suits this machine; downloads and changes nothing ([below](#which-model-to-run)) |
 | `POST /api/rename` | A new name or label for a model in the engine's own store; the old name keeps answering ([below](#model-names)) |
 | `POST /api/create` | A model made from an installed model, a sent blob or sent files, with a recipe ([below](#making-models)) |
 | `POST /api/copy` | A second name for a model |
@@ -200,6 +201,30 @@ The answer holds `recommended`, `why`, `smaller`, `better`, every model file in 
   installed file of this model ([configuration.md](configuration.md)).
 - Free memory is what is free now, counting idle loaded models as free. The memory the context takes is counted only
   when some file of the model is installed, because it depends on the model's shape; otherwise `notes` says it is not.
+
+## Which model to run
+
+`POST /api/suggest` (`num_ctx` and `num_gpu: 0` as for `/api/formats`) ranks the chat models the engine knows, the
+installed ones and those in `short_names_file`, that fit this machine. It asks no other server, and nothing is downloaded,
+loaded or changed.
+
+The answer holds `suggested` (`null` when nothing fits), `why`, `models` (all that fit, best first), `left_out` (the others,
+each with `why`), `usable_mb`, `weak_machine`, `device`, `device_kind`, `backend`, `advice` and `notes`. Each model has
+`installed`, `pull` (the name for `/api/pull`), `size_mb`, `read_per_token_mb`, `memory_needed_mb`, `fits`, `sparse`,
+`checks`, `measured_tokens_per_second`, `estimated` and `why`.
+
+- A model must fit with its context, after the same safety margin and `load_overhead_mb` a load leaves. A sparse model (a
+  mixture of experts) may keep its experts in RAM; a dense one must fit wholly. An integrated chip is given half of the
+  available RAM besides the memory set aside for it.
+- The fewer MiB a model reads for each token, the faster it is taken to be. A sparse model reads only the experts it uses,
+  so it comes before a dense model of its size. This is an estimate; a speed from `bench_report` is shown, not ranked by.
+- Models with less than half the parameters of the largest one that fits come after the others. On a weak machine (the
+  processor, an integrated chip, or a card with less than 4096 MiB usable) one that passes the checks is exempt, so the
+  fastest model that passes them comes first.
+- The checks are the `code` part of the `bench_report`: passed means at least half of the cases. A model that failed them is
+  left out; one that was never checked comes after those that passed.
+- A model that is not installed is sized from its name (`3B`, `30B-A3B`, the quant) with a typical context cache, and says
+  `estimated`. A vision projector it would bring is not counted. One whose name gives no size is left out.
 
 ## Model names
 

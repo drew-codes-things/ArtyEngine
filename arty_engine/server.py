@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from . import advisor, gpu, recipes, remote, streamcalls, toolcalls, translate
+from . import advisor, gpu, recipes, remote, streamcalls, suggest, toolcalls, translate
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .compat import CompatRoutes, RelayError, openai_error
@@ -636,7 +636,7 @@ def make_handler(engine: Engine):
             self._dispatch({"/api/chat": self.chat, "/api/generate": self.generate, "/api/show": self.show, "/api/embed": self.embed,
                             "/api/embeddings": self.embeddings, "/api/pull": self.pull, "/api/tags": self.tags, "/api/ps": self.ps,
                             "/api/create": self.create, "/api/copy": self.copy, "/api/push": self.not_in_engine,
-                            "/api/formats": self.formats,
+                            "/api/formats": self.formats, "/api/suggest": self.suggest,
                             "/api/rename": self.rename, "/api/load-test": self.load_test,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
@@ -699,6 +699,13 @@ def make_handler(engine: Engine):
             request = self._body()
             try:
                 self._send_json(200, advisor.advise(engine, request))
+            except advisor.AdviceError as error:
+                raise ApiError(error.status, str(error)) from error
+
+        def suggest(self):
+            request = self._body()
+            try:
+                self._send_json(200, suggest.suggest(engine, request))
             except advisor.AdviceError as error:
                 raise ApiError(error.status, str(error)) from error
 
