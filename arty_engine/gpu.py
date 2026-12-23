@@ -425,6 +425,12 @@ def card_memory(backend: str = "cuda") -> GpuMemory | None:
     return None
 
 
+def measured_card(cards: list[Card], backend: str = "cuda") -> Card | None:
+    if backend in NVIDIA_BACKENDS:
+        return cards[0] if cards else None
+    return max((card for card in cards if card.memory), key=lambda card: card.memory.total_mb, default=None)
+
+
 def any_card_memory() -> GpuMemory | None:
     return nvidia_card_memory() or amd_card_memory()
 

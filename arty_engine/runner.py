@@ -1259,11 +1259,24 @@ class RunnerPool:
                     raise LoadError(f"no room on the GPU for {plan.model.name}: the models in its way are busy")
                 self.state.wait(timeout=1)
 
+    def _cards_needed_by(self, shares: tuple[CardShare, ...]) -> set[str]:
+        if shares:
+            return {share.id for share in shares}
+        if not any(runner.plan.card_shares for runner in self.runners.values()):
+            return set()
+        card = gpu.measured_card(self.cards(), self.backend.name)
+        return {card.id} if card and card.id else set()
+
+    def _holders_on(self, wanted: set[str], holders: list[Runner]) -> list[Runner]:
+        if not wanted:
+            return holders
+        measured = self.process_memory_by_card()
+        return [runner for runner in holders if any(self._mb_on_card(runner, card_id, measured) for card_id in wanted)]
+
     def _make_room(self, needed_mb: int, plan: LaunchPlan) -> None:
         if needed_mb == 0:
             return
         for_name = plan.model.name
-        wanted = {share.id for share in plan.card_shares}
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
         while True:
             with self.state:
@@ -1274,10 +1287,11 @@ class RunnerPool:
                 fits_card = room is None or room >= needed_mb
                 if within_budget and fits_card:
                     return
-                on_card = [runner for runner in self.runners.values() if runner.estimate_mb > 0
-                           and (not within_budget or chosen_cards.share_on(runner.plan.card_shares, wanted))]
-                idle = sorted((runner for runner in on_card if runner.in_flight == 0), key=lambda runner: runner.last_used)
-                if not idle and not on_card:
+                holders = [runner for runner in self.runners.values() if runner.estimate_mb > 0]
+                on_card = [] if fits_card else self._holders_on(self._cards_needed_by(plan.card_shares), holders)
+                in_the_way = on_card or ([] if within_budget else holders)
+                idle = sorted((runner for runner in in_the_way if runner.in_flight == 0), key=lambda runner: runner.last_used)
+                if not in_the_way:
                     if not fits_card:
                         log.warning("%s needs ~%d MiB but only %d MiB is free on the card (used by other programs); "
                                     "the model runner will fit what it can", for_name, needed_mb, room)

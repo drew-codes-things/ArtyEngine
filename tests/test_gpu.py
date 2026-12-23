@@ -57,6 +57,13 @@ def test_a_process_is_measured_on_each_card_it_uses(tools):
     assert gpu.memory_by_process_and_card("rocm") == {}
 
 
+def test_the_measured_card_is_the_one_card_memory_reads():
+    small, large = gpu.Card("GPU-a", "Small", GpuMemory(8, 0)), gpu.Card("GPU-b", "Large", GpuMemory(16, 0))
+    cards = [small, gpu.Card("GPU-c", "Unreadable", None), large]
+    assert gpu.measured_card(cards, "cuda") is small and gpu.measured_card(cards, "rocm") is large
+    assert gpu.measured_card([], "cuda") is None and gpu.measured_card([], "rocm") is None
+
+
 def test_no_nvidia_tool_reads_as_unknown(tools):
     tools({})
     assert gpu.card_memory("cuda") is None and gpu.memory_by_process("cuda") == {}

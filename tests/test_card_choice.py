@@ -305,6 +305,27 @@ def test_an_auto_model_is_unloaded_only_when_it_was_measured_on_the_chosen_card(
     pool.shutdown()
 
 
+def test_an_auto_model_short_of_room_leaves_a_model_on_another_card_alone(tmp_path):
+    settings = {"second": {"gpu": SMALL}, "third": {"gpu": BIG}}
+    pool, launcher = make_pool(tmp_path, settings)
+    on_small, on_big = load(pool, "second"), load(pool, "third")
+    pool.memory = lambda: GpuMemory(24576, 0 if on_big.process.poll() is not None else 24576)
+    load(pool, "first")
+    assert on_small.alive and loaded(pool) == ["first:latest", "second:latest"]
+    pool.shutdown()
+
+
+def test_a_model_on_another_card_stays_when_freeing_the_chosen_card_also_frees_the_budget(tmp_path, monkeypatch):
+    settings = {"first": {"gpu": SMALL}, "second": {"gpu": BIG}, "third": {"gpu": SMALL}}
+    pool, launcher, each = pool_with_small_card_holding(tmp_path, monkeypatch, settings, lambda each: each)
+    elsewhere = load(pool, "second")
+    load(pool, "third")
+    pool.config.vram_budget_mb = 2 * each
+    load(pool, "first")
+    assert elsewhere.alive and loaded(pool) == ["first:latest", "second:latest"]
+    pool.shutdown()
+
+
 def test_the_budget_still_counts_the_models_on_every_card(tmp_path):
     pool, _ = make_pool(tmp_path, {"first": {"gpu": BIG}, "second": {"gpu": SMALL}}, budget=2000)
     load(pool, "first")

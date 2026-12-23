@@ -341,6 +341,7 @@ its `model_settings`:
   fill it or the model is larger than it, the load fails with the room there is and nothing is unloaded. When only busy
   models are in the way, the load waits for them and unloads nothing meanwhile. A model whose settings or automatic
   context keep part of it in RAM (`gpu_layers`, `cpu_moe` and the like) is not held to this.
+- When a card is short of room, only models with memory on that card are unloaded for it.
 - It works with the `cuda` and `rocm` backends; on another backend a model with a chosen card is refused when it loads. If
   the engine itself runs with `CUDA_VISIBLE_DEVICES` (`cuda`) or `ROCR_VISIBLE_DEVICES` (`rocm`), that variable must list
   card ids, not numbers, and only those cards can be chosen. On `rocm`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`
