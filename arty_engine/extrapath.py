@@ -193,12 +193,10 @@ def remedy(path: Path) -> str:
     if os.name == "nt":
         return ""
     status, user = path.stat(), os.getuid()
-    as_root = "" if user in (ROOT_USER, status.st_uid) else "sudo "
-    if status.st_uid not in (ROOT_USER, user):
-        return f"; it belongs to someone else, to take it over: {as_root}chown {user} {shlex.quote(str(path))}"
-    if status.st_mode & stat.S_ISVTX:
-        return "; it is shared by design, so move the program to a folder of your own"
-    return f"; to put it right: {as_root}chmod go-w {shlex.quote(str(path))}"
+    if status.st_uid == user and not status.st_mode & stat.S_ISVTX:
+        return f"; to put it right: chmod go-w {shlex.quote(str(path))}"
+    reason = "it is shared" if status.st_uid in (ROOT_USER, user) else "it belongs to someone else"
+    return f"; {reason}, so move the program to a folder of your own"
 
 
 def folder_problem(folder: Path) -> str:

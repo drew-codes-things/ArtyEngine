@@ -92,11 +92,13 @@ def test_a_refusal_names_the_folder_and_the_command_that_puts_it_right(tmp_path,
     assert extrapath.program_problem(path) == ""
 
 
-def give_to_someone_else(monkeypatch, path: Path) -> None:
+def give_to_someone_else(monkeypatch, path: Path, owner: int | None = None) -> None:
+    owner = os.getuid() + 1 if owner is None else owner
+
     def changed(read):
         def status_of(asked, **options):
             found = read(asked, **options)
-            return os.stat_result((*found[:4], found.st_uid + 1, *found[5:])) if asked == path else found
+            return os.stat_result((*found[:4], owner, *found[5:])) if asked == path else found
         return status_of
     monkeypatch.setattr(Path, "stat", changed(Path.stat))
     monkeypatch.setattr(Path, "lstat", changed(Path.lstat))
@@ -108,7 +110,19 @@ def test_a_folder_or_program_of_someone_else_is_refused(tmp_path, monkeypatch, g
     path = program_in(tmp_path / "one" / "two")
     assert extrapath.program_problem(path, must_be_own=False) == ""
     give_to_someone_else(monkeypatch, tmp_path / given)
-    assert f"sudo chown {os.getuid()} {tmp_path / given}" in extrapath.program_problem(path, must_be_own=False)
+    problem = extrapath.program_problem(path, must_be_own=False)
+    assert str(tmp_path / given) in problem and problem.endswith("; it belongs to someone else, so move the program to a folder of your own")
+
+
+@ON_LINUX
+@pytest.mark.parametrize("owner, is_own", [(1000, True), (1001, False), (extrapath.ROOT_USER, False)])
+def test_a_command_is_only_shown_for_a_folder_of_one_s_own(tmp_path, monkeypatch, owner, is_own):
+    tmp_path.chmod(0o777)
+    monkeypatch.setattr(extrapath.os, "getuid", lambda: 1000)
+    give_to_someone_else(monkeypatch, tmp_path, owner)
+    advice = extrapath.remedy(tmp_path)
+    assert advice == f"; to put it right: chmod go-w {tmp_path}" if is_own else advice.endswith("so move the program to a folder of your own")
+    assert "sudo" not in advice and "chown" not in advice
 
 
 @ON_LINUX

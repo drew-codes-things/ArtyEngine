@@ -561,8 +561,9 @@ follow the projects' own pages and were never tried with the real programs.
   may write (the group with your name or id that nobody else is in, which many systems give every new file): the engine
   accepts it only when it can list every account and no access list is set on the file. Other files the program loads by
   itself, such as its libraries, are not checked. The engine checks this when the list is read, at every pick and at
-  every start, and a refusal names the folder and the command that closes it; restart the engine after changing the
-  path. A runtime installed from here is checked the same way.
+  every start. A refusal names the folder, with the command that closes it only when it is yours; otherwise move the
+  program to a folder of your own. Restart the engine after changing the path. A runtime installed from here is checked
+  the same way.
 - **The model's file decides.** `GET /api/extra-runtimes?model=<model>` also greys out every runtime that can't read that
   model's file. `extra-1` reads only its own format, which the engine's store does not hold, so no stored model can use it.
 - **The best pick** is one runtime that meets every requirement and can be installed from here, one the engine can start
