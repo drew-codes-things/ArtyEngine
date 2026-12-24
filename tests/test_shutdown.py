@@ -238,6 +238,22 @@ def test_a_signal_before_the_engine_listens_ends_the_runtime_of_the_main_model(t
     assert not left and late.returncode == 0, engine.log.read_text()
 
 
+STOPPED_AS_THE_MAIN_MODEL_STARTS = """import os, signal, sys
+from arty_engine import cli, warm
+warm.WarmKeeper.start = lambda _: os.kill(os.getpid(), signal.SIGTERM)
+sys.argv[0] = "arty-engine"
+cli.entry()
+"""
+
+
+def test_the_engine_takes_signals_before_the_main_model_starts_to_load(tmp_path):
+    engine = StandaloneEngine(tmp_path)
+    engine.write_settings()
+    stopped = subprocess.run([sys.executable, "-c", STOPPED_AS_THE_MAIN_MODEL_STARTS, "--config", str(engine.settings_file)], cwd=REPO,
+                             env=engine.environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=START_TIMEOUT_SECONDS)
+    assert stopped.returncode == 0 and "arty-engine stopping" in stopped.stdout, stopped.stdout
+
+
 class SlowToStop:
     def __init__(self, arguments, **_):
         self.pid, self.returncode, self.asked, self.times_asked = 1, None, threading.Event(), 0
