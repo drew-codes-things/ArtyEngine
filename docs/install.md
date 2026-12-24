@@ -99,6 +99,13 @@ curl -s localhost:11438/api/version
 curl -s localhost:11438/api/tags
 ```
 
+The list of models is empty until you get one ([Use it with any program](any-program.md)). To see what is still missing:
+
+```bash
+cd /srv/ai/arty-engine/src
+sudo python3 -m arty_engine check --config /srv/ai/arty-engine/engine.json
+```
+
 With more than one graphics card, ask the running engine to find the cards and suggest which one each model should use,
 then add the settings it prints to `engine.json` and restart the service
 ([how it chooses](configuration.md#choosing-a-card-for-each-model)):

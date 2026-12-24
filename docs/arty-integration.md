@@ -1,5 +1,7 @@
 # How Arty uses the engine
 
+This page is only for people who run Arty. The engine works without it ([Use it with any program](any-program.md)).
+
 Arty's brain, its tool hub and its web chat send their model requests to `ARTY_ENGINE_URL`
 (`http://127.0.0.1:11438`). `deploy/brain-through-engine.conf` and `deploy/tool-hub-through-engine.conf` are the
 systemd drop-ins that set it, and `deploy/arty-backend.env` (installed as `/etc/default/arty-backend`) sets it for

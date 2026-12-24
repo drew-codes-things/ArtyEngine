@@ -5,10 +5,12 @@ from pathlib import Path
 
 import pytest
 
+from arty_engine.config import load_config
 from engine_harness import error_of, http_json
 from standalone_engine import StandaloneEngine
 
 REPO = Path(__file__).resolve().parents[1]
+PAGE = REPO / "docs" / "any-program.md"
 SISTER_PROJECTS = re.compile(r"\bArty\b|\b[Bb]rain\b|[Tt]ool hub|ArtyBox|ArtyCode|site\.env|ARTY_ENGINE_URL|[Tt]rainer")
 HELLO = [{"role": "user", "content": "hi"}]
 
@@ -92,3 +94,11 @@ def test_a_taken_address_stops_the_start_in_one_line(engine):
         finished = engine.run("--config", str(engine.settings_file))
     assert finished.returncode == 1 and "Traceback" not in finished.stdout + finished.stderr
     assert finished.stderr.splitlines() == [f"cannot listen on {engine.address}: Address already in use"]
+
+
+def test_the_page_s_settings_are_ones_the_engine_reads(tmp_path):
+    written = re.search(r"engine\.json <<EOF\n(.*?)\nEOF", PAGE.read_text(), re.DOTALL).group(1)
+    settings = tmp_path / "engine.json"
+    settings.write_text(written.replace("$HOME", str(tmp_path)))
+    config = load_config(str(settings))
+    assert all(place.startswith(str(tmp_path)) for place in (config.store, config.state_dir, config.runner_binary))

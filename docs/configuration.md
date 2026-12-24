@@ -67,7 +67,9 @@ until it is there the engine starts with no short names and says so once).
 Before restarting the engine on a changed config, check it the way a start reads it:
 `python3 -m arty_engine --config <file> --check-config` reads the settings, the short names file and the saved model
 names, prints `config is good` or `config is not good: <why>`, and exits 0 or 1 without starting anything. A good
-config is followed by a line about [the processor](#models-on-the-processor).
+config is followed by a line about [the processor](#models-on-the-processor). It looks at the settings only:
+`python3 -m arty_engine check --config <file>` also says whether the runtime, a model and the folders are there
+([how](any-program.md#what-check-tells-you)).
 
 ## Model names
 

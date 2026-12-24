@@ -29,6 +29,7 @@ from Hugging Face and runs speculative decoding, behind one HTTP API.**
 
 | Page | What is in it |
 |---|---|
+| [docs/any-program.md](docs/any-program.md) | Use it with any program: from nothing to a first answer, the `/v1` routes, the key, what differs |
 | [docs/install.md](docs/install.md) | The full install, running in a terminal, upgrading from before 14 Nov 2026 |
 | [docs/configuration.md](docs/configuration.md) | Every `engine.json` key, the shipped config, how the GPU backend is chosen |
 | [docs/api.md](docs/api.md) | Every endpoint, unreadable models, leaked thinking, pulls and `source`, making models |
@@ -45,9 +46,12 @@ from Hugging Face and runs speculative decoding, behind one HTTP API.**
 
 ## What it is
 
-Arty is a self-hosted assistant. ArtyEngine is the server its brain, its tool hub and its web chat send every model
-request to, through the engine's HTTP API (`/api/chat`, `/api/generate`, `/api/embed` and the rest, listed in
-[docs/api.md](docs/api.md)).
+ArtyEngine is a model server that works on its own, for any program that talks to an OpenAI-style server
+([Use it with any program](docs/any-program.md)). Nothing else has to be installed for it.
+
+It is also the server of Arty, a self-hosted assistant, which is optional: Arty's brain, its tool hub and its web chat
+send every model request to it, through the engine's HTTP API (`/api/chat`, `/api/generate`, `/api/embed` and the rest,
+listed in [docs/api.md](docs/api.md)).
 
 **Who it is for.** People who run Arty, and noncommercial self-hosters who want a model server for one GPU that is
 Python standard library only (see [License](#license)).
@@ -123,13 +127,16 @@ with `amd-smi`, `rocm-smi` or the amdgpu driver's own files on an AMD card ([one
 
 ## Install
 
+To try it without a root account, in a folder of your own, follow [Use it with any program](docs/any-program.md).
+
 The defaults expect everything under `/srv/ai/arty-engine`, with the models in `/srv/ai/arty-engine/models`, the
 layout Arty uses. Any other folders work; set them in the config. The full walk-through is in
 [docs/install.md](docs/install.md).
 
 1. Copy this repository to `/srv/ai/arty-engine/src`.
-2. Install the model runtime from ArtyEngine's own releases (release `runtime-b12110`, tested with the CUDA 12.8
-   build): `python3 -m arty_engine runtime install --platform linux-cuda-12.8-x64`. It checks the zip's SHA-256,
+2. In that folder, install the model runtime from ArtyEngine's own releases (release `runtime-b12110`, tested with the
+   CUDA 12.8 build; `linux-x64` is the one for the processor only):
+   `python3 -m arty_engine runtime install --platform linux-cuda-12.8-x64`. It checks the zip's SHA-256,
    unpacks it under `/srv/ai/arty-engine/runtime/` and points the `server` and `worker` links there
    ([docs/install.md](docs/install.md#the-model-runtime)).
 3. Copy `deploy/engine.json` to `/srv/ai/arty-engine/engine.json` and set at least `vram_budget_mb` to a little under
@@ -141,6 +148,9 @@ sudo systemctl enable --now arty-engine
 curl -s localhost:11438/api/version
 curl -s localhost:11438/api/tags
 ```
+
+5. Get a model and ask it something ([Use it with any program](docs/any-program.md)). When something is missing,
+   `python3 -m arty_engine check --config /srv/ai/arty-engine/engine.json` says what, in plain words.
 
 The engine listens on `127.0.0.1:11438` and has no authentication of its own. Keep it on loopback, or put a reverse
 proxy with authentication in front of it; see [docs/security.md](docs/security.md).
@@ -224,6 +234,8 @@ gfx1030 to gfx1036, gfx1100 to gfx1103, gfx1150 to gfx1152, gfx1200 and gfx1201.
 ---
 
 ## How Arty uses it
+
+This part is optional and only for people who run Arty.
 
 Arty's brain, its tool hub and its web chat send their model requests to `ARTY_ENGINE_URL`
 (`http://127.0.0.1:11438`). On a Proxmox install, `tools/host/arty-backend.sh` sets this up from the host. The drop-ins,
