@@ -27,6 +27,7 @@ FEWEST_THREADS = 2
 SHORTEST_CONTEXT = 2048
 EXPERT_CACHE_STEP_MB = 64
 SENTENCES = 120
+FEWEST_PROMPT_TOKENS = 5 * SENTENCES
 REPLY_TOKENS = 64
 REFERENCE_PROMPT_TOKENS = 1000
 REFERENCE_REPLY_TOKENS = 250
@@ -198,6 +199,10 @@ def speeds_in(answer) -> Speeds:
     except ValueError as error:
         raise TryFailed(f"the runtime did not say how fast it was: {error}") from error
     prompt_tokens, prompt_ms, reply_tokens, reply_ms = measured
+    if prompt_tokens < FEWEST_PROMPT_TOKENS:
+        raise TryFailed(f"the runtime read {prompt_tokens} tokens of a prompt with at least {FEWEST_PROMPT_TOKENS}")
+    if reply_tokens < REPLY_TOKENS:
+        raise TryFailed(f"the runtime wrote {reply_tokens} of the {REPLY_TOKENS} tokens it was asked for")
     return Speeds(prompt_tokens * 1000 / prompt_ms, reply_tokens * 1000 / reply_ms)
 
 

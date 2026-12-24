@@ -49,9 +49,9 @@ def same_speed(arguments):
 
 
 class TimedRuntime(FakeLauncher):
-    def __init__(self, speeds=same_speed, fails=None, hangs=None, loading_when=None):
+    def __init__(self, speeds=same_speed, fails=None, hangs=None, loading_when=None, counts=lambda arguments: (1000, 64)):
         super().__init__({}, loading_when=loading_when)
-        self.speeds = speeds
+        self.speeds, self.counts = speeds, counts
         self.fails = fails or (lambda arguments: False)
         self.hangs = hangs or (lambda arguments: False)
         self.asked = []
@@ -63,8 +63,9 @@ class TimedRuntime(FakeLauncher):
             if self.hangs(arguments):
                 self.let_go.wait(WAIT_SECONDS)
             prompt, reply = self.speeds(arguments)
+            read, written = self.counts(arguments)
             return {"json": {"content": "a story", "timings": {
-                "prompt_n": 1000, "prompt_ms": 1_000_000 / prompt, "predicted_n": 64, "predicted_ms": 64_000 / reply}}}
+                "prompt_n": read, "prompt_ms": read * 1000 / prompt, "predicted_n": written, "predicted_ms": written * 1000 / reply}}}
 
         self.replies = {"/completion": answer}
         self.fail_when = self.fails
@@ -143,6 +144,16 @@ def test_the_fastest_batch_is_saved_and_used_by_the_next_launch(tmp_path):
     runner = load_once(pool)
     assert [value_of(launcher.commands[-1], flag) for flag in ("-b", "-ub")] == ["2048", "2048"]
     assert runner.plan.tuned.why == tuning.WINNER_USED
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("counts, said", [((1000, 1), "wrote 1 of the 64 tokens"), ((1, 64), "read 1 tokens of a prompt with at least 600")])
+def test_a_try_over_too_few_tokens_does_not_win(tmp_path, counts, said):
+    counted = lambda arguments: counts if value_of(arguments, "-ub") == "2048" else (1000, 64)
+    pool, launcher = make_pool(tmp_path, TimedRuntime(reads_fast_with_big_batches, counts=counted))
+    result = tuned(pool)
+    failed = [entry["failed"] for entry in result["tries"] if "failed" in entry]
+    assert result["winner"] == {"batch": 1024, "ubatch": 1024} and len(failed) == 1 and said in failed[0]
     pool.shutdown()
 
 

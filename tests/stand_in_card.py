@@ -43,10 +43,10 @@ def smi(arguments: list[str]) -> None:
     print(", ".join(str(known[name]) for name in question.partition("=")[2].split(",")))
 
 
-def timings(prompt: str, arguments: list[str]) -> dict:
+def timings(prompt: str, arguments: list[str], written: int) -> dict:
     guesses, tokens = "--spec-type" in arguments, len(prompt) // 4
     writing = WRITING_WITH_GUESSES if guesses or "--moe-cache-mib" in arguments else WRITING
-    return {"cache_n": 0, "prompt_n": tokens, "prompt_ms": float(tokens), "predicted_n": 10, "predicted_ms": 10_000 / writing,
+    return {"cache_n": 0, "prompt_n": tokens, "prompt_ms": float(tokens), "predicted_n": written, "predicted_ms": written * 1000 / writing,
             "predicted_per_second": writing, **({"draft_n": 10, "draft_n_accepted": 8} if guesses else {})}
 
 
@@ -63,7 +63,7 @@ def replies(arguments: list[str]) -> dict:
         prompt = "\n".join(message["content"] for message in body["messages"])
         text, _, question = prompt.rpartition("\n")
         is_question = "crates" in question or "night guard" in question
-        content, measured = found_answer(text, question) if is_question else "fine", timings(prompt, arguments)
+        content, measured = found_answer(text, question) if is_question else "fine", timings(prompt + json.dumps(body.get("tools", "")), arguments, body["max_tokens"])
         if body.get("stream"):
             events = [{"choices": [{"delta": {"content": content}}]}, {"choices": [{"delta": {}, "finish_reason": "stop"}], "timings": measured}]
             return {"sse": [f"data: {json.dumps(event)}" for event in events] + ["data: [DONE]"]}
@@ -73,7 +73,7 @@ def replies(arguments: list[str]) -> dict:
         slots = SlotRuntime(folder())
         slots.folder = Path(arguments[arguments.index("--slot-save-path") + 1])
         return slots.launcher.replies
-    return {"/v1/chat/completions": chat, "/completion": lambda body: {"json": {"content": "", "timings": timings(body["prompt"], arguments)}}}
+    return {"/v1/chat/completions": chat, "/completion": lambda body: {"json": {"content": "", "timings": timings(body["prompt"], arguments, body["n_predict"])}}}
 
 
 def serve(arguments: list[str]) -> None:
