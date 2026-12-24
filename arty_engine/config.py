@@ -32,7 +32,6 @@ class SpeculativeSettings:
     draft_max: int = 16
     draft_min: int = 0
     draft_p_min: float = 0.75
-    draft_ctx: int = 0
     ngram_min: int = 0
     ngram_max: int = 0
 

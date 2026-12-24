@@ -3,13 +3,14 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import fields
 from pathlib import Path
 
 import pytest
 
 from arty_engine import gpu
 from arty_engine.backend import Backend
-from arty_engine.config import Config
+from arty_engine.config import Config, SpeculativeSettings
 from arty_engine.gpu import GpuMemory
 from arty_engine.runner import FOREVER, LoadError, RunnerPool, build_arguments, compact_tool_definitions, kv_cache_mb
 from arty_engine.store import ModelStore
@@ -333,6 +334,22 @@ def test_speculative_settings_add_draft_arguments(tmp_path):
     arguments = build_arguments(pool.config, plan, 1)
     assert arguments[arguments.index("--model-draft") + 1] == str(store.get("untemplated").model_path)
     assert arguments[arguments.index("--spec-draft-n-max") + 1] == "8"
+
+
+@pytest.mark.parametrize("name", [item.name for item in fields(SpeculativeSettings)])
+def test_every_speculative_setting_reaches_the_runtime(tmp_path, name):
+    given = {"draft": "untemplated", "spec_type": "ngram-mod"}
+    changed = {"draft": "looker:9b", "spec_type": "ngram-simple", "draft_p_min": 0.5}.get(name, 77)
+    pool, store, _ = make_pool(tmp_path, speculative={"qwen3:14b": given})
+    other, _, _ = make_pool(tmp_path, speculative={"qwen3:14b": {**given, name: changed}})
+    plans = [one.plan(store.get("qwen3:14b"), None) for one in (pool, other)]
+    assert build_arguments(pool.config, plans[0], 1) != build_arguments(other.config, plans[1], 1)
+
+
+def test_a_config_that_still_names_the_removed_draft_context_loads_as_before(tmp_path):
+    pool, store, _ = make_pool(tmp_path, speculative={"qwen3:14b": {"draft": "untemplated", "draft_ctx": 4096}})
+    arguments = build_arguments(pool.config, pool.plan(store.get("qwen3:14b"), None), 1)
+    assert "--model-draft" in arguments and "4096" not in arguments
 
 
 def test_ngram_speculation_needs_no_draft_model(tmp_path):

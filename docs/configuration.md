@@ -712,8 +712,7 @@ container) that way.
 
 ## Other notes
 
-`draft_ctx` is accepted in `speculative` but not passed to the runtime yet. Pulls from Hugging Face send `HF_TOKEN`
-from the environment when it is set, for gated repositories. Without it, Hugging Face answers 401 for a repository
+Pulls from Hugging Face send `HF_TOKEN` from the environment when it is set, for gated repositories. Without it, Hugging Face answers 401 for a repository
 that is missing, private or gated, and the engine passes that on as 404; a refused token is a 502.
 
 ## Slots, the queue and priority
