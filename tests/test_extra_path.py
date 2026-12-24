@@ -3,6 +3,7 @@ import struct
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -261,6 +262,7 @@ LETS_USER_65534_WRITE = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *ent
     ({"sources": "passwd: files\ngroup: files [SUCCESS=merge] sss\n"}, False),
     ({"sources": "passwd: files\ngroup: files [NOTFOUND=return] systemd\n"}, False),
     ({"sources": "passwd: files\ngroup: [SUCCESS=merge]\n"}, False),
+    ({"sources": "passwd: files # sss\ngroup: files # ldap\n"}, True), ({"sources": "passwd: files\ngroup:\n"}, False),
 ])
 def test_a_private_group_has_the_owner_s_name_or_id_and_surely_nobody_else(tmp_path, monkeypatch, accounts, found):
     accounts = {"user_id": 1000, "group_id": 5000, **accounts}
@@ -269,6 +271,25 @@ def test_a_private_group_has_the_owner_s_name_or_id_and_surely_nobody_else(tmp_p
     assert not extrapath.is_private_group(accounts["group_id"], 1001) and not extrapath.is_private_group(7000, 1000)
     (tmp_path / "sources").unlink()
     assert not extrapath.is_private_group(accounts["group_id"], 1000)
+
+
+def test_an_owner_or_a_group_that_is_not_listed_has_no_private_group(tmp_path, monkeypatch):
+    list_accounts(monkeypatch, tmp_path, user_id=1000, group_id=5000)
+    assert not extrapath.is_private_group(1000, 1000)
+    monkeypatch.setattr(extrapath.grp, "getgrall", lambda: [SimpleNamespace(gr_name="gone", gr_gid=1001, gr_mem=[])])
+    assert not extrapath.is_private_group(1001, 1001)
+
+
+@pytest.mark.parametrize("found, has_none", [
+    ([], True), (["user.note"], True), (["system.posix_acl_access"], False), (["system.nfs4_acl"], False), (OSError("not readable"), False),
+])
+def test_an_access_list_that_is_set_or_cannot_be_read_counts(tmp_path, monkeypatch, found, has_none):
+    def listed(path):
+        if isinstance(found, OSError):
+            raise found
+        return found
+    monkeypatch.setattr(extrapath.os, "listxattr", listed, raising=False)
+    assert extrapath.has_no_access_list(tmp_path) is has_none
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="sets an access list of Linux")
