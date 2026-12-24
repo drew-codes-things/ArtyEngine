@@ -648,10 +648,32 @@ its `model_settings`:
   the engine itself runs with `CUDA_VISIBLE_DEVICES` (`cuda`) or `ROCR_VISIBLE_DEVICES` (`rocm`), that variable must list
   card ids, not numbers, and only those cards can be chosen. On `rocm`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`
   must not be set.
-- `devices`, `tensor_split`, `split_mode`, `main_gpu` and `rpc: always` can't stand beside a chosen card, and such a model
+- `devices`, `tensor_split`, `main_gpu` and `rpc: always` can't stand beside a chosen card, nor can `split_mode`, except to
+  say [how to split](#how-a-model-is-split-over-cards) over a list of cards. Such a model
   never uses RPC workers. A request's `main_gpu` is ignored for it. A split counts as a layout set by hand, so it gets no
   [automatic context size](#automatic-context-size).
 - Older engines refuse to start with `gpu` in `model_settings`; take it out before going back to one.
+
+### How a model is split over cards
+
+Not tried on two real cards: the choices below are tested with made-up cards and a stand-in runtime only.
+
+A split is by layers unless `split_mode` says `row` or `tensor`, which split inside each layer. For a model it splits,
+`gpu-layout` also suggests the kind of split and says why on the same line:
+
+- `tensor`, for quick replies, when the cards are alike (same name and memory) and each has a link at least as fast as
+  PCIe 3 x16.
+- `layer` in every other case: unlike cards, a slower link, a link whose speed is unknown, or a context above 32768
+  tokens, which is for very long prompts.
+
+The link is the highest PCIe generation and the present width the driver reports, on `rocm` the slowest step between
+card and computer. Through WSL it is unknown.
+
+Which cache types a split refuses is not known beforehand, so the engine finds out when the runtime starts. When it exits
+with `row` or `tensor`, the model is loaded by layers instead, and the engine log and `split_note` in `/api/ps` say so. When
+the runtime's log names the split and the cache as the reason, that pair is kept in `state_dir/refused_splits.json` for
+that runtime release: later loads go straight to layers, tuning skips the cache type and `gpu-layout` suggests layers.
+To try such a pair again, remove the file with the engine stopped.
 
 ## Remote models (outside OpenAI-compatible servers)
 
