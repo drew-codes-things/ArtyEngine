@@ -28,7 +28,7 @@ from .callers import VoiceCallers
 from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
 from .cards import listed_card_status
 from .compat import CompatRoutes, RelayError, openai_error
-from .config import CONFIG_ENV, Config, load_config
+from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
 from .gguf import GgufError
 from .hardware import FittedHardware, read_hardware
@@ -1564,14 +1564,21 @@ def read_settings(path: str | None) -> tuple[Config, dict, NameBook]:
     return config, read_short_names(config.short_names_file), NameBook(Path(config.state_dir), config.alias_targets())
 
 
+def reason_of(error: Exception) -> str:
+    if not isinstance(error, OSError) or not error.strerror:
+        return str(error)
+    return f"{error.filename}: {error.strerror}" if error.filename else error.strerror
+
+
 def refuse_settings(error: Exception) -> int:
-    print(f"config is not good: {error}", file=sys.stderr)
+    print(f"config is not good: {reason_of(error)}", file=sys.stderr)
     return 1
 
 
 def check_config(path: str | None) -> int:
     try:
         config, short_names, names = read_settings(path)
+        listen_address(config.listen)
     except SETTINGS_ERRORS as error:
         return refuse_settings(error)
     print(f"config is good: {path or 'built-in defaults'}; {len(short_names)} short names to pull by, "
@@ -1585,18 +1592,21 @@ def check_config(path: str | None) -> int:
 
 
 def serve(config: Config, settings_file: str = "") -> None:
-    backend = resolve_backend(config)
-    engine = Engine(config, backend=backend)
+    try:
+        address = listen_address(config.listen)
+        backend = resolve_backend(config)
+        engine = Engine(config, backend=backend)
+    except SETTINGS_ERRORS as error:
+        raise SystemExit(refuse_settings(error)) from error
     log.addHandler(engine.recent_log)
     engine.pool.prompts.settings_file = settings_file
     engine.pool.start_reaper()
     engine.warm.start()
     engine.remotes.start_checks()
-    host, port = config.listen.rsplit(":", 1)
     try:
-        server = EngineServer((host, int(port)), make_handler(engine))
-    except OSError as error:
-        raise SystemExit(f"cannot listen on {config.listen}: {error.strerror}") from error
+        server = EngineServer(address, make_handler(engine))
+    except SETTINGS_ERRORS as error:
+        raise SystemExit(f"cannot listen on {config.listen}: {reason_of(error)}") from error
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, exit_on_terminate)
     try:

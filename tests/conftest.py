@@ -10,6 +10,14 @@ import pytest
 from arty_engine import backend, runner, server
 
 
+@pytest.fixture
+def closed(tmp_path):
+    folder = tmp_path / "closed"
+    folder.mkdir(mode=0)
+    yield folder
+    folder.chmod(0o700)
+
+
 def pytest_configure(config):
     config.addinivalue_line("markers", "time_limit(seconds): fail the test when it is still running after that long")
 

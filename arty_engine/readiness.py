@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .backend import CPU, CUDA, ROCM, VULKAN, Backend, resolve_backend
-from .config import CONFIG_ENV, DEFAULT_LISTEN, Config
+from .config import CONFIG_ENV, Config, listen_address
 from .runtime import SERVER, locate_binary
 from .server import SETTINGS_ERRORS, read_settings
 from .store import ModelStore, roots_in_older_layout
@@ -83,10 +83,11 @@ def is_writable(folder: Path) -> bool:
 
 
 def engine_finding(config: Config) -> Finding:
-    host, _, port = config.listen.rpartition(":")
-    if not host or not port.isdecimal():
-        return Finding(MISSING, "engine", f"listen is {config.listen!r}, but it must be an address and a port, such as {DEFAULT_LISTEN}")
-    connection = http.client.HTTPConnection(host, int(port), timeout=PROBE_TIMEOUT_SECONDS)
+    try:
+        host, port = listen_address(config.listen)
+    except ValueError as error:
+        return Finding(MISSING, "engine", str(error))
+    connection = http.client.HTTPConnection(host, port, timeout=PROBE_TIMEOUT_SECONDS)
     try:
         connection.connect()
     except OSError:

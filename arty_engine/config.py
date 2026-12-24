@@ -19,6 +19,9 @@ GPU_BACKENDS = (AUTO_BACKEND, *RUNTIME_BACKENDS)
 RUNTIME_SETTINGS = ("runner_binary", "library_path")
 DEFAULT_RUNTIME_NAME = "default"
 RELEASE_FOLDER_DEPTH = 2
+TEXT_SETTINGS = ("listen", "store", "runner_binary", "state_dir")
+FOLDER_LIST_SETTINGS = ("model_roots", "library_path")
+HIGHEST_PORT = 65535
 EXTRA_RUNTIME_ID = re.compile(r"extra-\d+")
 
 
@@ -119,6 +122,7 @@ class Config:
     extra_runtime_paths: dict = field(default_factory=dict)
 
     def __post_init__(self):
+        check_texts(self)
         check_gpu_settings(self.gpu_backend, self.runtimes)
         check_main_model(self.main_model)
         whole(0)(self.prompt_disk_mb, "prompt_disk_mb")
@@ -243,6 +247,27 @@ def is_single_word(word) -> bool:
 
 def is_whole_number(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def is_text(value) -> bool:
+    return isinstance(value, (str, os.PathLike))
+
+
+def check_texts(config) -> None:
+    for setting in TEXT_SETTINGS:
+        if not is_text(getattr(config, setting)):
+            raise ValueError(f"{setting} must be text, such as \"{getattr(Config, setting)}\"")
+    for setting in FOLDER_LIST_SETTINGS:
+        folders = getattr(config, setting)
+        if not isinstance(folders, (list, tuple)) or not all(map(is_text, folders)):
+            raise ValueError(f"{setting} must be a list of folders")
+
+
+def listen_address(listen: str) -> tuple[str, int]:
+    host, separator, port = listen.rpartition(":")
+    if not separator or not port.isdecimal() or int(port) > HIGHEST_PORT:
+        raise ValueError(f"listen is {listen!r}, but it must be an address and a port from 0 to {HIGHEST_PORT}, such as {DEFAULT_LISTEN}")
+    return host, int(port)
 
 
 def check_queue_settings(config) -> None:

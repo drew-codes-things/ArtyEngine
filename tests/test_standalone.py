@@ -102,3 +102,57 @@ def test_the_page_s_settings_are_ones_the_engine_reads(tmp_path):
     settings.write_text(written.replace("$HOME", str(tmp_path)))
     config = load_config(str(settings))
     assert all(place.startswith(str(tmp_path)) for place in (config.store, config.state_dir, config.runner_binary))
+
+
+@pytest.mark.parametrize(("changed", "expected"), [
+    ({"listen": "11438"}, "listen is '11438', but it must be an address and a port"),
+    ({"listen": "127.0.0.1:99999"}, "an address and a port from 0 to 65535"),
+    ({"listen": 11438}, "listen must be text"), ({"listen": None}, "listen must be text"),
+    ({"store": 5}, "store must be text"), ({"store": None}, "store must be text"),
+    ({"state_dir": None}, "state_dir must be text"), ({"runner_binary": 5}, "runner_binary must be text"),
+    ({"model_roots": [5]}, "model_roots must be a list of folders"), ({"library_path": None}, "library_path must be a list of folders")])
+def test_a_setting_that_cannot_work_stops_every_way_in_with_one_line(engine, changed, expected):
+    engine.write_settings(**changed)
+    for arguments in ((), ("--check-config",)):
+        finished = engine.run(*arguments, "--config", str(engine.settings_file))
+        assert finished.returncode == 1 and len(finished.stderr.splitlines()) == 1, finished.stderr
+        assert finished.stderr.startswith("config is not good: ") and expected in finished.stderr
+    checked = engine.check()
+    assert checked.returncode == 1 and expected in checked.stdout and "Traceback" not in checked.stderr
+
+
+def test_a_bad_address_on_the_command_line_stops_the_start_in_one_line(engine):
+    finished = engine.run("--config", str(engine.settings_file), "--listen", "11438")
+    assert finished.returncode == 1 and len(finished.stderr.splitlines()) == 1 and "listen is '11438'" in finished.stderr
+
+
+def test_a_host_that_is_no_name_stops_the_start_in_one_line(engine):
+    host = "é" * 70
+    engine.write_settings(listen=f"{host}:11438")
+    finished = engine.run("--config", str(engine.settings_file))
+    assert finished.returncode == 1 and len(finished.stderr.splitlines()) == 1
+    assert finished.stderr.startswith(f"cannot listen on {host}:11438: ")
+
+
+@pytest.mark.parametrize(("text", "expected"), [("{", "Expecting"), ("[1]", "a JSON object"), ('{"short": 1}', "invalid model name")])
+def test_broken_short_names_stop_the_start_in_one_line(engine, text, expected):
+    short_names = engine.folder / "short.json"
+    short_names.write_text(text)
+    engine.write_settings(short_names_file=str(short_names))
+    finished = engine.run("--config", str(engine.settings_file))
+    assert finished.returncode == 1 and len(finished.stderr.splitlines()) == 1
+    assert finished.stderr.startswith(f"config is not good: {short_names}: ") and expected in finished.stderr
+
+
+@pytest.mark.parametrize("setting", ["state_dir", "store"])
+def test_a_folder_that_cannot_be_read_stops_the_start_in_one_line(engine, closed, setting):
+    engine.write_settings(**{setting: str(closed)})
+    finished = engine.run("--config", str(engine.settings_file))
+    assert finished.returncode == 1 and len(finished.stderr.splitlines()) == 1
+    assert finished.stderr.startswith(f"config is not good: {closed}/") and "Permission denied" in finished.stderr
+
+
+def test_a_state_dir_that_is_a_file_stops_the_start_in_one_line(engine):
+    engine.write_settings(state_dir=str(engine.settings_file))
+    finished = engine.run("--config", str(engine.settings_file))
+    assert finished.returncode == 1 and len(finished.stderr.splitlines()) == 1 and "Not a directory" in finished.stderr

@@ -178,11 +178,19 @@ def names_quant(file_name: str, quant: str) -> bool:
 
 
 def load_short_names(path: Path) -> dict[str, ShortName]:
-    listed = json.loads(Path(path).read_text())
+    try:
+        listed = json.loads(Path(path).read_text())
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+    if not isinstance(listed, dict):
+        raise ValueError(f"{path}: the short names must be a JSON object")
     names = {}
     for short, entry in listed.items():
         source = entry.get("source", "") if isinstance(entry, dict) else ""
-        parsed_short, parsed_source = parse_name(short), parse_name(source)
+        try:
+            parsed_short, parsed_source = parse_name(short), parse_name(source)
+        except ModelNotFound as error:
+            raise ValueError(f"{path}: {short}: {error}") from error
         if parsed_short.host != LOCAL_HOST or parsed_source.host not in HF_HOSTS:
             raise ValueError(f"{path}: {short} must be a short name for a Hugging Face model ({HF_NAME_FORM}), not {source}")
         pins = [entry.get("model_sha256", ""), entry.get("projector_sha256", "")]
