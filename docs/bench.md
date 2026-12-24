@@ -20,6 +20,38 @@ both the generation and the prompt threads. The result holds the prompt and gene
 `/api/ps` said about the threads, and what the engine read about the machine. Only a machine that does nothing else gives
 numbers worth comparing.
 
+`--parts context` (not run unless asked for) looks for the longest useful prompt of each model in `--context-models`: the
+engine knows what fits on the card, this measures up to where the model still finds what it was given. For each length in
+`--context-lengths` it makes up a text, hides made-up facts in it from 5% to 95% deep, and asks 18 questions: nine about one
+long message, and nine in a chat with the `--tools` in which the text came in earlier turns. Five of each nine need one
+fact, two need two facts from different places, and two ask for a fact that is not there, where only `UNKNOWN` is right.
+An answer that names another number, or calls a tool instead of answering, is wrong. The same `--context-seed` gives the
+same texts and questions.
+
+`longest_useful_prompt` in the result names one number and the reason for it. A length is useful when both limits hold:
+
+| Option | Default | Limit |
+|---|---|---|
+| `--least-recall` | 0.9 | at least this share of the 18 answers is right |
+| `--most-first-word-seconds` | 30 | the slower of the two first questions has its first word within this time |
+
+- The number is the prompt tokens the server counted for the longest useful length without tools; the tools of the chat
+  come on top (`prompt_tokens_by_setting`). Lengths are asked for at 4 characters per token, so the count differs from
+  the length asked for.
+- A shorter length that failed does not lower the number; the reason names it.
+- The first word and the reading speed come from the first question about each text, before the server has it in its cache.
+  When the server says it had read more than a tenth of that prompt before, as in a second run with the same seed, the
+  value is `"unavailable"` and no length passes: take another seed.
+- The run goes from short to long and stops at a length with too many wrong answers to reach three quarters of
+  `--least-recall`, with a first word over its limit, with a server error, or that does not fit in `--num-ctx` with the
+  tools and the answer. A narrow miss does not stop it.
+- `--context-seconds` (1200) is the most time per model, loading included. A question still running then is cut off, and an
+  unfinished length is never named. A server that falls silent in the middle of an answer can take longer.
+- Every request uses the one `--num-ctx`, so set it to the largest context that fits, and give the part its own
+  `--output`: the file holds one `num_ctx` for all its parts.
+
+Results of real runs are in [tested-on.md](tested-on.md).
+
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It
 stops without benching when that port already answers before the start, when the unit is not running, or when the
