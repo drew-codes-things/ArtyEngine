@@ -255,6 +255,8 @@ LETS_USER_65534_WRITE = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *ent
     ({}, True), ({"members": ["me"]}, True), ({"group_name": "staff", "group_id": 1000}, True), ({"group_name": "staff"}, False),
     ({"members": ["someone"]}, False), ({"others": ["someone"]}, False), ({"sources": "passwd: files\n"}, False),
     ({"sources": "passwd: files sss\ngroup: files\n"}, False), ({"sources": "passwd: files\ngroup: files ldap\n"}, False),
+    ({"sources": "passwd: files\ngroup: files\ninitgroups: files sss\n"}, False),
+    ({"sources": "passwd: files\ngroup: files\ninitgroups: files systemd\n"}, True),
 ])
 def test_a_private_group_has_the_owner_s_name_or_id_and_surely_nobody_else(tmp_path, monkeypatch, accounts, found):
     accounts = {"user_id": 1000, "group_id": 5000, **accounts}

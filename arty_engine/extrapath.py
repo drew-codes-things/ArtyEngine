@@ -115,7 +115,8 @@ def windows_sddl(path: Path) -> str:
 def every_account_is_listed() -> bool:
     lines = (line.partition("#")[0].partition(":") for line in ACCOUNT_SOURCES.read_text(errors="replace").splitlines())
     sources = {name.strip(): set(words.split()) for name, _, words in lines}
-    return all(sources.get(kind) and sources[kind] <= FULLY_LISTED_SOURCES for kind in ("passwd", "group"))
+    sources.setdefault("initgroups", sources.get("group"))
+    return all(sources.get(kind) and sources[kind] <= FULLY_LISTED_SOURCES for kind in ("passwd", "group", "initgroups"))
 
 
 def is_private_group(group_id: int, owner_id: int) -> bool:
