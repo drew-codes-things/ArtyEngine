@@ -173,6 +173,45 @@ def test_the_last_lines_of_a_runtime_that_stopped_hold_no_later_line_of_a_prompt
     assert last_lines(path, 4) == f"(hidden) | (hidden) | {TAGGED} | gone"
 
 
+LINE_BREAKERS = ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+OTHER_CONTROLS = ["\x00", "\x08", "\t", "\x1b", "\x1f", "\x7f", "\x9b"]
+FORGED = "2026-12-23 06:55:23,123 WARNING arty-engine.runner a forged line"
+
+
+def escaped(character: str) -> str:
+    return character.encode("unicode_escape").decode()
+
+
+@pytest.mark.parametrize("character", LINE_BREAKERS + OTHER_CONTROLS)
+def test_a_control_character_of_the_runtime_forges_no_line(running, character):
+    line = f"gone{character}{FORGED}"
+    script = f"import sys\nsys.stdout.buffer.write({line.encode()!r})\nsys.exit(1)"
+    running.engine.pool.launcher = lambda arguments, **settings: subprocess.Popen([sys.executable, "-c", script], **settings)
+    assert error_of(lambda: http_json(f"{running.url}/api/generate", {"model": MODEL}))[0] == 500
+    lines = http_json(f"{running.url}/api/logs")["lines"]
+    assert [shown for shown in lines if "a forged line" in shown and shown.startswith("2026-12-23 06:55:23,123")] == []
+    assert next(shown for shown in lines if "its last lines" in shown).endswith(f"gone{escaped(character)}{FORGED}")
+    assert http_json(f"{running.url}/api/logs?model={MODEL}")["lines"] == [f"gone{escaped(character)}{FORGED}"]
+    assert last_lines(running.engine.pool._log_path(MODEL)) == f"gone{escaped(character)}{FORGED}"
+
+
+@pytest.mark.parametrize("character", LINE_BREAKERS)
+def test_a_control_character_in_an_entry_of_the_engine_log_starts_no_line(running, character):
+    server.log.warning("could not read %s", f"a{character}{FORGED}")
+    lines = http_json(f"{running.url}/api/logs")["lines"]
+    assert lines[-1].endswith(f"could not read a{escaped(character)}{FORGED}")
+
+
+@pytest.mark.parametrize("text", [f"{{}}bearer {SHORT}{SHORT}", f"bearer{{}}{SHORT}{SHORT}", f"{{}}--api-key {SHORT}", f"--api-key{{}}{SHORT}"])
+@pytest.mark.parametrize("character", ["\r", "\x0b", "\x1b", "\t"])
+def test_escaping_a_character_beside_a_secret_does_not_show_the_secret(tmp_path, text, character):
+    path = tmp_path / "a.log"
+    path.write_bytes(text.format(character).encode())
+    plain = hide_secrets(text.format(character))
+    for shown in (last_lines(path), line_to_show(last_lines(path)), line_to_show(text.format(character))):
+        assert character not in shown and (SHORT not in shown or SHORT in plain)
+
+
 def test_a_model_never_loaded_has_an_empty_log_and_an_unknown_one_is_not_found(running):
     assert http_json(f"{running.url}/api/logs?model={MODEL}")["lines"] == []
     assert error_of(lambda: http_json(f"{running.url}/api/logs?model=nobody"))[0] == 404

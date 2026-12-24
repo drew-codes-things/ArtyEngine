@@ -117,7 +117,8 @@ With `follow=true` the answer is a stream of `{"line": "..."}` objects, one per 
 one as it is written, until the client closes it or the engine stops. An empty line is sent when nothing was written for 15 s.
 At most 8 requests follow at once (429).
 
-A line longer than 2,000 characters is cut. What follows a `?` in a path or link, the value of a header, a cookie and what
+A line longer than 2,000 characters is cut. A control character or a line end other than a newline is written out, such as `\r`
+or `\u2028`, so the output of a runtime can not pass for a line of the engine. What follows a `?` in a path or link, the value of a header, a cookie and what
 follows a prompt or message field is left out and shows as `(hidden)`. The lines after a prompt show as `(hidden)` too,
 until the runtime or the engine writes a line of its own. When the loader prints a model's chat template or a token, only
 the rest of that line is hidden, so the reason a load failed stays readable. So do keys, passwords, tokens, logins in links

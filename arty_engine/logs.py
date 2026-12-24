@@ -47,7 +47,7 @@ class RecentLog(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            lines = LaterPromptLines().hide(self.format(for_the_api(record)).splitlines())
+            lines = LaterPromptLines().hide(self.format(for_the_api(record)).removesuffix("\n").split("\n"))
         except Exception:
             self.handleError(record)
             return

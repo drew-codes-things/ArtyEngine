@@ -49,6 +49,7 @@ PROMPT_TEXT = re.compile(r"((?:(?:prompt|messages|content|(?<!con)text|input|ins
 PRIVATE_KEY = re.compile(r"(-----BEGIN ).*")
 RUNTIME_LINE_START = re.compile(r"(?:\d[\d.]* )?(?:[DIWE] )?\w{2}[\w ]{2} (?=[\w() ]{12,}:) *[\w()]+: ")
 ONE_LINE_OF_THE_LOADER = re.compile(rf"(?:\d[\d.]* )?(?:[DIWE] )?(?:{NEUTRAL_WORD}_model_loader|print_info|load): ")
+CONTROL_CHARACTER = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
 QUERY_STRING = re.compile(r"(\?)\S+")
 LINK_LOGIN = re.compile(r"(://)[^/\s@]+(?=@)")
 LINK_SECRET = re.compile(r"([?&](?:token|key|sig|signature|policy|x-amz-[a-z-]+)=)[^&\s\"']+", re.IGNORECASE)
@@ -99,11 +100,20 @@ def without_private_end(line: str) -> str:
     return line
 
 
+def controls_escaped(line: str) -> str:
+    return CONTROL_CHARACTER.sub(lambda found: found.group(0).encode("unicode_escape").decode(), line)
+
+
+def line_to_log(line: str) -> str:
+    line = without_private_end(line)
+    return controls_escaped(hide_secrets(line)) if CONTROL_CHARACTER.search(line) else line
+
+
 def line_to_show(line: str, known: set[str] = frozenset()) -> str:
     text = scrub(capped(line))
     for private in (HEADER_VALUE, PROMPT_TEXT, PRIVATE_KEY, QUERY_STRING):
         text = with_hidden(private, text)
-    return hide_secrets(text, known)
+    return controls_escaped(hide_secrets(text, known))
 
 
 class LaterPromptLines:
