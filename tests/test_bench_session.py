@@ -589,7 +589,8 @@ ABOUT_SPEED = {"runner_binary", "library_path", "gpu_backend", "runtimes", "name
                "flash_attn", "batch", "ubatch", "compact_tool_json"}
 SET_BY_THE_SESSION = {"listen", "store", "model_roots", "state_dir", "default_ctx", "auto_ctx", "extra_args", "model_settings", "speculative"}
 OF_NO_USE_TO_THE_SESSION = {
-    "background_wait_seconds", "stop_background_for_urgent", "voice_callers", "owner_key_file", "default_keep_alive", "trainer_url",
+    "background_wait_seconds", "stop_background_for_urgent", "carry_on_wait_seconds", "voice_callers", "owner_key_file",
+    "default_keep_alive", "trainer_url",
     "internal_models", "thinking_leakers", "allowed_hosts", "allowed_origins", "remote_models", "rpc_workers", "runtime_url",
     "model_aliases", "short_names_file", "bench_report", "restricted_words", "main_model", "capability_records", "drain_seconds",
     "api_keys", "extra_runtimes", "extra_runtime_paths"}

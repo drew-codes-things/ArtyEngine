@@ -27,6 +27,7 @@ from .backend import Backend, resolve_backend
 from .callers import VoiceCallers
 from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
 from .cards import listed_card_status
+from .carryon import CARRY_ON_FIELD, Route, WaitNotes, asks_to_carry_on, carried_turn
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
@@ -170,7 +171,8 @@ class Engine:
         self.names = NameBook(Path(config.state_dir), config.alias_targets())
         self.pool.resolve_name = self.resolved_name
         self.pool.prompts.sweep()
-        self.turns = TurnQueue(self.pool, config.queue_limit, config.background_wait_seconds, config.stop_background_for_urgent)
+        self.turns = TurnQueue(self.pool, config.queue_limit, config.background_wait_seconds, config.stop_background_for_urgent,
+                               longest_carried_wait=config.carry_on_wait_seconds)
         self.pool.queued = self.turns.queued
         self.pool.swap_began = self.turns.review
         self.pool.load_needed = self.turns.load_needed
@@ -190,6 +192,17 @@ class Engine:
     @cached_property
     def hardware(self) -> FittedHardware:
         return read_hardware(self.config, self.pool.backend)
+
+    @contextmanager
+    def leak_signs_reported(self, model_name: str, splitter: translate.LeakSplitter | None):
+        try:
+            yield
+        except Preempted:
+            raise
+        except Exception:
+            self.report_leak_signs(model_name, splitter)
+            raise
+        self.report_leak_signs(model_name, splitter)
 
     def report_leak_signs(self, model_name: str, splitter: translate.LeakSplitter | None) -> None:
         if splitter is None:
@@ -446,10 +459,16 @@ class Engine:
 
     def with_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool = False, turn: Turn | None = None,
                     holder: str = UNRESTRICTED, caller: str = ANY_CALLER):
-        with self.turn_held(turn, model.name):
-            if turn is not None and turn.waited:
-                model = self.model(model.name)
-            return self._with_admitted_runner(model, options, keep_alive, work, prefer_loaded, turn, holder, caller)
+        while True:
+            try:
+                with self.turn_held(turn, model.name):
+                    if turn is not None and turn.waited:
+                        model = self.model(model.name)
+                    return self._with_admitted_runner(model, options, keep_alive, work, prefer_loaded, turn, holder, caller)
+            except Preempted:
+                if turn is None or turn.carried is None:
+                    raise
+                turn.line_up_again()
 
     def _with_admitted_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool, turn: Turn | None, holder: str,
                               caller: str):
@@ -560,15 +579,20 @@ class RunnerChat:
     headers: dict | None = None
     turn: Turn | None = None
     guess: Guess = Guess()
+    route: Route | None = None
 
     @property
     def url(self) -> str:
         return f"{self.base_url}/v1/chat/completions"
 
     def post(self, body: dict) -> dict:
+        if self.route:
+            return self.turn.carried.post(self.route, {**body, **self.guess.fields_for(body)})
         return post_json(self.url, {**body, **self.guess.fields_for(body)}, headers=self.headers, turn=self.turn)
 
     def stream(self, body: dict):
+        if self.route:
+            return self.turn.carried.stream(self.route, {**body, **self.guess.fields_for(body)})
         return stream_events(self.url, {**body, **self.guess.fields_for(body)}, self.headers, self.turn)
 
 
@@ -695,6 +719,8 @@ def make_handler(engine: Engine):
             self.wfile.write(data)
 
         def _start_stream(self) -> None:
+            if self._streaming:
+                return
             self.send_response(200)
             self.send_header("Connection", "close")
             self.send_header("Content-Type", "application/x-ndjson")
@@ -703,6 +729,8 @@ def make_handler(engine: Engine):
             self._streaming = True
 
         def _stream_line(self, payload: dict) -> None:
+            if self._is_sent_already():
+                return
             data = json.dumps(payload).encode() + b"\n"
             self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
             self.wfile.flush()
@@ -711,11 +739,18 @@ def make_handler(engine: Engine):
             self.wfile.write(b"0\r\n\r\n")
             self.wfile.flush()
 
-        def _turn(self, request: dict, may_stop: bool = True) -> Turn:
-            client = ClientWatch(self.connection, self._begin_answer)
-            return Turn(self._kind_allowed(kind_of(request)), client.gone, may_stop)
+        def _turn(self, request: dict, may_stop: bool = True, carries: bool = False) -> Turn:
+            kind, carries_on = self._kind_allowed(kind_of(request)), asks_to_carry_on(request)
+            if carries_on and not carries:
+                raise translate.RequestError(f"{CARRY_ON_FIELD} works for /api/chat, /api/generate and /v1/chat/completions only, "
+                                             "not for a raw prompt")
+            gone = ClientWatch(self.connection, self._begin_answer).gone
+            return carried_turn(kind, gone) if carries_on and kind == BACKGROUND else Turn(kind, gone, may_stop)
 
         def _begin_answer(self) -> None:
+            if self._streaming:
+                self._write_chunk(b"\n")
+                return
             if self.request_version != "HTTP/1.0":
                 self.connection.sendall(INTERIM_ANSWER)
                 return
@@ -758,6 +793,7 @@ def make_handler(engine: Engine):
         def _answer(self, routes: dict) -> None:
             self._streaming = False
             self._events = False
+            self._pieces_sent = self._pieces_to_skip = 0
             self.close_connection = True
             path = urlsplit(self.path).path.rstrip("/") or "/"
             handler = routes.get(path) or prefix_route(routes, path)
@@ -776,6 +812,8 @@ def make_handler(engine: Engine):
                 self._fail(429, str(error))
             except translate.RequestError as error:
                 self._fail(400, str(error))
+            except TurnRefused as error:
+                self._fail(error.status, str(error), error.retry_after)
             except (RelayError, recipes.RecipeError) as error:
                 self._fail(error.status, str(error))
             except ModelNotFound as error:
@@ -807,6 +845,7 @@ def make_handler(engine: Engine):
 
         def _fail(self, status: int, message: str, retry_after: int | None = None) -> None:
             if self._streaming:
+                self._pieces_to_skip = 0
                 try:
                     if self._events:
                         self._event(openai_error(status, message))
@@ -878,7 +917,7 @@ def make_handler(engine: Engine):
             self.wfile.write(data)
 
         def version(self):
-            self._send_json(200, {"version": VERSION})
+            self._send_json(200, {"version": VERSION, "carries_on": True})
 
         def tags(self):
             entry_of = partial(engine.list_entry, donors=TemplateDonors(engine.store))
@@ -900,7 +939,7 @@ def make_handler(engine: Engine):
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": engine.loaded_entries(), "workers": engine.pool.workers_status(),
-                                  "queue": engine.turns.status(),
+                                  "queue": engine.turns.status(), "guests": {"answers": engine.turns.carried_answers()},
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe(),
                                   "tuning": engine.pool.tuning.describe(), **self._cards_asked_for()})
@@ -1293,9 +1332,11 @@ def make_handler(engine: Engine):
             if remote.is_remote(model):
                 body = remote.without_tools_beside_a_format(body)
             options = translate.merged_options(model.params, request.get("options"))
-            turn = self._turn(request)
+            turn = self._turn(request, carries=True)
             started = time.monotonic()
             shape = translate.generate_reply_from_chat if generate else (lambda reply: reply)
+            if turn.carried and stream:
+                turn.notes = WaitNotes(partial(self._note_wait, model.name, shape))
             keep_thinking = request.get("think") is not False
             truncate = request.get("truncate", True) is not False
 
@@ -1303,7 +1344,7 @@ def make_handler(engine: Engine):
                 while True:
                     try:
                         return answer(upstream, load_seconds, splitter)
-                    except ApiError as error:
+                    except (ApiError, RelayError) as error:
                         shorter = (translate.without_oldest_turn(body["messages"])
                                    if truncate and not self._streaming and translate.is_context_overflow(str(error)) else None)
                         if shorter is None:
@@ -1314,19 +1355,16 @@ def make_handler(engine: Engine):
 
             def answer(upstream, load_seconds: float, splitter):
                 if not stream:
-                    try:
+                    with engine.leak_signs_reported(model.name, splitter):
                         reply = translate.chat_reply(model.name, self._posted_with_calls(upstream, body), load_seconds, started,
                                                      keep_thinking=keep_thinking, splitter=splitter)
-                    finally:
-                        engine.report_leak_signs(model.name, splitter)
                     self._send_json(200, shape(reply))
                     return
                 translator = translate.StreamTranslator(model.name, load_seconds, started, keep_thinking=keep_thinking,
                                                         splitter=splitter)
-                try:
-                    last_chunks = self._stream_all_but_the_last(translator, self._streamed_with_calls(upstream, body), shape)
-                finally:
-                    engine.report_leak_signs(model.name, splitter)
+                with engine.leak_signs_reported(model.name, splitter):
+                    last_chunks = self._stream_all_but_the_last(translator, self._streamed_with_calls(upstream, body), shape,
+                                                                turn.carried is not None)
                 for chunk in last_chunks:
                     self._stream_line(shape(chunk))
                 self._end_stream()
@@ -1336,9 +1374,11 @@ def make_handler(engine: Engine):
                 return
 
             def run(runner: Runner, load_seconds: float):
+                route = self._begin_attempt(runner, turn)
                 splitter = (translate.LeakSplitter(named_leaker=runner.plan.named_thinking_leaker)
                             if runner.plan.may_leak_thinking else None)
-                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn, runner.plan.guess), load_seconds, splitter)
+                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn, runner.plan.guess, route), load_seconds,
+                                      splitter)
                 engine.pool.prompts.note_setup(runner, marked, body, self._caller())
 
             engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder(), caller=self._caller())
@@ -1356,7 +1396,13 @@ def make_handler(engine: Engine):
                 return upstream.stream(body)
             return streamcalls.guarded_stream(upstream.stream, body, lambda message: ApiError(502, message))
 
-        def _stream_all_but_the_last(self, translator: translate.StreamTranslator, events, shape) -> list[dict]:
+        def _note_wait(self, model_name: str, shape, waits: bool) -> None:
+            self._start_stream()
+            empty = {"role": "assistant", "content": ""}
+            note = shape({"model": model_name, "created_at": translate.now_iso(), "message": empty, "done": False, "paused": waits})
+            self._write_chunk(json.dumps(note).encode() + b"\n")
+
+        def _stream_all_but_the_last(self, translator: translate.StreamTranslator, events, shape, carries_on: bool) -> list[dict]:
             try:
                 first = next(events, None)
                 self._start_stream()
@@ -1367,6 +1413,8 @@ def make_handler(engine: Engine):
                     for chunk in translator.feed(event):
                         self._stream_line(shape(chunk))
             except Preempted:
+                if carries_on:
+                    raise
                 if not self._streaming:
                     self._start_stream()
                 translator.stop_early()

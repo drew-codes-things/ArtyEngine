@@ -1,3 +1,4 @@
+import contextlib
 import http.client
 import io
 import itertools
@@ -7,6 +8,7 @@ import threading
 import time
 import urllib.error
 from collections import Counter
+from functools import partial
 from urllib.parse import urlsplit
 
 from .translate import PREEMPTED, RequestError
@@ -17,15 +19,19 @@ DEFAULT_KIND = "chat"
 BACKGROUND = "background"
 KINDS = (VOICE, DEFAULT_KIND, BACKGROUND)
 BACKGROUND_RANK = KINDS.index(BACKGROUND)
+GUEST_RANK = BACKGROUND_RANK + 1
 POLL_SECONDS = 0.1
 HANDOVER_SECONDS = 2.0
 STARTS_AHEAD_OF_A_SWAP = 4
 QUEUE_FULL_STATUS = 429
 RETRY_AFTER_SECONDS = 5
 UNAVAILABLE_STATUS = 503
+TOO_LATE = "this answer took too long"
 INTERIM_ANSWER = b"HTTP/1.1 100 Continue\r\n\r\n"
 RESET_WAIT_SECONDS = 0.05
 RESET_POLL_SECONDS = 0.005
+RESUME_QUIET_SECONDS = 1.0
+LONGEST_CARRIED_WAIT_SECONDS = 3600
 
 
 class TurnRefused(Exception):
@@ -33,6 +39,10 @@ class TurnRefused(Exception):
         super().__init__(message)
         self.status = status
         self.retry_after = retry_after
+
+
+def too_late(why: str) -> TurnRefused:
+    return TurnRefused(UNAVAILABLE_STATUS, f"{TOO_LATE}: {why}; ask again later", RETRY_AFTER_SECONDS)
 
 
 class Preempted(Exception):
@@ -50,11 +60,18 @@ def kind_of(request: dict) -> str:
     return asked
 
 
+def do_nothing() -> None:
+    pass
+
+
 class Turn:
-    def __init__(self, kind: str = DEFAULT_KIND, gone=lambda: False, may_stop: bool = False):
+    def __init__(self, kind: str = DEFAULT_KIND, gone=lambda: False, may_stop: bool = False, carried=None):
         self.kind = kind
         self.gone = gone
         self.may_stop = may_stop
+        self.carried = carried
+        self.notes = None
+        self.is_back = False
         self.lane = ""
         self.order = 0
         self.arrived = 0.0
@@ -66,15 +83,30 @@ class Turn:
         self.waited = False
         self.stoppable = False
         self.stopped = False
+        self.hang_up = do_nothing
+
+    def stop(self) -> None:
+        self.stopped = True
+        self.hang_up()
+
+    def line_up_again(self) -> None:
+        self.carried.stops += 1
+        self.is_back = True
+        self.granted.clear()
+        self.started = self.needs_load = self.stoppable = self.stopped = False
+        self.hang_up = do_nothing
 
 
 class TurnQueue:
-    def __init__(self, pool, limit: int, promote_after: float, stop_background: bool, clock=time.monotonic):
+    def __init__(self, pool, limit: int, promote_after: float, stop_background: bool, clock=time.monotonic,
+                 longest_carried_wait: float = LONGEST_CARRIED_WAIT_SECONDS):
         self.pool = pool
         self.limit = limit
         self.promote_after = promote_after
         self.stop_background = stop_background
         self.clock = clock
+        self.longest_carried_wait = longest_carried_wait
+        self.guests_start_at = float("-inf")
         self.lock = threading.Lock()
         self.waiting: dict[Turn, None] = {}
         self.running: list[Turn] = []
@@ -84,12 +116,16 @@ class TurnQueue:
 
     def enter(self, turn: Turn, lane: str) -> None:
         with self.lock:
-            turn.lane, turn.order, turn.arrived = lane, next(self.arrivals), self.clock()
+            turn.lane, turn.arrived = lane, self.clock()
             turn.thread = threading.get_ident()
-            self.waiting[turn] = None
+            if turn.is_back:
+                self.waiting = {turn: None, **self.waiting}
+            else:
+                turn.order = next(self.arrivals)
+                self.waiting[turn] = None
             now, busy, slots = self._grant_free_slots()
             turn.waited = not turn.granted.is_set()
-            if turn.waited and self._others_that_count(turn) >= self.limit:
+            if turn.waited and not turn.is_back and self._others_that_count(turn) >= self.limit:
                 del self.waiting[turn]
                 raise TurnRefused(QUEUE_FULL_STATUS, f"{self.limit} requests are already waiting for a slot (queue_limit); "
                                                      "ask again later", RETRY_AFTER_SECONDS)
@@ -103,16 +139,24 @@ class TurnQueue:
     def _wait(self, turn: Turn) -> None:
         while not turn.granted.wait(POLL_SECONDS):
             self._check_still_wanted(turn)
+            if turn.notes:
+                turn.notes.waiting()
             with self.lock:
                 if self.clock() - self.pumped_at >= POLL_SECONDS:
                     self._pump()
         self._check_still_wanted(turn)
+        if turn.notes:
+            turn.notes.over()
 
     def _check_still_wanted(self, turn: Turn) -> None:
         if turn.waited and turn.gone():
             raise ConnectionResetError("the client went away while its request was waiting")
         if self.pool.closing:
             raise TurnRefused(UNAVAILABLE_STATUS, "the engine is stopping; ask again")
+        if turn.carried and not turn.granted.is_set():
+            turn.carried.check_time()
+            if turn.carried.waited + self.clock() - turn.arrived >= self.longest_carried_wait:
+                raise too_late(f"more urgent requests kept it waiting for {self.longest_carried_wait:g} s (carry_on_wait_seconds)")
 
     def start(self, turn: Turn) -> None:
         with self.lock:
@@ -135,6 +179,8 @@ class TurnQueue:
             self.waiting.pop(turn, None)
             if turn in self.running:
                 self.running.remove(turn)
+                if not turn.carried:
+                    self.guests_start_at = self.clock() + RESUME_QUIET_SECONDS
             self._pump()
 
     def queued(self, lane: str) -> bool:
@@ -146,7 +192,7 @@ class TurnQueue:
             if self._held_for_a_swap(lane):
                 return False
             urgent = self._urgent_pending(now)
-            return any(turn.lane == lane and not (urgent and self._rank(turn, now) == BACKGROUND_RANK)
+            return any(turn.lane == lane and not (urgent and self._rank(turn, now) >= BACKGROUND_RANK)
                        for turn in self.waiting)
 
     def status(self) -> dict:
@@ -158,34 +204,44 @@ class TurnQueue:
         return {"running": count_by_kind(started), "waiting": count_by_kind(pending),
                 "longest_wait_seconds": round(longest, 1), "queue_limit": self.limit}
 
+    def carried_answers(self) -> list[dict]:
+        with self.lock:
+            return [turn.carried.describe(state_of(turn), turn.lane) for turn in [*self.running, *self.waiting] if turn.carried]
+
     def _rank(self, turn: Turn, now: float) -> int:
+        if turn.carried:
+            return GUEST_RANK
         return max(0, KINDS.index(turn.kind) - int((now - turn.arrived) // self.promote_after))
 
-    def _urgent_pending(self, now: float) -> bool:
+    def _urgent_pending(self, now: float, below: int = BACKGROUND_RANK) -> bool:
         pending = [*self.waiting] + [turn for turn in self.running if not turn.started]
-        return any(self._rank(turn, now) < BACKGROUND_RANK for turn in pending)
+        return any(self._rank(turn, now) < below for turn in pending)
 
-    def _urgent_held_up(self, now: float) -> bool:
+    def _held_up(self, now: float, below: int) -> bool:
         held_up = [*self.waiting] + [turn for turn in self.running if turn.needs_load and not turn.started]
-        return any(self._rank(turn, now) < BACKGROUND_RANK for turn in held_up)
+        return any(self._rank(turn, now) < below for turn in held_up)
 
     def _held_for_a_swap(self, lane: str) -> bool:
         return self.pool.is_awaited(lane) and self.ahead[lane] >= STARTS_AHEAD_OF_A_SWAP
 
     def _others_that_count(self, turn: Turn) -> int:
-        if turn.kind == BACKGROUND:
+        if turn.carried:
             return len(self.waiting) - 1
+        if turn.kind == BACKGROUND:
+            return sum(not other.carried for other in self.waiting) - 1
         return sum(other.kind != BACKGROUND for other in self.waiting) - 1
 
     def _pump(self) -> None:
         self._stop_background_in_the_way(*self._grant_free_slots())
 
     def _ranked(self, now: float) -> list[tuple[int, Turn]]:
-        by_rank: list[list[Turn]] = [[] for _ in KINDS]
+        by_rank: list[list[Turn]] = [[] for _ in range(GUEST_RANK + 1)]
         for turn in self.waiting:
             by_rank[self._rank(turn, now)].append(turn)
         if self._urgent_pending(now):
             by_rank[BACKGROUND_RANK].clear()
+        if now < self.guests_start_at or self._urgent_pending(now, GUEST_RANK):
+            by_rank[GUEST_RANK].clear()
         return [(rank, turn) for rank, turns in enumerate(by_rank) for turn in turns]
 
     def _grant_free_slots(self) -> tuple[float, Counter, dict[str, int]]:
@@ -206,25 +262,43 @@ class TurnQueue:
         return now, busy, slots
 
     def _grant(self, turn: Turn, rank: int, now: float) -> None:
-        turn.stoppable = self.stop_background and turn.may_stop and rank == BACKGROUND_RANK
+        turn.stoppable = turn.may_stop and (rank == GUEST_RANK or self.stop_background and rank == BACKGROUND_RANK)
+        if turn.carried:
+            turn.carried.waited += now - turn.arrived
         turn.granted_at = now
         del self.waiting[turn]
         self.running.append(turn)
         turn.granted.set()
 
     def _stop_background_in_the_way(self, now: float, busy: Counter, slots: dict) -> None:
-        if not self.stop_background:
+        if not any(turn.stoppable for turn in self.running):
             return
-        blocked = Counter(turn.lane for turn in self.waiting
-                          if self._rank(turn, now) < BACKGROUND_RANK and busy[turn.lane] >= slots.get(turn.lane, 0))
-        urgent = self._urgent_held_up(now)
+        by_urgent, by_any = (self._blocked(now, busy, slots, below) for below in (BACKGROUND_RANK, GUEST_RANK))
+        urgent_waits, any_waits = (self._held_up(now, below) for below in (BACKGROUND_RANK, GUEST_RANK))
         for lane in {turn.lane for turn in self.running}:
             here = [turn for turn in self.running if turn.lane == lane]
-            swap_blocked = urgent and self.pool.is_awaited(lane)
-            wanted = len(here) if swap_blocked else blocked[lane] - sum(turn.stopped for turn in here)
-            candidates = [turn for turn in here if turn.stoppable and not turn.stopped]
-            for turn in sorted(candidates, key=lambda turn: turn.order, reverse=True)[:max(wanted, 0)]:
-                turn.stopped = True
+            stopped = sum(turn.stopped for turn in here)
+            swaps = self.pool.is_awaited(lane)
+            guests = stop_newest(here, True, len(here) if any_waits and swaps else by_any[lane] - stopped)
+            stop_newest(here, False, len(here) if urgent_waits and swaps else by_urgent[lane] - stopped - guests)
+
+    def _blocked(self, now: float, busy: Counter, slots: dict, below: int) -> Counter:
+        return Counter(turn.lane for turn in self.waiting
+                       if self._rank(turn, now) < below and busy[turn.lane] >= slots.get(turn.lane, 0))
+
+
+def stop_newest(turns: list[Turn], guests: bool, most: int) -> int:
+    candidates = [turn for turn in turns if turn.stoppable and not turn.stopped and (turn.carried is not None) == guests]
+    chosen = sorted(candidates, key=lambda turn: turn.order, reverse=True)[:max(most, 0)]
+    for turn in chosen:
+        turn.stop()
+    return len(chosen)
+
+
+def state_of(turn: Turn) -> str:
+    if turn.started and not turn.stopped:
+        return "running"
+    return "stopped" if turn.is_back or turn.stopped else "waiting"
 
 
 def count_by_kind(turns: list[Turn]) -> dict:
@@ -270,11 +344,23 @@ class ClientWatch:
         return self.connection.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0
 
 
+def shut(connection: socket.socket) -> None:
+    with contextlib.suppress(OSError):
+        connection.shutdown(socket.SHUT_RDWR)
+
+
 def open_stoppable(url: str, data: bytes, headers: dict, turn: Turn, timeout: float):
+    if turn.carried:
+        timeout = min(timeout, max(turn.carried.seconds_left(), POLL_SECONDS))
     parts = urlsplit(url)
     path = f"{parts.path}?{parts.query}" if parts.query else parts.path
     connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=timeout)
     try:
+        connection.connect()
+        if turn.carried:
+            turn.hang_up = partial(shut, connection.sock)
+            if turn.stopped:
+                raise Preempted()
         connection.request("POST", path, body=data, headers={**headers, "Connection": "close"})
         deadline = time.monotonic() + timeout
         while not readable(connection.sock, POLL_SECONDS):
@@ -285,9 +371,13 @@ def open_stoppable(url: str, data: bytes, headers: dict, turn: Turn, timeout: fl
         response = connection.getresponse()
         if response.status >= 400:
             raise urllib.error.HTTPError(url, response.status, response.reason, response.headers, io.BytesIO(response.read()))
-    except http.client.HTTPException as error:
+    except (http.client.HTTPException, OSError) as error:
         connection.close()
-        raise OSError(str(error)) from error
+        if turn.carried and turn.stopped:
+            raise Preempted() from error
+        if isinstance(error, http.client.HTTPException):
+            raise OSError(str(error)) from error
+        raise
     except BaseException:
         connection.close()
         raise

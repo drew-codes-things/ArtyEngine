@@ -84,6 +84,7 @@ class Config:
     queue_limit: int = 256
     background_wait_seconds: int = 600
     stop_background_for_urgent: bool = False
+    carry_on_wait_seconds: int = 3600
     voice_callers: list = field(default_factory=list)
     owner_key_file: str = ""
     cache_ram_mb: int = 1024
@@ -276,6 +277,7 @@ def check_queue_settings(config) -> None:
         raise ValueError("queue_limit must be a whole number of at least 0")
     if not is_whole_number(config.background_wait_seconds) or config.background_wait_seconds < 1:
         raise ValueError("background_wait_seconds must be a whole number of at least 1")
+    whole(1)(config.carry_on_wait_seconds, "carry_on_wait_seconds")
     if not isinstance(config.stop_background_for_urgent, bool):
         raise ValueError("stop_background_for_urgent must be true or false")
     named_networks(config.voice_callers)
