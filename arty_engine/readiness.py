@@ -3,13 +3,17 @@ import ctypes.util
 import errno
 import http.client
 import os
+import re
 import shlex
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
 from .backend import CPU, CUDA, ROCM, VULKAN, Backend, resolve_backend
 from .config import CONFIG_ENV, DEFAULT_LISTEN, Config, listen_address
+from .processgroup import ProcessGroup
 from .runtime import SERVER, locate_binary
+from .scrub import scrub
 from .server import SETTINGS_ERRORS, address_error, read_settings, reason_of
 from .store import ModelStore, roots_in_older_layout
 
@@ -17,6 +21,10 @@ OK, MISSING, NOTE = "ok", "missing", "note"
 BUILD_FOR = {CPU: "linux-x64", CUDA: "linux-cuda-12.8-x64", ROCM: "linux-rocm-10.0-x64", VULKAN: "linux-vulkan-x64"}
 CUDA_LIBRARY = "cudart"
 PROBE_TIMEOUT_SECONDS = 2
+VERSION_QUESTION = "--version"
+VERSION_TIMEOUT_SECONDS = 10
+VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
+MOST_QUOTED_CHARS = 200
 LOOPBACK = "127.0.0.1"
 SERVER_NAME = "arty-engine/"
 
@@ -32,17 +40,51 @@ def without_local_models(config: Config) -> str:
     return NOTE if config.remote_models else MISSING
 
 
+def install_command(backend: Backend) -> str:
+    configured = Path(backend.runner_binary)
+    folder = configured if configured.is_dir() else configured.parent
+    return f"python3 -m arty_engine runtime install --platform {BUILD_FOR[backend.name]} --dir {shlex.quote(str(folder))}"
+
+
+def quoted_line(line: str) -> str:
+    return "".join(character if character.isprintable() else " " for character in scrub(line)).strip()[:MOST_QUOTED_CHARS]
+
+
+def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
+    folders = [*backend.library_path, str(binary.resolve().parent)]
+    try:
+        with ProcessGroup([str(binary), VERSION_QUESTION], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          env={**os.environ, "LD_LIBRARY_PATH": ":".join(folders)}, start_new_session=True) as process:
+            try:
+                output, _ = process.communicate(timeout=VERSION_TIMEOUT_SECONDS)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                return "", f"there was no answer within {VERSION_TIMEOUT_SECONDS} seconds"
+    except OSError as error:
+        return "", error.strerror or str(error)
+    lines = [line for line in output.decode(errors="replace").splitlines() if line.strip()]
+    version = next((line for line in lines if VERSION_LINE.search(line)), "")
+    if version and process.returncode == 0:
+        return quoted_line(version), ""
+    said = f"said: {quoted_line(lines[-1])}" if lines else "said nothing"
+    return "", f"it ended with code {process.returncode} and {said}" if process.returncode else f"it {said}"
+
+
 def runtime_finding(config: Config, backend: Backend) -> Finding:
     configured = Path(backend.runner_binary)
     binary = Path(locate_binary(backend.runner_binary, SERVER))
     if not binary.is_file():
-        folder = configured if configured.is_dir() else configured.parent
         return Finding(without_local_models(config), "runtime",
-                       f"no model runtime at {configured}; install it with python3 -m arty_engine runtime install "
-                       f"--platform {BUILD_FOR[backend.name]} --dir {shlex.quote(str(folder))}, or set runner_binary to one you have")
+                       f"no model runtime at {configured}; install it with {install_command(backend)}, "
+                       f"or set runner_binary to one you have")
     if not os.access(binary, os.X_OK):
         return Finding(MISSING, "runtime", f"{binary} may not be run by this account; chmod a+x makes it a program")
-    return Finding(OK, "runtime", f"{binary}, for {backend.name} ({backend.reason})")
+    version, problem = ask_version(binary, backend)
+    if problem:
+        return Finding(MISSING, "runtime", f"{binary} does not work as a model runtime, asked for its version: {problem}; add the folder "
+                                           "of a library it misses to library_path, or install it again with "
+                                           f"{install_command(backend)} --replace")
+    return Finding(OK, "runtime", f"{binary}, for {backend.name} ({backend.reason}); it answers {version}")
 
 
 def cuda_library_findings(backend: Backend) -> list[Finding]:
@@ -135,7 +177,7 @@ def verdict(missing: int) -> str:
 
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="arty-engine check", description="Say in plain words what the engine still needs before "
-                                                                          "it can answer; starts, downloads and changes nothing")
+                                                                          "it can answer; starts no model, downloads and changes nothing")
     parser.add_argument("--config", default=None, help="engine.json (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     found = findings(parser.parse_args(argv).config)
     for finding in found:

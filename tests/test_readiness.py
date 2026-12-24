@@ -1,11 +1,14 @@
 import socket
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 
 import pytest
 
 from arty_engine import readiness
 from arty_engine.backend import Backend
+from arty_engine.config import Config
 from standalone_engine import StandaloneEngine
 
 
@@ -44,11 +47,67 @@ def test_the_check_says_when_the_runtime_may_not_be_run(engine):
     assert "may not be run" in lines_of(engine.check())["runtime"]
 
 
-def test_the_check_says_when_a_folder_cannot_be_written(engine):
+def put_a_server(engine, content: str) -> None:
+    engine.runtime_folder.mkdir()
+    server = engine.runtime_folder / "server"
+    server.write_text(content)
+    server.chmod(0o755)
+
+
+def test_the_check_says_which_version_the_runtime_answers_with(engine):
+    engine.install_stand_in()
+    line = lines_of(engine.check())["runtime"]
+    assert line.startswith("ok") and line.endswith("it answers version: 7 (stand-in)")
+
+
+@pytest.mark.parametrize(("content", "expected"), [
+    ("not a program", "Exec format error"), ("#!/no/such/shell\n", "No such file or directory"),
+    ("#!/bin/sh\n", "it said nothing"), ("#!/bin/sh\necho hello\n", "it said: hello"),
+    ("#!/bin/sh\necho libmissing.so.1: cannot open shared object file >&2\nexit 127\n",
+     "it ended with code 127 and said: libmissing.so.1: cannot open shared object file"),
+    ("#!/bin/sh\necho version: 7\nkill -9 $$\n", "it ended with code -9 and said: version: 7")])
+def test_the_check_says_what_came_back_from_a_server_that_is_no_runtime(engine, content, expected):
+    put_a_server(engine, content)
+    finished = engine.check()
+    line = lines_of(finished)["runtime"]
+    assert finished.returncode == 1 and line.startswith("missing") and expected in line
+    assert f"--platform linux-x64 --dir {engine.runtime_folder} --replace" in line and finished.stderr == ""
+
+
+def test_the_check_gives_the_runtime_the_question_alone_and_the_folders_of_a_launch(engine):
+    put_a_server(engine, '#!/bin/sh\necho "version 7 asked with $* in $LD_LIBRARY_PATH"\n')
+    engine.write_settings(library_path=["/one", "/two"])
+    line = lines_of(engine.check())["runtime"]
+    assert line.endswith(f"version 7 asked with --version in /one:/two:{engine.runtime_folder}")
+
+
+def test_the_check_stops_a_runtime_that_never_answers_with_everything_it_started(tmp_path, monkeypatch):
+    server, started = tmp_path / "server", tmp_path / "started"
+    server.write_text(f"#!/bin/sh\nsleep 60 &\necho $! > {started}\nwait\n")
+    server.chmod(0o755)
+    monkeypatch.setattr(readiness, "VERSION_TIMEOUT_SECONDS", 1)
+    backend = Backend(name="cpu", reason="test", runner_binary=str(server), library_path=())
+    found = readiness.runtime_finding(Config(), backend)
+    assert found.state == "missing" and "no answer within 1 seconds" in found.text
+    ends = time.monotonic() + 5
+    while is_running(int(started.read_text())) and time.monotonic() < ends:
+        time.sleep(0.05)
+    assert not is_running(int(started.read_text()))
+
+
+def is_running(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("setting", ["store", "state_dir"])
+def test_the_check_says_when_a_folder_cannot_be_written(engine, setting):
     closed = engine.folder / "closed"
     closed.mkdir(mode=0o500)
-    engine.write_settings(state_dir=str(closed / "state"))
-    line = lines_of(engine.check())["state_dir"]
+    engine.write_settings(**{setting: str(closed / "inner")})
+    line = lines_of(engine.check())[setting]
     assert line.startswith("missing") and str(closed) in line and "cannot write" in line
 
 

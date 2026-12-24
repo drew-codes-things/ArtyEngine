@@ -19,6 +19,10 @@ KEPT_VARIABLES = ("PATH", "LANG", "SYSTEMROOT")
 STAND_IN = f"""#!{sys.executable}
 import sys
 import time
+if sys.argv[1:] == ["--version"]:
+    print("loading libraries")
+    print("version: 7 (stand-in)")
+    sys.exit()
 sys.path[:0] = [{str(TESTS)!r}, {str(REPO)!r}]
 from fake_runner import FakeRunnerServer, read_api_key
 from test_compat import REPLIES
