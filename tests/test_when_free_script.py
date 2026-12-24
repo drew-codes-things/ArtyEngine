@@ -92,13 +92,14 @@ def test_only_the_first_part_of_a_long_refusal_is_said_again(when_free):
         f"gave up after {MOST_REFUSALS} equal refusals: {'x' * MOST_KEPT_BYTES}"]
 
 
-def test_a_stop_that_reaches_the_whole_group_leaves_the_command_its_output(when_free):
-    command = "trap 'echo stopping >&2; echo stopped >&2; exit 5' TERM; echo ready >&2; while :; do read -t 0.1 <> <(:); done"
+@pytest.mark.parametrize("stopping_signal", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+def test_a_stop_that_reaches_the_whole_group_leaves_the_command_its_output(when_free, stopping_signal):
+    command = f"trap 'echo stopping >&2; echo stopped >&2; exit 5' {stopping_signal.name}; echo ready >&2; while :; do read -t 0.1 <> <(:); done"
     process = subprocess.Popen(["bash", str(WHEN_FREE_SCRIPT), "bash", "-c", command], cwd=when_free.folder, env=when_free.environment,
                                stderr=subprocess.PIPE, text=True, start_new_session=True)
     try:
         assert process.stderr.readline() == "ready\n"
-        os.killpg(process.pid, signal.SIGTERM)
+        os.killpg(process.pid, stopping_signal)
         assert process.stderr.read() == "stopping\nstopped\n"
         process.wait(SCRIPT_TIMEOUT_SECONDS)
         assert list((when_free.folder / "tmp").iterdir()) == []
