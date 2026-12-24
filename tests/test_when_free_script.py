@@ -96,7 +96,8 @@ def test_only_the_first_part_of_a_long_refusal_is_said_again(when_free):
 def test_a_stop_that_reaches_the_whole_group_leaves_the_command_its_output(when_free, stopping_signal):
     command = f"trap 'echo stopping >&2; echo stopped >&2; exit 5' {stopping_signal.name}; echo ready >&2; while :; do read -t 0.1 <> <(:); done"
     process = subprocess.Popen(["bash", str(WHEN_FREE_SCRIPT), "bash", "-c", command], cwd=when_free.folder, env=when_free.environment,
-                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+                               stderr=subprocess.PIPE, text=True, start_new_session=True,
+                               preexec_fn=lambda: signal.signal(stopping_signal, signal.SIG_DFL))
     try:
         assert process.stderr.readline() == "ready\n"
         os.killpg(process.pid, stopping_signal)
