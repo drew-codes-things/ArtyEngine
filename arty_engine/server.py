@@ -31,6 +31,8 @@ from .carryon import CARRY_ON_FIELD, Route, WaitNotes, asks_to_carry_on, carried
 from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
+from .guestdoor import GuestDoor, NoKey
+from .guests import close_door, open_door
 from .gguf import GgufError
 from .guessahead import Guess
 from .hardware import FittedHardware, read_hardware
@@ -176,6 +178,7 @@ class Engine:
         self.pool.queued = self.turns.queued
         self.pool.swap_began = self.turns.review
         self.pool.load_needed = self.turns.load_needed
+        self.guests = GuestDoor(config.guests)
         self.voice_callers = VoiceCallers(config.voice_callers, config.owner_key_file)
         self.pull_lock = threading.Lock()
         self.listing_lock = threading.Lock()
@@ -387,10 +390,11 @@ class Engine:
                   if isinstance(values, dict) and names_model(values.get("draft"), old)]
         beside = [f"model_settings.{model}.{LOADS_WITH}: {listed}" for model, values in self.config.model_settings.items()
                   for listed in values.get(LOADS_WITH, []) if names_model(listed, old)]
+        open_to_guests = [f"guests.models: {listed}" for listed in self.config.guests.get("models", []) if names_model(listed, old)]
         allowed = [f"api_keys.{key.name}.models: {listed}" for key in self.config.keys for listed in key.models
                    if names_model(listed, old)]
         return [f"{setting}: {listed}" for setting, names in settings.items() for listed in names if names_model(listed, old)] \
-            + drafts + beside + allowed
+            + drafts + beside + allowed + open_to_guests
 
     def is_internal_name(self, name: str) -> bool:
         return self.is_internal(self.resolved_name(name))
@@ -680,12 +684,12 @@ def lowered(names: list) -> set[str]:
     return {str(name).lower() for name in names}
 
 
-def refusal_for(config: Config, host: str | None, origin: str | None) -> str:
+def refusal_for(config: Config, host: str | None, origin: str | None, listen: str = "") -> str:
     if origin is not None:
         hostname = origin_hostname(origin)
         if hostname not in LOCAL_HOSTNAMES and hostname not in lowered(config.allowed_origins):
             return f"requests from the web page at {origin} are not allowed (allowed_origins)"
-    if host is not None and listens_on_loopback(config.listen):
+    if host is not None and listens_on_loopback(listen or config.listen):
         hostname = hostname_of(host)
         if hostname not in LOCAL_HOSTNAMES and hostname not in lowered(config.allowed_hosts):
             return f"requests for host {host} are not allowed (allowed_hosts)"
@@ -790,6 +794,9 @@ def make_handler(engine: Engine):
             with engine.open_answers.counted():
                 self._answer(routes)
 
+        def _refusal(self, listen: str = "") -> str:
+            return refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"), listen)
+
         def _answer(self, routes: dict) -> None:
             self._streaming = False
             self._events = False
@@ -798,7 +805,7 @@ def make_handler(engine: Engine):
             path = urlsplit(self.path).path.rstrip("/") or "/"
             handler = routes.get(path) or prefix_route(routes, path)
             try:
-                refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
+                refusal = self._refusal()
                 if refusal:
                     log.warning("refused %s %s (allowed_hosts, allowed_origins): %s", self.command, path, NotForTheApi(refusal))
                     raise ApiError(403, refusal)
@@ -877,7 +884,7 @@ def make_handler(engine: Engine):
             self.end_headers()
 
         def _head_status(self, path: str) -> int:
-            refusal = refusal_for(engine.config, self.headers.get("Host"), self.headers.get("Origin"))
+            refusal = self._refusal()
             if refusal:
                 log.warning("refused HEAD %s (allowed_hosts, allowed_origins): %s", path, NotForTheApi(refusal))
                 return 403
@@ -939,7 +946,7 @@ def make_handler(engine: Engine):
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
                                   "loaded": engine.loaded_entries(), "workers": engine.pool.workers_status(),
-                                  "queue": engine.turns.status(), "guests": {"answers": engine.turns.carried_answers()},
+                                  "queue": engine.turns.status(), "guests": {"door": engine.guests.describe(), "answers": engine.turns.carried_answers()},
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe(),
                                   "tuning": engine.pool.tuning.describe(), **self._cards_asked_for()})
@@ -1659,7 +1666,18 @@ def check_config(path: str | None) -> int:
         print(f"card: {read_hardware(config, backend).advice} ({backend.reason})")
     processor, runner_binary = read_processor(), locate_binary(backend.runner_binary, SERVER)
     print(f"processor: {summary(processor, cpu_load_choice(processor, runner_binary))}")
+    report_door(GuestDoor(config.guests))
     return 0
+
+
+def report_door(door: GuestDoor) -> None:
+    if not door.is_wanted:
+        return
+    try:
+        door.key()
+        print(f"guests' door: {door.listen} for {', '.join(door.models)}")
+    except NoKey as error:
+        print(f"guests' door: it would stay closed, {error}")
 
 
 def serve(config: Config, settings_file: str = "") -> None:
@@ -1672,7 +1690,7 @@ def serve(config: Config, settings_file: str = "") -> None:
     log.addHandler(engine.recent_log)
     engine.pool.prompts.settings_file = settings_file
     signals = engine.pool.stop_signals
-    server = None
+    server = guests_server = None
     try:
         signals.listen()
         engine.pool.start_reaper()
@@ -1683,6 +1701,8 @@ def serve(config: Config, settings_file: str = "") -> None:
         except SETTINGS_ERRORS as error:
             raise SystemExit(f"cannot listen on {config.listen}: {reason_of(error)}") from error
         server.daemon_threads = True
+        if engine.guests.is_wanted:
+            guests_server = open_door(engine, listen_address(config.guests["listen"]), server.RequestHandlerClass)
         warn_when_no_models(engine.store, config)
         log_backend(backend, engine.pool.memory())
         choice = cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary)
@@ -1693,6 +1713,8 @@ def serve(config: Config, settings_file: str = "") -> None:
     finally:
         signals.is_stopping = True
         log.info("arty-engine stopping; unloading %d models", len(engine.pool.loaded()))
+        if guests_server:
+            close_door(engine, guests_server)
         stop(engine, server)
 
 

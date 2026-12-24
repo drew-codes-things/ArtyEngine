@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .aliases import alias_targets
 from .callers import named_networks
+from .guestdoor import check_guests
 from .keys import ApiKey, parse_api_keys
 from .model_settings import AUTO_PARALLEL, LOADS_WITH, RPC_ALWAYS, RUNTIME_CHOICE, check_model_settings, whole
 from .remote import check_remote_models, is_remote_name
@@ -85,6 +86,7 @@ class Config:
     background_wait_seconds: int = 600
     stop_background_for_urgent: bool = False
     carry_on_wait_seconds: int = 3600
+    guests: dict = field(default_factory=dict)
     voice_callers: list = field(default_factory=list)
     owner_key_file: str = ""
     cache_ram_mb: int = 1024
@@ -129,6 +131,7 @@ class Config:
         if not isinstance(self.capability_records, bool):
             raise ValueError("capability_records must be true or false")
         check_queue_settings(self)
+        check_door(self)
         whole(0)(self.drain_seconds, "drain_seconds")
         parse_api_keys(self.api_keys)
         check_named_runtimes(self.named_runtimes, self.runtime_folder, self.default_server)
@@ -200,6 +203,7 @@ class Config:
         named += [settings.get("draft", "") for settings in self.speculative.values() if isinstance(settings, dict)]
         named += [listed for settings in self.model_settings.values() for listed in settings.get(LOADS_WITH, [])]
         named += [listed for key in self.keys for listed in key.models]
+        named += self.guests.get("models", [])
         return {display for display in (display_or_empty(name) for name in named) if display}
 
     def alias_targets(self) -> dict[str, str]:
@@ -283,6 +287,18 @@ def check_queue_settings(config) -> None:
     named_networks(config.voice_callers)
     if not isinstance(config.owner_key_file, str):
         raise ValueError("owner_key_file must be the path of a file holding the owner's key, or empty for none")
+
+
+def check_door(config) -> None:
+    check_guests(config.guests)
+    if not config.guests:
+        return
+    try:
+        address = listen_address(config.guests["listen"])
+    except ValueError as error:
+        raise ValueError(f"guests: {error}") from error
+    if address[1] and address == listen_address(config.listen):
+        raise ValueError("guests.listen must differ from listen: the guests' door needs a port of its own")
 
 
 def check_main_model(name) -> None:
