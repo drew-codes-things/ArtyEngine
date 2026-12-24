@@ -1,12 +1,20 @@
-# AMD GPUs (untested)
+# AMD GPUs
 
-**No real AMD run has been done.** The AMD path is written and tested only against fakes (fake `amd-smi`, `rocm-smi`,
-sysfs and device nodes) on machines without an AMD card. Treat it as a starting point; `tools/amd-check.sh`
-([amd-check.md](amd-check.md)) checks it on a machine that has one.
+One card has been tested: a Radeon RX 7900 XTX (gfx1100), on Linux inside Windows (through WSL), with AMD's ROCm 10.0.0
+packages, on 24 December 2026. Chat, embeddings, pictures and tuning work. Qwen3 0.6B Q8 did this, in tokens a second:
+
+| | Reading | Writing |
+|---|---|---|
+| On the card | 20,264 | 221.5 |
+| On the processor | 273 | 45.6 |
+
+Not tested: other AMD cards, a model bigger than the card, plain Linux without WSL, the Vulkan build. The rest is tested only against
+fakes (fake `amd-smi`, `rocm-smi`, sysfs and device nodes), so treat it as a starting point; `tools/amd-check.sh`
+([amd-check.md](amd-check.md)) checks it on a machine that has an AMD card.
 
 ## Runtime builds
 
-The download links of the two builds are in the [README](../README.md#amd-gpus-untested); `arty-engine runtime install
+The download links of the two builds are in the [README](../README.md#amd-gpus); `arty-engine runtime install
 --platform linux-rocm-10.0-x64 --dir <folder>` (or `linux-vulkan-x64`) unpacks one into a folder of its own and points
 its `server` link at `arty-runtime-server`, as for CUDA.
 
@@ -21,7 +29,7 @@ its `server` link at `arty-runtime-server`, as for CUDA.
   (`libhipblas.so.3`, `librocblas.so.5`): list both in `runtimes.rocm.library_path`
   (`find /srv/ai/arty-engine/rocm-10.0 -name 'libamdhip64.so.7*' -o -name 'libhipblas.so.3*' -o -name 'librocblas.so.5*'`
   shows them). The gfx targets the build carries GPU code for are listed in the
-  [README](../README.md#amd-gpus-untested).
+  [README](../README.md#amd-gpus).
 - The **Vulkan** build needs the Vulkan loader (`libvulkan.so.1`) and a Vulkan driver for the card, on Debian
   `apt install libvulkan1 mesa-vulkan-drivers` (Mesa's RADV driver for AMD).
 
@@ -54,6 +62,15 @@ so an RX 570 lands on Vulkan), or set `gpu_backend` to `rocm` or `vulkan`. A car
   "vulkan": {"runner_binary": "/srv/ai/arty-engine/runtime-vulkan/server"}
 }
 ```
+
+## Inside Windows (WSL2)
+
+There the card is `/dev/dxg`, without `/dev/kfd` or a render node. Since every WSL machine has `/dev/dxg`, `auto` takes
+ROCm only when `rocminfo` shows an AMD gfx target the ROCm build carries code for; the status, the suggestions and the
+card list then say "AMD card through WSL". `rocminfo` is asked once per start and given up after 20 seconds; without its
+answer set `gpu_backend` to `rocm`. The machine needs ROCm 7.1 or newer and `HSA_ENABLE_DXG_DETECTION=1`. What the engine
+starts keeps the machine's `LD_LIBRARY_PATH` and gets the engine's folders behind it. Integrated graphics beside a
+separate card are left out ([details](amd-check.md#inside-windows-wsl2)).
 
 ## Container devices
 

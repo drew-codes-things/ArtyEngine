@@ -1,7 +1,8 @@
+import json
 import struct
 from pathlib import Path
 
-from arty_engine import backend, gpu, hardware
+from arty_engine import backend, gpu, hardware, wsl
 from arty_engine.backend import Machine, resolve_backend
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
@@ -13,6 +14,31 @@ VULKAN_RUNTIMES = {"vulkan": {"runner_binary": "/opt/vulkan-build/server"}}
 CUDA_12_SERVER = "/opt/runtime-b12110-linux-cuda-12.8-x64/server"
 CUDA_13_SERVER = "/opt/runtime-b12110-linux-cuda-13.4-x64/server"
 DISCRETE_METRICS, INTEGRATED_METRICS = 1, 2
+ROCM_RUNTIMES = {"rocm": {"runner_binary": "/opt/rocm-build/server", "library_path": ["/opt/rocm-libs/lib"]}}
+WSL_LIBRARIES = "/usr/lib/wsl/lib:/opt/rocm-host/lib"
+BIG_CARD = {"target": "gfx1100", "name": "AMD Radeon RX 7900 XTX", "memory_kb": 25149440}
+INTEGRATED_CARD = {"target": "gfx1036", "name": "AMD Radeon(TM) Graphics", "memory_kb": 33554432, "properties": "APU"}
+ROCMINFO_HEAD = """WSL environment detected.
+=====================
+HSA System Attributes
+=====================
+Runtime Version:         1.18
+==========
+HSA Agents
+==========
+*******
+Agent 1
+*******
+  Name:                    AMD Ryzen 9 7950X 16-Core Processor
+  Uuid:                    CPU-XX
+  Marketing Name:          AMD Ryzen 9 7950X 16-Core Processor
+  Vendor Name:             CPU
+  Device Type:             CPU
+  Pool Info:
+    Pool 1
+      Segment:                 GLOBAL; FLAGS: KERNARG, FINE GRAINED
+      Size:                    65536000(0x3e80000) KB
+"""
 
 
 def nvidia_node(root: Path) -> None:
@@ -80,3 +106,69 @@ def big_desktop(tmp_path, monkeypatch, **settings) -> Engine:
     render_node(root, "renderD129", "nvidia", "0000:01:00.0")
     return engine_on(tmp_path, monkeypatch, root, cards=[(24576, 24000)], names=["Big Card"], capabilities=[(12, 0)],
                      ram=(64000, 60000), **{"runner_binary": CUDA_13_SERVER, "vram_budget_mb": 24000, **settings})
+
+
+def rocminfo_listing(*cards: dict) -> str:
+    listing = ROCMINFO_HEAD
+    for number, card in enumerate(cards, 2):
+        listing += f"""*******
+Agent {number}
+*******
+  Name:                    {card['target']}
+  Uuid:                    {card.get('uuid', 'GPU-XX')}
+  Marketing Name:          {card['name']}
+  Vendor Name:             AMD
+  Device Type:             GPU
+  Memory Properties:       {card.get('properties', '')}
+  Pool Info:
+    Pool 1
+      Segment:                 GLOBAL; FLAGS: COARSE GRAINED
+      Size:                    {card['memory_kb']}(0x0) KB
+    Pool 2
+      Segment:                 GROUP
+      Size:                    64(0x40) KB
+  ISA Info:
+    ISA 1
+      Name:                    amdgcn-amd-amdhsa--{card['target']}
+    ISA 2
+      Name:                    amdgcn-amd-amdhsa--gfx11-generic
+"""
+    return listing + "*** Done ***\n"
+
+
+def amd_smi_usage(*cards: tuple[int, int]) -> str:
+    return json.dumps([{"gpu": number, "mem_usage": {"total_vram": {"value": total, "unit": "MB"},
+                                                     "used_vram": {"value": used, "unit": "MB"}}}
+                       for number, (total, used) in enumerate(cards)])
+
+
+def tool(folder: Path, name: str, body: str) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / name).write_text(f"#!/bin/bash\n{body}\n")
+    (folder / name).chmod(0o755)
+
+
+def printing(text: str) -> str:
+    return f"cat <<'END'\n{text}\nEND"
+
+
+def wsl_root(root: Path) -> Path:
+    (root / "dev").mkdir(parents=True, exist_ok=True)
+    (root / "dev" / "dxg").write_text("")
+    return root
+
+
+def on_wsl(tmp_path, monkeypatch, *cards: dict, smi: str = "", libraries: str = WSL_LIBRARIES) -> Path:
+    root, tools = wsl_root(tmp_path / "wsl"), tmp_path / "wsl-tools"
+    if cards:
+        tool(tools, "rocminfo", printing(rocminfo_listing(*cards)))
+    tool(tools, "amd-smi", printing(smi) if smi else "exit 1")
+    tool(tools, "rocm-smi", "exit 0")
+    monkeypatch.setenv("PATH", f"{tools}:/usr/bin:/bin")
+    monkeypatch.setenv("LD_LIBRARY_PATH", libraries)
+    monkeypatch.setenv("HSA_ENABLE_DXG_DETECTION", "1")
+    for variable in wsl.CARD_CHOICE_VARIABLES:
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setattr(wsl, "ROOT", root)
+    wsl.fitted_cards.cache_clear()
+    return root

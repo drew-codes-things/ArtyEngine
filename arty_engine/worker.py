@@ -12,6 +12,7 @@ import time
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 
+from . import wsl
 from .rpc import check_address, split_address
 from .runtime import WORKER, locate_binary
 from .scrub import LIBRARY_WORD
@@ -140,6 +141,8 @@ def worker_environment(binary: str, config: WorkerConfig) -> dict:
     folders = [*config.library_path, str(Path(binary).resolve().parent)]
     if os.name == "nt":
         environment["PATH"] = os.pathsep.join([*folders, environment.get("PATH", "")])
+    elif wsl.cards():
+        environment = wsl.runtime_environment(folders, wsl.ROCM)
     else:
         environment["LD_LIBRARY_PATH"] = os.pathsep.join([*folders, *filter(None, [environment.get("LD_LIBRARY_PATH")])])
     if config.cache_dir:

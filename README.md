@@ -23,7 +23,7 @@ from Hugging Face and runs speculative decoding, behind one HTTP API.**
 - [Configuration](#configuration)
 - [The engine's HTTP API](#the-engines-http-api)
 - [Stores in the older layout](#stores-in-the-older-layout)
-- [AMD GPUs (untested)](#amd-gpus-untested)
+- [AMD GPUs](#amd-gpus)
 - [How Arty uses it](#how-arty-uses-it)
 - [Development](#development) and [License](#license)
 
@@ -106,14 +106,14 @@ is published as release `runtime-b12110`.
   request and `/done` after it, so something else (such as a training job) can use the card while the engine is idle.
 
 The engine is Python standard library only. It reads the card's free memory with `nvidia-smi` on an NVIDIA card, and
-with `amd-smi`, `rocm-smi` or the amdgpu driver's own files on an AMD card ([untested](#amd-gpus-untested)).
+with `amd-smi`, `rocm-smi` or the amdgpu driver's own files on an AMD card ([one card tested](#amd-gpus)).
 
 ---
 
 ## Requirements
 
 - **Linux with an NVIDIA GPU**, with `nvidia-smi` on the `PATH`. Built and tested on an RTX 3060 (12 GB) in a Debian 13
-  container. AMD cards have a code path that has never run on a real AMD card; see [AMD GPUs (untested)](#amd-gpus-untested).
+  container. One AMD card has been tested so far; see [AMD GPUs](#amd-gpus).
 - **Python 3.10 or newer.** No packages to install. The tests need `pytest`; packaging Windows runtime builds needs
   `lief` (`pip install 'arty-engine[packaging]'`).
 - **The model runtime**, a prebuilt release for your GPU (see [Install](#install)). If the CUDA runtime libraries it
@@ -203,10 +203,10 @@ What each command does, its refusals, and `tools/unused_blobs.py` are in [docs/s
 
 ---
 
-## AMD GPUs (untested)
+## AMD GPUs
 
-**No real AMD run has been done.** The AMD path is written and tested only against fakes on machines without an AMD
-card. Treat it as a starting point; `tools/amd-check.sh` ([docs/amd-check.md](docs/amd-check.md)) checks it on a
+**One AMD card has been tested**: a Radeon RX 7900 XTX through WSL, with the ROCm build. Everything else is tested only
+against fakes, so treat it as a starting point; `tools/amd-check.sh` ([docs/amd-check.md](docs/amd-check.md)) checks it on a
 machine that has one. The setup, supported cards and container devices are in [docs/amd.md](docs/amd.md).
 
 **Which runtime build.** The ROCm and Vulkan builds of the same runtime release as the CUDA one (`runtime-b12110`),

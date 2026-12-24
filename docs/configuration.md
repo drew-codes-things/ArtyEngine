@@ -117,7 +117,8 @@ ships no such file.
 `auto` picks `cuda` when `/dev/nvidia0` is there (`nvidia-smi` alone, without the device, does not count); otherwise
 `rocm` when `/dev/kfd` and a render node of the amdgpu driver are there, `runtimes` lists `rocm` and the card's gfx
 target (read from `/sys/class/kfd/kfd/topology/nodes/*/properties`) is one the ROCm build carries code for (the list
-in [AMD GPUs](../README.md#amd-gpus-untested)); otherwise `vulkan` when a render node (amdgpu first) is there and `runtimes` lists `vulkan`;
+in [AMD GPUs](../README.md#amd-gpus)); otherwise `rocm` when `/dev/dxg` is there without `/dev/kfd` and `rocminfo`
+shows an AMD card with such a target ([WSL2](amd.md#inside-windows-wsl2)); otherwise `vulkan` when a render node (amdgpu first) is there and `runtimes` lists `vulkan`;
 otherwise `cpu`. The engine logs its choice, the reason and the card's free memory once at start. A config without
 `gpu_backend` or `runtimes` works as before: on an NVIDIA machine it resolves to `cuda` with the top-level
 `runner_binary` and `library_path`. A request with `num_gpu: 0` runs on the CPU with `-ngl 0 --device none` and the

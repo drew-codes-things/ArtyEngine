@@ -2,6 +2,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import wsl
 from .config import AUTO_BACKEND, Config
 from .gpu import AMD_DRIVER, driver_name, nvidia_compute_capabilities
 
@@ -91,6 +92,9 @@ class Machine:
     def has_amd_compute(self) -> bool:
         return (self.root / AMD_COMPUTE_DEVICE).exists()
 
+    def wsl_cards(self) -> list[wsl.WslCard]:
+        return wsl.cards(self.root)
+
     def render_nodes(self) -> list[str]:
         try:
             return sorted(node.name for node in (self.root / RENDER_NODES).glob("renderD*"))
@@ -135,10 +139,27 @@ def choose_backend(config: Config, machine: Machine) -> tuple[str, str]:
             return ROCM, (f"auto: /{AMD_COMPUTE_DEVICE} and amdgpu render node {amd_nodes[0]} found, card {built_for[0]} "
                           f"is a ROCm build target, ROCm runtime configured")
         rocm_note = f"; not ROCm: the card's target ({', '.join(targets) or 'not readable'}) is not one the ROCm build carries"
+    wsl_cards = machine.wsl_cards()
+    if wsl_cards:
+        name, reason = wsl_choice(config, wsl_cards)
+        if name == ROCM:
+            return name, reason
+        rocm_note = f"; {reason}"
     nodes = amd_nodes or machine.render_nodes()
     if nodes and VULKAN in config.runtimes:
         return VULKAN, f"auto: render node {nodes[0]} found, Vulkan runtime configured{rocm_note}"
     return CPU, f"auto: {no_gpu_reason(config, amd_nodes, nodes)}{rocm_note}"
+
+
+def wsl_choice(config: Config, cards: list[wsl.WslCard]) -> tuple[str, str]:
+    built_for = next((card for card in cards if card.target in ROCM_BUILD_TARGETS), None)
+    if built_for is None:
+        targets = ", ".join(card.target for card in cards)
+        return CPU, f"not ROCm: the {wsl.LABEL} is {targets}, which is not one the ROCm build carries"
+    found = f"{wsl.LABEL} found: /{wsl.DXG_DEVICE}, and rocminfo shows {built_for.name}, {built_for.target}, a ROCm build target"
+    if ROCM not in config.runtimes:
+        return CPU, f"{found}, but no runtimes.rocm in the config"
+    return ROCM, f"auto: {found}, ROCm runtime configured"
 
 
 def no_gpu_reason(config: Config, amd_nodes: list[str], nodes: list[str]) -> str:

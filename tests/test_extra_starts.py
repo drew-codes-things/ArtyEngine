@@ -175,6 +175,18 @@ def test_a_model_that_goes_back_names_the_real_folder(tmp_path, monkeypatch):
     stand_in.pool.shutdown()
 
 
+def test_a_runtime_on_a_card_reached_through_wsl_keeps_its_libraries_and_nothing_private(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.wsl, "reaches_the_card", lambda _backend: True)
+    monkeypatch.setattr(runner.wsl, "card_choice", dict)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib/wsl/lib")
+    monkeypatch.setenv("HF_TOKEN", "made-up")
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    stand_in.load()
+    given = stand_in.start["environment"]
+    assert given["LD_LIBRARY_PATH"].split(":")[0] == "/usr/lib/wsl/lib" and "made-up" not in given.values()
+    stand_in.pool.shutdown()
+
+
 def test_the_words_of_a_runtime_that_does_not_answer_are_made_neutral(tmp_path, monkeypatch):
     stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
 
