@@ -12,7 +12,7 @@ import pytest
 from arty_engine import guests, server, turns
 from arty_engine.config import Config
 from arty_engine.guestdoor import GuestDoor
-from arty_engine.guestrequest import MOST_REPEATS, MOST_REPEATS_IN_ALL, MOST_SCHEMA_PARTS, Unwelcome, clean_request
+from arty_engine.guestrequest import Unwelcome, clean_request, shown_answer
 from arty_engine.guests import MOST_CONNECTIONS, OTHER_WORDS, PLAIN_WORDS, SPARE_CONNECTIONS, GuestServer, GuestWriter
 from engine_harness import RunningEngine, http_json
 from stand_in_model import StandInModel
@@ -108,16 +108,15 @@ def test_the_owner_goes_first_whatever_the_guest_claims(opened):
     assert_nothing_is_left(door.engine)
 
 
-def test_a_streamed_answer_with_tool_calls_is_whole_too(opened):
+def test_a_streamed_answer_is_whole_too(opened):
     door = opened()
-    door.model.hold("calling", 16)
-    waiting = door.later(stream=True, tools=[WEATHER], messages=[{"role": "user", "content": "calling"}], stream_options={"include_usage": True})
-    door.model.written_at("calling")
+    door.model.hold("story", 9)
+    waiting = door.later(stream=True, stream_options={"include_usage": True})
+    door.model.written_at("story")
     owner(door.engine).done()
     status, text, _ = waiting.answer
     events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
-    calls = [call["function"] for event in events for choice in event["choices"] for call in choice["delta"].get("tool_calls", [])]
-    assert status == 200 and [json.loads(call["arguments"]) for call in calls] == [{"city": "Leeds"}, {"city": "York is it"}]
+    assert status == 200 and "".join(choice["delta"].get("content") or "" for event in events for choice in event["choices"]) == STORY
     assert "timings" not in text and "fingerprint" not in text and events[-1]["usage"]["completion_tokens"]
 
 
@@ -171,8 +170,10 @@ def test_only_the_named_models_are_listed_and_answer(opened):
                                    {"messages": [{"role": "user", "content": [{"type": "input_audio", "input_audio": {}}]}]},
                                    {"messages": [{"role": "user", "content": {"text": "x"}}]}, {"messages": [{"role": "root", "content": "x"}]},
                                    {"response_format": {"type": "grammar"}},
-                                   {"tools": [{"type": "function", "function": {"name": "a", "parameters": {"$ref": "http://127.0.0.1/"}}}]},
-                                   {"response_format": {"type": "json_schema", "json_schema": {"schema": {"maxItems": MOST_REPEATS + 1}}}}])
+                                   {"response_format": {"type": "json_schema", "json_schema": {"schema": {}}}}, {"tools": [WEATHER]}, {"tools": []},
+                                   {"tool_choice": "auto"}, {"parallel_tool_calls": True}, {"functions": [WEATHER["function"]]},
+                                   {"messages": [{"role": "tool", "content": "x", "tool_call_id": "1"}]},
+                                   {"messages": [{"role": "assistant", "content": "", "tool_calls": []}]}])
 def test_fields_of_the_runtime_and_broken_ones_are_refused(opened, extra):
     door = opened()
     status, text, _ = door.chat(**extra)
@@ -184,71 +185,12 @@ def test_a_request_is_rebuilt_from_what_is_known():
              "tools": None, "messages": [{"role": "user", "content": [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}], "cache": 1}]}
     assert clean_request(asked, 50) == {"model": "m", "temperature": 0.5, "max_tokens": 9, "messages": [{"role": "user", "content": "a\nb"}]}
     assert clean_request({"messages": HELLO, "max_tokens": 500}, 50)["max_tokens"] == 50
-    deep = {}
-    for _ in range(30):
-        deep = {"items": deep}
-    with pytest.raises(Unwelcome, match="deeply"):
-        clean_request({"messages": HELLO, "response_format": {"type": "json_schema", "json_schema": {"schema": deep}}}, 50)
+    assert clean_request({"messages": HELLO, "response_format": {"type": "json_object", "schema": {"pattern": "^(a+)+$"}}}, 50)["response_format"] == {"type": "json_object"}
 
 
-SLOW_EXPRESSION = {"type": "string", "pattern": "^(a+)+$"}
-TEXT_FIELD = {"type": "string"}
-FEW = {"type": "array", "items": TEXT_FIELD, "maxItems": MOST_REPEATS}
-
-
-def with_schema(where: str, schema: dict) -> dict:
-    if where == "tool":
-        return {"messages": HELLO, "tools": [{"type": "function", "function": {"name": "a", "parameters": schema}}]}
-    return {"messages": HELLO, "response_format": {"type": "json_schema", "json_schema": {"schema": schema}}}
-
-
-@pytest.mark.parametrize("where", ["tool", "format"])
-@pytest.mark.parametrize("schema", [
-    SLOW_EXPRESSION, {"properties": {"a": SLOW_EXPRESSION}}, {"properties": {"pattern": SLOW_EXPRESSION}}, {"items": SLOW_EXPRESSION},
-    {"items": [SLOW_EXPRESSION]}, {"prefixItems": [SLOW_EXPRESSION]}, {"additionalProperties": SLOW_EXPRESSION}, {"not": SLOW_EXPRESSION},
-    *({name: [TEXT_FIELD, {"items": SLOW_EXPRESSION}]} for name in ("anyOf", "oneOf", "allOf")), {"if": {"then": SLOW_EXPRESSION}},
-    {"$defs": {"a": SLOW_EXPRESSION}}, {"definitions": {"pattern": SLOW_EXPRESSION}}, {"dependentSchemas": {"a": SLOW_EXPRESSION}},
-    {"patternProperties": {"^(a+)+$": TEXT_FIELD}}, {"propertyNames": SLOW_EXPRESSION}, {"never-heard-of": {"a": SLOW_EXPRESSION}},
-    {"default": SLOW_EXPRESSION, "properties": {"a": {"$ref": "#/default"}}}, {"$defs": {"a": {"enum": [SLOW_EXPRESSION]}}, "$ref": "#/$defs/a/enum/0"}])
-def test_a_guest_gives_no_regular_expression_anywhere(where, schema):
-    with pytest.raises(Unwelcome, match="regular expression|its own definitions"):
-        clean_request(with_schema(where, schema), 50)
-
-
-@pytest.mark.parametrize("where", ["tool", "format"])
-@pytest.mark.parametrize("schema", [
-    {"properties": {"pattern": TEXT_FIELD, "$ref": TEXT_FIELD, "patternProperties": {"type": "integer"}}, "required": ["pattern"]},
-    {"$defs": {"pattern": TEXT_FIELD}, "properties": {"a": {"$ref": "#/$defs/pattern"}, "b": {"$ref": "#/$defs/pattern"}}},
-    {"properties": {"a": {"enum": ["pattern", {"pattern": "x"}], "default": {"pattern": "x"}, "description": "a pattern"}}},
-    {"properties": {f"field{number}": {**TEXT_FIELD, "description": "x", "maxLength": 50} for number in range(100)}}, {}])
-def test_a_plain_schema_is_taken_as_it_is(where, schema):
-    clean = clean_request(with_schema(where, schema), 50)
-    assert (clean["tools"][0]["function"]["parameters"] if where == "tool" else clean["response_format"]["json_schema"]["schema"]) == schema
-
-
-def doubling(levels: int) -> dict:
-    named = {f"a{level}": {"anyOf": [{"$ref": f"#/$defs/a{level + 1}"}] * 2} for level in range(levels)}
-    return {"$defs": {**named, f"a{levels}": TEXT_FIELD}, "$ref": "#/$defs/a0"}
-
-
-@pytest.mark.parametrize("where", ["tool", "format"])
-@pytest.mark.parametrize("schema", [
-    {"$defs": {"a": {"items": {"$ref": "#/$defs/a"}}}, "$ref": "#/$defs/a"}, {"items": {"$ref": "#"}}, {"$dynamicRef": "#a"}, doubling(11),
-    {"enum": list(range(MOST_SCHEMA_PARTS))}, {"enum": ["x"] * MOST_SCHEMA_PARTS}, {"anyOf": [TEXT_FIELD] * MOST_SCHEMA_PARTS}, {"properties": []},
-    {"properties": {str(number): FEW for number in range(MOST_REPEATS_IN_ALL // MOST_REPEATS + 1)}},
-    {"minimum": 10 ** 400}, {"maximum": float("inf")}, {"enum": [float("nan")]}, {"maxLength": 10 ** 400}, {"minLength": -1}])
-def test_a_schema_that_costs_too_much_is_refused(where, schema):
-    began = time.monotonic()
-    with pytest.raises(Unwelcome):
-        clean_request(with_schema(where, schema), 50)
-    assert time.monotonic() - began < 1
-
-
-def test_the_schemas_of_all_tools_are_counted_together():
-    tool = with_schema("tool", {"anyOf": [TEXT_FIELD] * (MOST_SCHEMA_PARTS - 10)})["tools"][0]
-    assert clean_request({"messages": HELLO, "tools": [tool] * 4}, 50)
-    with pytest.raises(Unwelcome, match="too many parts"):
-        clean_request({"messages": HELLO, "tools": [tool] * 5}, 50)
+def test_a_call_the_model_writes_by_itself_is_not_passed_on():
+    answer = {"choices": [{"message": {"role": "assistant", "content": "x", "tool_calls": [{"id": "1"}]}, "finish_reason": "stop"}]}
+    assert shown_answer(answer, "m")["choices"][0]["message"] == {"role": "assistant", "content": "x"}
 
 
 @pytest.mark.parametrize("value", [10 ** 400, -10 ** 400, float("inf"), float("nan"), True, "1"])
@@ -298,6 +240,7 @@ def test_one_address_cannot_take_every_place_at_the_door(opened):
     held = [knocking(door) for _ in range(2 + SPARE_CONNECTIONS)]
     until(lambda: door.server.connected.total() == len(held), "the connections never got in")
     refused = knocking(door)
+    refused.settimeout(guests.HEADER_SECONDS / 3)
     assert refused.recv(1) == b""
     assert door.server.takes_a_place("192.0.2.7")
     for connection in [*held, refused]:
