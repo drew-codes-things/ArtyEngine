@@ -10,6 +10,11 @@ def run(answer, start=50, end=60):
     return {"answer": answer, "seconds": 5, "temperature_c": {"start": start, "end": end}}
 
 
+def saved(seconds, tokens=2000, **counted):
+    return {"problem": "", "read_seconds": 4.5, "restore_seconds": 0.5, "first_word_seconds": {"read": 4.9, "memory": 0.1, "disk": seconds},
+            "tokens": tokens, "prompt_tokens": {"read": 2010, "memory": 2010, "disk": 2010, **counted}}
+
+
 def with_runs(kind, answers, **about):
     return {**record(kind, None, **about), "runs": [run(answer, 50 + number, 60 + number) for number, answer in enumerate(answers)]}
 
@@ -19,8 +24,29 @@ def record(kind, answer, **about):
             "session": "2026-12-24 22:00:00 aa", "conditions": {"context": 4096, "model file": ["big.gguf", 10, 20], "runtime build": "b1"}}
 
 
-def speed(prompt, reply):
-    return {"prompt_tokens_per_second": prompt, "generate_tokens_per_second": reply}
+def speed(prompt, reply, read=5000, written=400):
+    return {"prompt_tokens_per_second": prompt, "generate_tokens_per_second": reply, "prompt_tokens_read": read, "story_tokens": written,
+            "first_token_long_cold_seconds": 1}
+
+
+@pytest.mark.parametrize("read, written, said", [
+    (5000, 1, "the shortest story had 1 tokens and the comparison needs 250"), (5000, 249, "249 tokens"), (999, 400, "the prompt that was read had 999 tokens"),
+    (5000, "unavailable", "did not say how many tokens the shortest story had"), ("unavailable", 400, "how many tokens the prompt that was read had")])
+@pytest.mark.parametrize("kind", ["experts", "sizes"])
+def test_a_speed_over_too_few_tokens_is_a_broken_answer(kind, read, written, said):
+    def step(measured):
+        answer = measured if kind == "experts" else {"speed": measured, "chat": {}, "code": {}}
+        return record(kind, answer, settings={"x": 1}, compared_with="off")
+    records = {"off": record("experts", speed(1000, 10.0), settings={}, compared_with="off")}
+    with pytest.raises(report.BrokenAnswer, match=said):
+        report.judged(step(speed(1000, 100_000.0, read, written)), records)
+    report.judged(step(speed(1000, 100_000.0, 1000, 250)), records)
+
+
+def test_a_size_without_a_first_word_is_a_broken_answer():
+    answer = {"speed": {**speed(1000, 20.0), "first_token_long_cold_seconds": "unavailable"}, "chat": {}, "code": {}}
+    with pytest.raises(report.BrokenAnswer, match="the first word was not timed"):
+        report.judged(record("sizes", answer), {})
 
 
 @pytest.mark.parametrize("reply, passes", [(10.0, False), (10.4, False), (10.8, True)])
@@ -56,13 +82,29 @@ def test_the_table_names_the_runs_and_the_temperatures():
 
 @pytest.mark.parametrize("disks, passes", [((2.0, 2.0, 2.0), True), ((2.0, 0.5, 4.4), False)])
 def test_a_saved_prompt_has_to_beat_the_spread(disks, passes):
-    answers = [{"problem": "", "read_seconds": 4.5, "restore_seconds": 0.5, "first_word_seconds": {"read": 4.9, "memory": 0.1, "disk": disk}}
-               for disk in disks]
-    assert report.judged(with_runs("prompt", answers), {})["passes"] is passes
+    assert report.judged(with_runs("prompt", [saved(disk) for disk in disks]), {})["passes"] is passes
 
 
-def guess(gain, helps=True):
-    return {"interrupted": "", "types": {"ngram-mod": {"helps": helps, "why": "measured", "kinds": {"code edit": {"gain": gain}}, "rests_while_thinking": False}}}
+@pytest.mark.parametrize("answer, said", [
+    (saved(2.0, disk=5), "the disk prompt had 5 tokens and the comparison needs 2000"), (saved(2.0, read=1999), "the read prompt had 1999 tokens"),
+    (saved(2.0, memory="unavailable"), "how many tokens the memory prompt had"), (saved(2.0, tokens=999), "the saved prompt had 999 tokens")])
+def test_a_first_word_after_another_or_a_short_prompt_is_a_broken_answer(answer, said):
+    with pytest.raises(report.BrokenAnswer, match=said):
+        report.judged(record("prompt", answer), {})
+
+
+def guess(gain, helps=True, written=160, differs=()):
+    return {"interrupted": "", "types": {"ngram-mod": {"helps": helps, "why": "measured", "kinds": {"code edit": {"gain": gain}}, "rests_while_thinking": False,
+                                                       "fewest_tokens": {"code edit": written}, "differs": list(differs)}}}
+
+
+@pytest.mark.parametrize("written, said", [(1, "the shortest code edit with ngram-mod had 1 tokens and the comparison needs 34"), (33, "33 tokens"),
+                                           (None, "how many tokens the shortest code edit with ngram-mod had")])
+def test_a_guess_over_too_few_tokens_is_a_broken_answer(written, said):
+    with pytest.raises(report.BrokenAnswer, match=said):
+        report.judged(record("guess", guess(9.0, written=written)), {})
+    assert report.judged(record("guess", guess(0.3, written=34)), {})["passes"] is True
+    assert report.judged(record("guess", guess(9.0, False, written, ["code edit"])), {})["passes"] is False
 
 
 @pytest.mark.parametrize("answers, passes", [
@@ -132,8 +174,7 @@ def test_the_table_shows_sessions_and_unlike_sizes_apart():
 
 @pytest.mark.parametrize("disk, passes", [(2.0, True), (4.2, False)])
 def test_a_saved_prompt_counts_its_restore(disk, passes):
-    answer = {"problem": "", "read_seconds": 4.5, "restore_seconds": 0.5, "first_word_seconds": {"read": 4.9, "memory": 0.1, "disk": disk}}
-    found = report.judged(record("prompt", answer), {})
+    found = report.judged(record("prompt", saved(disk)), {})
     assert found["passes"] is passes and "0.5 s, reading 4.5 s" in found["why"]
 
 
@@ -174,7 +215,8 @@ def test_a_prompt_step_with_nothing_to_compare_is_a_broken_answer():
 
 def test_a_guess_that_should_rest_while_thinking_says_so():
     kinds = {"code edit": {"gain": 0.3}, "thinking": {"gain": -0.2}}
-    answer = {"interrupted": "", "types": {"draft-mtp": {"helps": True, "why": "used", "kinds": kinds, "rests_while_thinking": True},
+    answer = {"interrupted": "", "types": {"draft-mtp": {"helps": True, "why": "used", "kinds": kinds, "rests_while_thinking": True,
+                                                         "fewest_tokens": dict.fromkeys(kinds, 160), "differs": []},
                                            "ngram-mod": {"helps": False, "why": "not used: the runtime failed with it"}}}
     found = report.judged(record("guess", answer), {})
     assert found["setting"] == {"speculative": {MODEL: {"spec_type": "draft-mtp"}}} and "rest in chats that think" in found["note"]

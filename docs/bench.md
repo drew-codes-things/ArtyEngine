@@ -71,7 +71,21 @@ of the first word from disk. Reading and restoring take turns (`order`), each af
 text, so that nothing of it was read before. `--prompt-tools 40` adds that many made-up tools, marked as fixed
 ([api.md](api.md#marking-the-fixed-prompt)). `problem` says why there is nothing to compare.
 
-All measurements that need the card can run in one planned session: [bench-session.md](bench-session.md).
+All measurements that need the card can run in one planned session: [bench-session.md](bench-session.md). Its report compares these
+numbers, and only when they are valid. Otherwise the step failed, with the reason in the table:
+
+| Number | Valid when |
+|---|---|
+| Writing speed (`experts`, `sizes`) | The shortest story (`story_tokens`) has at least 250 tokens. The comparison is about a reply of 250, and a story that ends after one token gives any speed |
+| Reading speed (`experts`, `sizes`) | At least 1000 tokens were read (`prompt_tokens_read`, without what the server had read before), since the comparison is about a prompt of 1000 |
+| First word (`sizes`) | A word or a tool call came, and at most a tenth of the prompt had been read before |
+| First word read afresh, from memory and from disk, and the restore (`prompt`) | Every answer had a first word, the saved prompt has at least 1000 tokens, each prompt had at least as many as the saved one, reading was afresh and the state was restored |
+| Gain of guessing ahead (`guess`, `pair`) | The shortest answer of each kind (`fewest_tokens`), with and without guessing, has at least 34 tokens. With fewer, one token more or less is over the 3% of loss that is accepted. Asking for 160 as the least would be wrong: a rewritten paragraph is shorter. A type that changed the answers is turned down for that |
+| Seconds of a tuning (`experts`) | The runtime wrote all 64 tokens and read at least 600, five for each of the 120 sentences; a try with fewer failed and cannot win |
+| Longest useful prompt (`context`) | All 18 questions were answered, the server did not cut the text, and both first words came after a text it had not read before |
+| Chat and code (`sizes`) | No request failed |
+
+The card memory is shown and compared with nothing.
 
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It
