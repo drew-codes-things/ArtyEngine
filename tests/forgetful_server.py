@@ -33,6 +33,7 @@ class ForgetfulServer:
         self.waits = waits
         self.breaks_at_tokens = None
         self.counts_tokens = True
+        self.characters_per_token = CHARACTERS_PER_TOKEN
         self.calls_a_tool = False
         self.trickles = False
         self.cuts_at_tokens = None
@@ -77,7 +78,7 @@ class ForgetfulServer:
             def _answer(self, body):
                 conversation = "\n".join(message["content"] for message in body["messages"])
                 text, _, question = conversation.rpartition("\n")
-                tokens = (len(conversation) + len(json.dumps(body.get("tools", "")))) // CHARACTERS_PER_TOKEN
+                tokens = (len(conversation) + len(json.dumps(body.get("tools", "")))) // server.characters_per_token
                 if server.breaks_at_tokens and tokens >= server.breaks_at_tokens:
                     self._start(500)
                     return

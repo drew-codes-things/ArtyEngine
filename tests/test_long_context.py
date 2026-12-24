@@ -43,6 +43,23 @@ def test_the_text_has_the_asked_size_and_the_facts_lie_at_their_depths(length):
         assert place / len(sentences) == pytest.approx(question.depths[-1], abs=0.1)
 
 
+def test_the_two_facts_of_a_pair_lie_far_apart_and_in_both_orders():
+    sentences, questions = long_context.made_up_text(1, 16000, long_context.TEXT)
+    places = []
+    for question in (question for question in questions if question.kind == long_context.TWO_FACTS):
+        key = next(index for index, sentence in enumerate(sentences) if question.answer in sentence)
+        person = sentences[key].split(" carries ")[0]
+        guard = next(index for index, sentence in enumerate(sentences) if sentence.endswith(f" is {person}."))
+        places.append((guard / len(sentences), key / len(sentences)))
+    assert places == [pytest.approx((0.15, 0.85), abs=0.02), pytest.approx((0.6, 0.35), abs=0.02)]
+
+
+def test_the_chat_hides_other_facts_than_the_text():
+    cases = long_context.cases_of(1, 1000, "You are Arty.")
+    asked = {setting: {case.question.text for case in cases if case.setting == setting} for setting in (long_context.TEXT, long_context.TOOL_CHAT)}
+    assert asked[long_context.TEXT] != asked[long_context.TOOL_CHAT]
+
+
 @pytest.mark.parametrize("kind, expected, answer, right", [
     ("one fact", "4827", "4827", True),
     ("one fact", "4827", "It keeps 4,827 crates.", True),

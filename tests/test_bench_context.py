@@ -105,6 +105,13 @@ def test_the_reading_speed_leaves_out_what_the_server_had_read_before(server):
     assert again["first_word_seconds"] == again["reading_tokens_per_second"] == "unavailable"
 
 
+def test_a_small_cached_start_is_left_out_of_the_reading_speed(server):
+    server.share_of_chats_read_before = 0.05
+    row_of_length = measured(server, [1000])["lengths"][0]
+    assert row_of_length["reading_tokens_per_second"] == 1000.0
+    assert row_of_length["first_word_seconds"] != "unavailable"
+
+
 def test_a_text_read_before_names_no_length_and_asks_for_another_seed(server):
     measured(server, [1000])
     useful = measured(server, [1000])["longest_useful_prompt"]
@@ -171,6 +178,20 @@ def test_a_length_that_does_not_fit_in_the_context_is_not_asked(server):
     reason = result["longest_useful_prompt"]["reason"]
     assert "length 4000: does not fit with the tools in a context of 3000 tokens" in reason
     assert "so it was not asked, a larger --num-ctx is needed" in reason
+
+
+def test_the_answer_and_the_tools_have_to_fit_as_well(server):
+    chats = [case.messages for case in long_context.cases_of(1, 1000, "You are Arty.") if case.setting == long_context.TOOL_CHAT]
+    longest_chat = max(sum(len(message["content"]) for message in messages) for messages in chats)
+    needed = -(-(longest_chat + len(json.dumps(TOOLS))) // 4) + 256
+    assert lengths_run(measured(server, [1000], context=needed)) == [1000]
+    assert lengths_run(measured(server, [1000], context=needed - 1)) == []
+
+
+def test_the_tokens_the_server_counted_decide_whether_the_next_length_fits(server):
+    assert lengths_run(measured(server, [1000, 2000], context=3500)) == [1000, 2000]
+    server.characters_per_token = 2
+    assert lengths_run(measured(server, [1000, 2000], context=3500, seed=2)) == [1000]
 
 
 @pytest.mark.parametrize("counts_tokens", [True, False])
