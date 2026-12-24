@@ -2,6 +2,7 @@ import json
 import logging
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tarfile
@@ -18,7 +19,7 @@ from arty_engine.config import Config
 from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
 from arty_engine.extracheck import check
 from arty_engine.extrafacts import CardFacts
-from arty_engine.extras import ExtraError, ExtraRuntimes
+from arty_engine.extras import CHOICES_FILE, ExtraError, ExtraRuntimes
 from arty_engine.gpu import GpuMemory
 from arty_engine.processgroup import ProcessGroup
 from arty_engine.runner import FOREVER, RunnerPool
@@ -54,6 +55,16 @@ def place_program(folder: Path, runtime_id: str) -> Path:
         (folder / name).write_text("#!/bin/sh\n")
         (folder / name).chmod(0o755)
     return folder / (launch.script or launch.binary)
+
+
+def send_once(listening, status_line: str) -> None:
+    client, _ = listening.accept()
+    with client:
+        client.recv(65536)
+        client.sendall(f"{status_line}\r\nContent-Length: 0\r\n\r\n".encode())
+        client.shutdown(socket.SHUT_WR)
+        while client.recv(65536):
+            pass
 
 
 def extras_with(tmp_path, runtime_id: str, **changes) -> ExtraRuntimes:
@@ -159,6 +170,28 @@ def test_a_runtime_gets_only_the_variables_it_needs(tmp_path, monkeypatch):
     given = stand_in.start["environment"]
     assert kept.items() <= given.items() and given["PATH"] == os.environ["PATH"] and "LD_LIBRARY_PATH" in given
     assert "made-up" not in given.values()
+    stand_in.pool.shutdown()
+
+
+@pytest.mark.parametrize("answer, message", [
+    ("HTTP/1.1 500 {key}", "HTTP Error 500"), ("nonsense {key}", "nonsense"),
+])
+def test_a_key_repeated_in_the_status_line_is_hidden(tmp_path, monkeypatch, caplog, answer, message):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    keys, ask_runner = [], runner.ask_runner
+
+    def repeat_the_key(asked, path, body, timeout):
+        if timeout == runner.HEALTH_TIMEOUT_SECONDS or not asked.api_key:
+            return ask_runner(asked, path, body, timeout)
+        keys.append(asked.api_key)
+        with socket.create_server(("127.0.0.1", 0)) as listening:
+            threading.Thread(target=send_once, args=(listening, answer.format(key=asked.api_key)), daemon=True).start()
+            return ask_runner(replace(asked, port=listening.getsockname()[1]), path, body, timeout)
+    monkeypatch.setattr(runner, "ask_runner", repeat_the_key)
+    with caplog.at_level(logging.DEBUG):
+        assert stand_in.load().plan.runtime_name == "default"
+    assert message in stand_in.why_it_went_back and HIDDEN in stand_in.why_it_went_back
+    assert keys[0] not in caplog.text + (tmp_path / "state" / CHOICES_FILE).read_text()
     stand_in.pool.shutdown()
 
 
