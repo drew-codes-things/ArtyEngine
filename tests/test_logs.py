@@ -173,6 +173,20 @@ def test_the_last_lines_of_a_runtime_that_stopped_hold_no_later_line_of_a_prompt
     assert last_lines(path, 4) == f"(hidden) | (hidden) | {TAGGED} | gone"
 
 
+@pytest.mark.parametrize("private,shown", [(f"x-api-key: {SHORT}", "(hidden)"), (f"sent Cookie: a={SHORT}", "sent (hidden)"),
+                                           (f"-----BEGIN PRIVATE KEY----- {SHORT}", "(hidden)")])
+def test_the_last_lines_of_a_runtime_that_stopped_hold_no_header_or_private_key(tmp_path, private, shown):
+    path = tmp_path / "a.log"
+    path.write_text(f"{private}\n{TAGGED}\ngone")
+    assert last_lines(path) == f"{shown} | {TAGGED} | gone"
+
+
+@pytest.mark.parametrize("quoted", ["print_info: ", "load: ", "runtime_model_loader: "])
+def test_a_prompt_that_quotes_the_loader_in_its_first_line_hides_its_later_lines(quoted):
+    first = f"prompt: dear {quoted}diary"
+    assert LaterPromptLines().hide([first, "more diary", TAGGED]) == [first, "(hidden)", TAGGED]
+
+
 LINE_BREAKERS = ["\r", "\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
 OTHER_CONTROLS = ["\x00", "\x08", "\t", "\x1b", "\x1f", "\x7f", "\x9b"]
 FORGED = "2026-12-23 06:55:23,123 WARNING arty-engine.runner a forged line"

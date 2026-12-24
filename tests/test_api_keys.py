@@ -404,12 +404,14 @@ OTHER = "made-up-other-key"
 SHORT_HOLDS = [("/tokenize", {"content": "hi", "keep_alive": 0}), ("/apply-template", {"messages": MESSAGES, "keep_alive": 0}),
                ("/api/chat", {"messages": MESSAGES, "_debug_render_only": True, "keep_alive": 0}),
                ("/api/chat", {"messages": MESSAGES, "stream": False, "keep_alive": 0}), ("/api/generate", {"keep_alive": "1ms"}),
+               ("/api/generate", {"prompt": "hi", "raw": True, "stream": False, "keep_alive": 0}),
                ("/tokenize", {"content": "hi", "keep_alive": 0, "options": {"num_ctx": 2048}})]
 
 
 @pytest.fixture
 def shared(tmp_path):
-    replies = {**REPLIES, "/tokenize": {"json": {"tokens": [1]}}, "/apply-template": {"json": {"prompt": "hi"}}}
+    replies = {**REPLIES, "/tokenize": {"json": {"tokens": [1]}}, "/apply-template": {"json": {"prompt": "hi"}},
+               "/completion": {"json": {"content": "hi", "stop": True}}}
     engine = RunningEngine(tmp_path, replies, api_keys={**KEYS, "other": {"hash": hash_of(OTHER)}})
     yield engine
     engine.close()
@@ -425,6 +427,13 @@ def seconds_held(engine) -> list[float]:
 def test_a_key_without_manage_never_shortens_the_hold_of_another(shared, path, body, holder):
     ask(shared, "/api/generate", holder, {"model": CHAT, "keep_alive": "1h"})
     assert ask(shared, path, PLAIN, {"model": CHAT, **body})[0] == 200
+    assert seconds_held(shared) == [3600]
+
+
+@pytest.mark.parametrize("path,body", [("/api/embed", {"input": "hi"}), ("/api/embeddings", {"prompt": "hi"})])
+def test_an_embedding_of_a_key_without_manage_never_shortens_the_hold_of_another(shared, path, body):
+    ask(shared, "/api/embed", OTHER, {"model": EMBEDDER, "input": "hi", "keep_alive": "1h"})
+    assert ask(shared, path, PLAIN, {"model": EMBEDDER, **body, "keep_alive": 0})[0] == 200
     assert seconds_held(shared) == [3600]
 
 
@@ -466,6 +475,18 @@ def test_a_managing_key_ends_an_earlier_hold_also_when_another_request_starts_af
     for keep_alive in asked.values():
         pool.release(runner, keep_alive)
     assert runner.expires_at is not None and seconds_held(shared) == [held]
+
+
+def test_an_earlier_hold_is_not_counted_again_from_a_later_request(shared):
+    pool, model = shared.engine.pool, shared.engine.store.get(CHAT)
+    ends = []
+    for name, keep_alive in (("other", 3600), ("plain", 0), ("plain", 0)):
+        runner, _ = pool.acquire(model, None)
+        pool.note_keep_alive(runner, keep_alive, name)
+        time.sleep(0.2)
+        pool.release(runner, keep_alive)
+        ends.append(runner.expires_at)
+    assert ends == [pytest.approx(ends[0], abs=0.01, rel=1e-12)] * 3
 
 
 def test_a_hold_without_an_end_stays_without_one(shared):
