@@ -3,6 +3,7 @@ import os
 import socket
 import threading
 from contextlib import suppress
+from http.client import HTTPResponse
 
 import pytest
 
@@ -292,6 +293,22 @@ def ask_for_a_tuning(client, model=OTHER):
                    + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
 
 
+def whole_answer(client) -> bytes:
+    answer = HTTPResponse(client)
+    answer.begin()
+    return answer.read()
+
+
+def test_an_answer_whose_body_comes_after_its_headers_is_read_to_the_end():
+    ours, theirs = socket.socketpair()
+    with ours, theirs:
+        theirs.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+        later = threading.Timer(0.2, theirs.sendall, (b"body",))
+        later.start()
+        assert whole_answer(ours) == b"body"
+        later.join()
+
+
 def test_a_client_that_only_stopped_sending_still_gets_its_tuning(running):
     with socket.create_connection(running.http.server_address, timeout=60) as client:
         ask_for_a_tuning(client)
@@ -311,7 +328,7 @@ def test_a_request_of_any_priority_stops_a_tuning_and_is_answered(running, prior
         wait_until(lambda: running.launcher.launched)
         with suppress(Exception):
             answers.append(http_json(f"{running.url}/api/embed", {"model": "nomic-embed-text", "input": "hi", "priority": priority}))
-        tuning_answer = client.recv(65536)
+        tuning_answer = whole_answer(client)
     assert b"a request needed the engine" in tuning_answer
     assert [value_of(command, "-a") for command in running.launcher.commands] == [OTHER, "nomic-embed-text:latest"]
     assert http_json(f"{running.url}/api/status")["queue"]["waiting"] == {"voice": 0, "chat": 0, "background": 0}
