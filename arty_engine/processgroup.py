@@ -7,7 +7,6 @@ import threading
 
 log = logging.getLogger("arty-engine.runner")
 
-
 CLOSE_ENDS_ALL = 0x2000
 EXTENDED_LIMITS = 9
 GUARD = ("/bin/sh", "-c", 'read -r group && ! read -r ended && kill -KILL "-$group"')
