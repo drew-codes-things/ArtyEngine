@@ -1,3 +1,4 @@
+import io
 import logging
 import subprocess
 import sys
@@ -6,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from arty_engine.compat import PASS_THROUGH_CHUNK_BYTES, event_line_scrubbed
-from arty_engine.scrub import HIDDEN, scrub, start_scrubbed_log
+from arty_engine.scrub import CUT, HIDDEN, LONGEST_LINE_BYTES, copy_scrubbed, scrub, start_scrubbed_log
 
 LIBRARY = "ll" + "ama"
 CORE = "gg" + "ml"
@@ -73,3 +74,34 @@ def test_a_key_the_runner_prints_never_reaches_its_log(tmp_path):
     start_scrubbed_log(child, tmp_path / "log", "made-up-key").join(DRAIN_SECONDS)
     assert child.wait(DRAIN_SECONDS) == 0 and (tmp_path / "log").read_text().split() == \
         ["started", "with", *HIDDEN.split(), "and", *HIDDEN.split()]
+
+
+class Endless:
+    def __init__(self, size: int):
+        self.left = size
+        self.most_at_once = 0
+
+    def readline(self, most: int = -1) -> bytes:
+        count = self.left if most < 0 else min(most, self.left)
+        self.left -= count
+        self.most_at_once = max(self.most_at_once, count)
+        return b"x" * count
+
+    def close(self):
+        pass
+
+
+def test_a_line_without_an_end_is_never_held_whole(tmp_path):
+    source = Endless(20 * LONGEST_LINE_BYTES)
+    copy_scrubbed(source, tmp_path / "log")
+    written = (tmp_path / "log").read_text()
+    assert source.left == 0 and source.most_at_once <= LONGEST_LINE_BYTES and len(written) == LONGEST_LINE_BYTES + len(CUT) + 1
+
+
+@pytest.mark.parametrize("before", range(-12, 3))
+def test_a_key_at_the_cut_of_a_long_line_does_not_leak_and_the_next_line_is_kept(tmp_path, before):
+    secret = "made-up-key"
+    line = "y" * (LONGEST_LINE_BYTES + before) + secret + "z" * LONGEST_LINE_BYTES * 2
+    copy_scrubbed(io.BytesIO(f"{secret}{line}\nnext line\n".encode()), tmp_path / "log", secret)
+    first, following = (tmp_path / "log").read_text().splitlines()
+    assert first.startswith(HIDDEN) and first.endswith(CUT) and "made" not in first and following == "next line"

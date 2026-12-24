@@ -10,6 +10,8 @@ CORE_WORD = "gg" + "ml"
 NEUTRAL_WORD = "runtime"
 LINK_REPLACEMENT = "(link removed)"
 HIDDEN = "(key hidden)"
+CUT = " (line cut)"
+LONGEST_LINE_BYTES = 256 * 1024
 UPSTREAM_SPELLINGS = re.compile(rf"{LIBRARY_WORD}[._ -]?c{'p'}p|{LIBRARY_WORD}[-_]server|o{LIBRARY_WORD}|{CORE_WORD}-org",
                                 re.IGNORECASE)
 UPSTREAM_PREFIXES = re.compile(rf"\blib(?:{LIBRARY_WORD}|{CORE_WORD})(?=[_.\s-]|$)|\b(?:{LIBRARY_WORD}|{CORE_WORD})(?=_[A-Za-z])")
@@ -155,14 +157,24 @@ def open_log(log_path: Path):
         return None
 
 
+def lines_of(source, secret: str):
+    most_bytes = LONGEST_LINE_BYTES + len(secret)
+    while raw := source.readline(most_bytes):
+        is_cut = len(raw) == most_bytes and not raw.endswith(b"\n")
+        text = hide(raw.decode("utf-8", errors="replace"), secret)
+        yield f"{text[:len(text) - len(secret)]}{CUT}\n" if is_cut else text
+        while is_cut and (rest := source.readline(most_bytes)):
+            is_cut = not rest.endswith(b"\n")
+
+
 def copy_scrubbed(source, log_path: Path, secret: str = "") -> None:
     output = open_log(log_path)
     warned = output is None
-    for raw in iter(source.readline, b""):
+    for line in lines_of(source, secret):
         if output is None:
             continue
         try:
-            output.write(scrub(hide(raw.decode("utf-8", errors="replace"), secret)).encode("utf-8"))
+            output.write(scrub(line).encode("utf-8"))
         except OSError as error:
             if not warned:
                 log.warning("couldn't write the model runner log %s: %s; the runner keeps going and its lines are dropped",
