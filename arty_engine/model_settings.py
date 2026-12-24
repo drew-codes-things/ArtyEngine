@@ -23,6 +23,7 @@ RUNTIME_CHOICE = "runtime"
 IDLE_SETTING = "keep_alive"
 PROMPT_ON_DISK = "prompt_on_disk"
 GUESS_AHEAD = "guess_ahead"
+EXPERT_CACHE_MB = "expert_cache_mb"
 LOADS_WITH = "loads_with"
 LIST_SEPARATOR = ","
 AUTO_PARALLEL = "auto"
@@ -172,6 +173,7 @@ RUN_CHECKS = {
     "load_mode": one_of(LOAD_MODES),
     "kv_offload": switch, "numa": one_of(NUMA_MODES), "rope_scaling": one_of(ROPE_SCALING), "rope_scale": positive_number,
     "rope_freq_base": positive_number, "rope_freq_scale": positive_number, "yarn_orig_ctx": whole(0), "lora": adapters,
+    EXPERT_CACHE_MB: whole(1),
 }
 RPC_CHECKS = {"rpc": one_of(RPC_MODES), "rpc_workers": plain_texts, "rpc_when_down": one_of(WHEN_WORKERS_DOWN)}
 def idle_time(value, name: str):

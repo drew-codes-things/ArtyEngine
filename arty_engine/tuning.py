@@ -8,8 +8,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .autoctx import SizingInputs, cache_and_buffers_mb, count_of, gpu_usable_mb, usable_mb, whole_weights_mb
+from .expertcache import CANNOT, KNOWN_OPTIONS
 from .loadmode import WORTHWHILE_GAIN
-from .model_settings import LAYOUT_CHECKS, RUN_CHECKS, positive_number
+from .model_settings import EXPERT_CACHE_MB, LAYOUT_CHECKS, RUN_CHECKS, positive_number
 from .processor import THREAD_FLAGS, THREADS_VARIABLE, names_a_flag
 from .scrub import LIBRARY_WORD
 
@@ -24,6 +25,7 @@ BATCH_CHOICES = ((1024, 256), (1024, 1024), (2048, 2048))
 CACHE_TYPE_CHOICES = ("f16",)
 FEWEST_THREADS = 2
 SHORTEST_CONTEXT = 2048
+EXPERT_CACHE_STEP_MB = 64
 SENTENCES = 120
 REPLY_TOKENS = 64
 REFERENCE_PROMPT_TOKENS = 1000
@@ -52,7 +54,10 @@ SLOTS_BEFORE_MEMORY = "the automatic slots leave too little memory for it"
 SLOTS_BEFORE_GUESSING = "a model that guesses ahead gets one automatic slot, and this one has room for more"
 EARLIER_FAILURE = "an earlier value of this setting failed"
 OUT_OF_TIME = "the total time was used up"
-NO_EXPERT_CACHE = "this engine has no expert cache setting, so there is nothing to try"
+NO_EXPERT_CACHE = CANNOT
+NO_EXPERTS = "the model has no expert layers"
+WHOLE_MODEL_FITS = "the whole model fits on the cards"
+NO_ROOM_FOR_EXPERTS = "the cards have too little room for it beside the rest of the model"
 
 SUBJECTS = ("harbour", "miller", "orchard", "lantern", "surveyor", "canal", "weaver")
 VERBS = ("measures", "carries", "repairs", "describes", "follows", "stores", "questions", "paints", "counts", "borrows", "opens")
@@ -92,10 +97,11 @@ KNOBS = {
                    frozenset({"-md", "--model-draft", "--spec-type", "--spec-draft-n-max", "--spec-draft-n-min",
                               "--spec-draft-p-min", "--spec-ngram-mod-n-min", "--spec-ngram-mod-n-max"}),
                    (f"{VARIABLE_PREFIX}SPEC_TYPE",)),
+    EXPERT_CACHE: Knob(frozenset({EXPERT_CACHE_MB}), frozenset(KNOWN_OPTIONS)),
 }
 TUNED_KEYS = {SPLIT: ("gpu_layers", "cpu_moe_layers", "fit"), BATCH: ("batch", "ubatch"), THREADS: ("threads",),
-              CACHE_TYPE: ("kv_cache_type",), GUESSING: (SPEC_TYPE,)}
-MEMORY_KEYS = frozenset(key for knob in (SPLIT, BATCH, CACHE_TYPE) for key in TUNED_KEYS[knob])
+              CACHE_TYPE: ("kv_cache_type",), GUESSING: (SPEC_TYPE,), EXPERT_CACHE: (EXPERT_CACHE_MB,)}
+MEMORY_KEYS = frozenset(key for knob in (SPLIT, BATCH, CACHE_TYPE, EXPERT_CACHE) for key in TUNED_KEYS[knob])
 VALUE_CHECKS = {key: LAYOUT_CHECKS.get(key) or RUN_CHECKS.get(key) for keys in TUNED_KEYS.values() for key in keys
                 if key != SPEC_TYPE}
 ALL_LAYERS = "all"
@@ -269,6 +275,14 @@ def fits_wholly_on_cards(inputs: SizingInputs, ctx: int) -> bool:
     return not inputs.cpu_only and inputs.weights_mb + cache_and_buffers_mb(ctx, inputs) <= cards_usable_mb(inputs)
 
 
+def needs_no_more(inputs: SizingInputs, other: SizingInputs, ctx: int) -> bool:
+    return needed_mb(inputs, ctx) + inputs.fixed_mb <= needed_mb(other, ctx) + other.fixed_mb
+
+
+def room_on_cards_mb(inputs: SizingInputs, ctx: int, experts_in_ram_mb: int) -> int:
+    return cards_usable_mb(inputs) - (inputs.weights_mb + cache_and_buffers_mb(ctx, inputs) - experts_in_ram_mb)
+
+
 def fits_free_memory(inputs: SizingInputs, ctx: int, may_use_ram: bool) -> bool:
     ram = free_ram_mb(inputs)
     if inputs.cpu_only:
@@ -300,14 +314,31 @@ def split_choices(inputs: SizingInputs, ctx: int, experts: ExpertLayers) -> tupl
     if inputs.cpu_only:
         return [], "the model runs on the processor, so there is nothing to split"
     if not experts.expert_mb or not experts.layers:
-        return [], "the model has no expert layers"
+        return [], NO_EXPERTS
     fewest = fewest_layers_in_ram(inputs, ctx, experts)
     if fewest is None:
         return [], NO_MEMORY
     if fewest == 0:
-        return [], "the whole model fits on the cards"
+        return [], WHOLE_MODEL_FITS
     counts = {fewest, (fewest + experts.layers + 1) // 2, experts.layers}
     return [split_settings(count) for count in sorted(counts, reverse=True)], ""
+
+
+def expert_cache_choices(inputs: SizingInputs, ctx: int, experts: ExpertLayers, in_ram_mb: int | None,
+                         may_split: bool) -> tuple[list[dict], str]:
+    if inputs.cpu_only:
+        return [], "the model runs on the processor, so no card holds its experts"
+    if not experts.expert_mb or not experts.layers:
+        return [], NO_EXPERTS
+    if fits_wholly_on_cards(inputs, ctx):
+        return [], WHOLE_MODEL_FITS
+    layouts = [({}, in_ram_mb)] if in_ram_mb else []
+    if may_split and in_ram_mb != experts.expert_mb:
+        layouts.append((split_settings(experts.layers), experts.expert_mb))
+    sizes = [(layout, min(room_on_cards_mb(inputs, ctx, in_ram), in_ram) // EXPERT_CACHE_STEP_MB * EXPERT_CACHE_STEP_MB)
+             for layout, in_ram in layouts]
+    choices = [{**layout, EXPERT_CACHE_MB: size} for layout, size in sizes if size > 0]
+    return choices, "" if choices else NO_ROOM_FOR_EXPERTS
 
 
 def batch_choices(batch: int, ubatch: int) -> list[dict]:

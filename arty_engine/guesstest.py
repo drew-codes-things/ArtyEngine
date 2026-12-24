@@ -268,8 +268,7 @@ def measure(pool: RunnerPool, model, types: list | None = None) -> dict:
 def _measure(pool: RunnerPool, model, types: list | None) -> dict:
     plan = pool.plan(model, None)
     pool._check_chosen_cards(plan)
-    if plan.uses_named_runtime:
-        plan.runtime = pool._installed_runtime(plan)
+    plan = pool._on_installed_runtime(plan)
     lookups, problem = pool.guesses.types_to_compare(plan, types, pool.resolve_name)
     identity = None if problem else pool.guesses.identity(plan)
     if identity is None:
