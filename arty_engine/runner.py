@@ -45,6 +45,7 @@ from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
 from .splits import SplitRefusals, refused_part
+from .stopping import STOP_POLL_SECONDS, StopSignals, end_process
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .timedask import ask_within, seconds_left
 from .translate import THINKING_SWITCH, now_iso
@@ -606,6 +607,9 @@ class RunnerPool:
         self.process_memory_by_card = partial(gpu.memory_by_process_and_card, self.backend.name)
         self.runners: dict[str, Runner] = {}
         self.loading: dict[int, Runner] = {}
+        self.started: list[Runner] = []
+        self.starting = 0
+        self.stop_signals = StopSignals()
         self.state = threading.Condition()
         self.load_lock = threading.RLock()
         self.test_lock = threading.Lock()
@@ -2394,6 +2398,19 @@ class RunnerPool:
         with self.state:
             return {runner.api_key for runner in [*self.runners.values(), *self.loading.values()] if runner.api_key}
 
+    @contextmanager
+    def _starting(self):
+        with self.state:
+            if self.closing:
+                raise LoadAborted("the engine is stopping")
+            self.starting += 1
+        try:
+            yield
+        finally:
+            with self.state:
+                self.starting -= 1
+                self.state.notify_all()
+
     def _launch(self, plan: LaunchPlan, estimate: int, restores_prompt: bool = True) -> Runner:
         if self.closing:
             raise LoadAborted("the engine is stopping")
@@ -2433,18 +2450,20 @@ class RunnerPool:
             launcher = self.extra_launcher if is_extra else self.launcher
             if is_extra and (problem := self.extras.start_problem(plan.runtime_name)):
                 raise LoadError(f"{plan.runtime_name} cannot be started: {problem}")
-            try:
-                process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
-            except OSError as error:
-                if is_extra:
-                    raise
-                log.error("the model runtime %s could not be started: %s", arguments[0], error.strerror)
-                raise LoadError(f"the model runtime could not be started ({error.strerror}); {CHECK_HINT}") from error
-            runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
-                            api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan),
-                            cards_at_launch=cards_at_launch, is_extra=is_extra)
-            with self.state:
-                self.loading[id(runner)] = runner
+            with self._starting():
+                try:
+                    process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
+                except OSError as error:
+                    if is_extra:
+                        raise
+                    log.error("the model runtime %s could not be started: %s", arguments[0], error.strerror)
+                    raise LoadError(f"the model runtime could not be started ({error.strerror}); {CHECK_HINT}") from error
+                runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
+                                api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan),
+                                cards_at_launch=cards_at_launch, is_extra=is_extra)
+                with self.state:
+                    self.loading[id(runner)] = runner
+                    self.started = [*(earlier for earlier in self.started if earlier.process.poll() is None), runner]
             try:
                 runner.log_thread = start_scrubbed_log(process, log_path, api_key)
                 self._wait_until_ready(runner, log_path)
@@ -2589,16 +2608,10 @@ class RunnerPool:
             raise LoadError(f"{runner.name} did not finish loading within the time limit of the {TUNING}")
         raise LoadError(f"{runner.name} did not finish loading within {self.config.load_timeout_seconds}s")
 
-    @staticmethod
-    def _stop(runner: Runner) -> None:
+    def _stop(self, runner: Runner) -> None:
         if runner.process.poll() is not None:
             return
-        runner.process.terminate()
-        try:
-            runner.process.wait(timeout=STOP_GRACE_SECONDS)
-        except subprocess.TimeoutExpired:
-            runner.process.kill()
-            runner.process.wait()
+        end_process(runner.process, STOP_GRACE_SECONDS, self.stop_signals)
         log.info("unloaded %s", runner.name)
 
     def reap_once(self) -> None:
@@ -2654,20 +2667,24 @@ class RunnerPool:
             return [runner for runner in self.runners.values() if runner.alive]
 
     def drain(self, seconds: float) -> None:
+        began = time.monotonic()
         with self.state:
             self.closing = True
-            self.state.wait_for(lambda: not any(runner.in_flight and runner.alive for runner in self.runners.values()), timeout=seconds)
+            while (any(runner.in_flight and runner.alive for runner in self.runners.values())
+                   and not self.stop_signals.is_urgent and (left := began + seconds - time.monotonic()) > 0):
+                self.state.wait(min(left, STOP_POLL_SECONDS))
             cut = [runner for runner in self.runners.values() if runner.in_flight and runner.alive]
             for runner in cut:
                 runner.cancelled = True
         for runner in cut:
             log.warning("stopping %s: %d request(s) were still being answered after %d s and are cancelled", runner.name,
-                        runner.in_flight, seconds)
+                        runner.in_flight, time.monotonic() - began)
 
     def shutdown(self) -> None:
         with self.state:
             self.closing = True
-            runners = list(self.runners.values()) + list(self.loading.values())
+            self.state.wait_for(lambda: not self.starting, timeout=STOP_GRACE_SECONDS)
+            runners = {id(runner): runner for runner in [*self.runners.values(), *self.loading.values(), *self.started]}.values()
             self.runners.clear()
             self.loading.clear()
         for runner in runners:

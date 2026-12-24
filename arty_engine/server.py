@@ -4,7 +4,6 @@ import itertools
 import json
 import logging
 import re
-import signal
 import sys
 import threading
 import time
@@ -1632,9 +1631,9 @@ def serve(config: Config, settings_file: str = "") -> None:
     except SETTINGS_ERRORS as error:
         raise SystemExit(f"cannot listen on {config.listen}: {reason_of(error)}") from error
     server.daemon_threads = True
-    signal.signal(signal.SIGTERM, exit_on_terminate)
-    signal.signal(signal.SIGINT, exit_on_terminate)
+    signals = engine.pool.stop_signals
     try:
+        signals.listen()
         warn_when_no_models(engine.store, config)
         log_backend(backend, engine.pool.memory())
         choice = cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary)
@@ -1643,6 +1642,7 @@ def serve(config: Config, settings_file: str = "") -> None:
                  ", ".join(str(root) for root in config.roots), backend.runner_binary, config.vram_budget_mb)
         server.serve_forever()
     finally:
+        signals.is_stopping = True
         log.info("arty-engine stopping; unloading %d models", len(engine.pool.loaded()))
         stop(engine, server)
 
@@ -1667,10 +1667,6 @@ def warn_when_no_models(store: ModelStore, config: Config) -> None:
         return
     log.warning("no models found in %s; POST /api/pull gets one (docs/any-program.md); a store in the older layout lists "
                 "nothing until tools/migrate_store.py converts it (README, Stores in the older layout)", ", ".join(str(root) for root in config.roots))
-
-
-def exit_on_terminate(*_) -> None:
-    raise SystemExit(0)
 
 
 def main(argv=None) -> None:

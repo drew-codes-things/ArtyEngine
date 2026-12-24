@@ -3,12 +3,18 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
 import pytest
 
+from arty_engine import runner
+from arty_engine.config import Config
+from arty_engine.runner import LoadAborted, RunnerPool
+from arty_engine.store import ModelStore
 from fake_store import build_store
+from standalone_engine import STAND_IN, StandaloneEngine
 
 REPO = Path(__file__).resolve().parents[1]
 START_TIMEOUT_SECONDS = 20
@@ -136,3 +142,136 @@ def test_a_sigterm_during_the_start_lines_still_runs_the_cleanup(tmp_path):
             engine.kill()
     assert engine.returncode == 0
     assert "stopping" in output
+
+
+SLOW_TO_STOP = STAND_IN.replace("import sys\n", """import os
+import signal
+import sys
+asked = os.path.join(os.path.dirname(os.path.abspath(__file__)), "asked-to-stop")
+signal.signal(signal.SIGTERM, lambda *_: open(asked, "w").write(str(os.getpid())))
+""", 1).replace("time.sleep(120)", "ends = time.monotonic() + 120\nwhile time.monotonic() < ends:\n    time.sleep(1)")
+
+
+def is_running(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+def wait_until(is_true) -> None:
+    ends = time.monotonic() + START_TIMEOUT_SECONDS
+    while not is_true():
+        assert time.monotonic() < ends
+        time.sleep(0.02)
+
+
+@pytest.mark.parametrize("later_signals", [1, 2])
+@pytest.mark.parametrize("stopping_signal", [signal.SIGTERM, signal.SIGINT])
+def test_a_second_signal_ends_a_runtime_that_is_slow_to_stop(tmp_path, stopping_signal, later_signals):
+    engine = StandaloneEngine(tmp_path)
+    engine.runtime_folder.mkdir()
+    server, asked = engine.runtime_folder / "server", engine.runtime_folder / "asked-to-stop"
+    server.write_text(SLOW_TO_STOP)
+    server.chmod(0o755)
+    try:
+        engine.start()
+        engine.add_models()
+        engine.ask("/api/generate", {"model": "chatty", "keep_alive": -1})
+        engine.process.send_signal(stopping_signal)
+        wait_until(lambda: asked.exists() and asked.read_text())
+        began = time.monotonic()
+        for _ in range(later_signals):
+            engine.process.send_signal(stopping_signal)
+            time.sleep(0.02)
+        engine.process.wait(START_TIMEOUT_SECONDS)
+        took = time.monotonic() - began
+        left = is_running(int(asked.read_text()))
+    finally:
+        engine.process.kill()
+        engine.process.wait()
+        if asked.exists() and is_running(int(asked.read_text())):
+            os.kill(int(asked.read_text()), signal.SIGKILL)
+    assert not left and engine.process.returncode == 0 and took < runner.STOP_GRACE_SECONDS / 2, engine.log.read_text()
+
+
+class SlowToStop:
+    def __init__(self, arguments, **_):
+        self.pid, self.returncode, self.asked = 1, None, threading.Event()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        if self.returncode is None:
+            time.sleep(timeout)
+            raise subprocess.TimeoutExpired("server", timeout)
+        return self.returncode
+
+    def terminate(self):
+        self.asked.set()
+
+    def kill(self):
+        self.returncode = -signal.SIGKILL
+
+
+def pool_starting(tmp_path, launcher):
+    config = Config(store=str(build_store(tmp_path / "own")), state_dir=str(tmp_path / "state"), runner_binary="/nonexistent/server")
+    pool = RunnerPool(config, ModelStore(config.roots), launcher=launcher, memory=lambda: None)
+    return pool, pool.plan(pool.store.get("qwen3:14b"), 1024)
+
+
+def in_a_thread(work, *arguments) -> threading.Thread:
+    thread = threading.Thread(target=work, args=arguments, daemon=True)
+    thread.start()
+    return thread
+
+
+def launch_until_aborted(pool, plan) -> None:
+    with pytest.raises(LoadAborted):
+        pool._launch(plan, 0)
+
+
+def test_a_stop_also_ends_a_runtime_that_another_thread_is_ending(tmp_path, monkeypatch):
+    launched = []
+    pool, plan = pool_starting(tmp_path, lambda *arguments, **options: launched.append(SlowToStop(*arguments)) or launched[-1])
+    monkeypatch.setattr(runner, "start_scrubbed_log", lambda *_: None)
+    monkeypatch.setattr(pool, "_wait_until_ready", lambda *_: None)
+    ending = in_a_thread(pool._stop, pool._launch(plan, 0))
+    assert launched[0].asked.wait(START_TIMEOUT_SECONDS)
+    pool.stop_signals.is_urgent = True
+    pool.shutdown()
+    assert launched[0].returncode == -signal.SIGKILL
+    ending.join(START_TIMEOUT_SECONDS)
+
+
+def test_a_stop_waits_for_a_runtime_that_is_just_being_started(tmp_path, monkeypatch):
+    starts, may_start, launched = threading.Event(), threading.Event(), []
+
+    def launcher(*arguments, **options):
+        starts.set()
+        may_start.wait(START_TIMEOUT_SECONDS)
+        launched.append(SlowToStop(*arguments))
+        return launched[-1]
+    pool, plan = pool_starting(tmp_path, launcher)
+    monkeypatch.setattr(runner, "start_scrubbed_log", lambda *_: time.sleep(1))
+    loading = in_a_thread(launch_until_aborted, pool, plan)
+    assert starts.wait(START_TIMEOUT_SECONDS)
+    pool.stop_signals.is_urgent = True
+    stopping = in_a_thread(pool.shutdown)
+    wait_until(lambda: pool.closing)
+    may_start.set()
+    stopping.join(START_TIMEOUT_SECONDS)
+    assert launched and launched[0].returncode == -signal.SIGKILL
+    loading.join(START_TIMEOUT_SECONDS)
+
+
+def test_a_second_signal_ends_the_wait_for_answers(tmp_path):
+    pool, plan = pool_starting(tmp_path, SlowToStop)
+    answering = runner.Runner(plan=plan, port=0, process=SlowToStop([]), estimate_mb=0, in_flight=1)
+    pool.runners[answering.name] = answering
+    waiting = in_a_thread(pool.drain, 600)
+    wait_until(lambda: pool.closing)
+    pool.stop_signals.is_urgent = True
+    waiting.join(START_TIMEOUT_SECONDS)
+    assert not waiting.is_alive() and answering.cancelled
