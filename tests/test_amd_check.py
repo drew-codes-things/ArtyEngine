@@ -1473,7 +1473,7 @@ def test_a_runtime_the_release_listing_disagrees_with_is_thrown_away(rig):
 
 def test_a_hanging_version_question_is_given_the_short_limit(rig):
     rig.lspci(INTEL_PCI)
-    program(rig.bin, "amd-smi", "#!/bin/bash\nexec sleep 45\n")
-    started = time.monotonic()
+    program(rig.bin, "amd-smi", '#!/bin/bash\ntouch "$FAKE_ROOT/asked"\nsleep 20\ntouch "$FAKE_ROOT/hung-to-its-end"\n')
     rig.run(script=rig.kit_with(VERSION_SECONDS="1", TOOL_SECONDS="25"))
-    assert "amd-smi: not installed" in rig.report.read_text() and time.monotonic() - started < 15
+    assert "amd-smi: not installed" in rig.report.read_text()
+    assert (rig.root / "asked").exists() and not (rig.root / "hung-to-its-end").exists()
