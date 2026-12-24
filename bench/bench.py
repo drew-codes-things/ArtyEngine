@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -73,10 +75,21 @@ ARITHMETIC = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.m
               ast.Pow: operator.pow, ast.USub: operator.neg, ast.Mod: operator.mod}
 
 
+@contextmanager
+def opened(request: urllib.request.Request, timeout: float):
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            yield response
+    except urllib.error.HTTPError as error:
+        said = error.read().decode(errors="replace").strip()
+        reason = f"{error.reason}: {said}" if said else error.reason
+        raise urllib.error.HTTPError(error.url, error.code, reason, error.headers, None) from error
+
+
 def call(base: str, path: str, body: dict | None = None, timeout: float = TIMEOUT_SECONDS):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(f"{base}{path}", data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with opened(request, timeout) as response:
         return json.loads(response.read() or b"{}")
 
 
@@ -86,7 +99,7 @@ def stream(base: str, body: dict, deadline: float = math.inf) -> dict:
     started = time.monotonic()
     first = None
     content, tools_used, last = [], [], {}
-    with urllib.request.urlopen(request, timeout=min(TIMEOUT_SECONDS, deadline - started)) as response:
+    with opened(request, min(TIMEOUT_SECONDS, deadline - started)) as response:
         for line in response:
             if time.monotonic() > deadline:
                 raise TimeoutError(OUT_OF_TIME)
@@ -421,7 +434,10 @@ def run_check(path: str, source: str, check: str) -> str:
 
 
 def sandbox_problem() -> str:
-    return run_check("probe.py", "", SANDBOX_PROBE)
+    try:
+        return run_check("probe.py", "", SANDBOX_PROBE)
+    except OSError as error:
+        return f"{type(error).__name__}: {error}"
 
 
 def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
