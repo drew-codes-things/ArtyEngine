@@ -1,4 +1,5 @@
 import json
+import math
 import statistics
 import sys
 from collections.abc import Callable
@@ -9,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arty_engine.guesstest import ACCEPTABLE_LOSS, THINKING, WORTHWHILE_GAIN, worth_of
 from arty_engine.guessahead import RESTS_WHILE_THINKING, needs_draft_model
-from arty_engine.tuning import SPEC_TYPE, Speeds
+from arty_engine.tuning import REFERENCE_PROMPT_TOKENS, REFERENCE_REPLY_TOKENS, SPEC_TYPE, Speeds
 from arty_engine.tuning import WORTHWHILE_GAIN as FASTER_SHARE
 from throughput import UNAVAILABLE, is_amount
 
@@ -19,6 +20,7 @@ KINDS = (CONTEXT, GUESS, PAIR, EXPERTS, PROMPT, SIZES)
 DONE, FAILED, SKIPPED, STOPPED, MEASURING = "done", "failed", "skipped", "stopped", "measuring"
 REPLY_ROOM_TOKENS = 2048
 CONTEXT_STEP = 256
+FEWEST_GUESSED_TOKENS = math.ceil(1 / ACCEPTABLE_LOSS)
 MARGINS = (f"Margins: every value is the middle one of the runs, with the lowest and the highest behind it. Something is only called faster "
            f"when it gains over {1 - FASTER_SHARE:.0%} and more than the spread of the runs. Guessing ahead also needs +{WORTHWHILE_GAIN:.0%} in one "
            f"kind of text in both measurements of every run, no loss over {ACCEPTABLE_LOSS:.0%} in another and the same answers; a tuning has to "
@@ -32,6 +34,13 @@ class BrokenAnswer(ValueError):
 
 def verdict(passes: bool | None, why: str, setting: dict | None = None, note: str = "") -> dict:
     return {"passes": passes, "why": why, "setting": setting if passes else None, "note": note if passes else ""}
+
+
+def need_tokens(found, fewest: int, what: str) -> None:
+    if not is_amount(found):
+        raise BrokenAnswer(f"the server did not say how many tokens {what} had")
+    if found < fewest:
+        raise BrokenAnswer(f"{what} had {found} tokens and the comparison needs {fewest}")
 
 
 def for_model(record: dict, settings: dict) -> dict:
@@ -110,6 +119,9 @@ def guessing(record: dict, records: dict) -> dict:
         if answer["interrupted"]:
             raise BrokenAnswer(answer["interrupted"])
     by_type = {name: [answer["types"][name] for answer in answers] for name in answers[0]["types"]}
+    for name, one in ((name, one) for name, found in by_type.items() for one in found if one.get("kinds") and not one["differs"]):
+        for kind in one["kinds"]:
+            need_tokens(one["fewest_tokens"][kind], FEWEST_GUESSED_TOKENS, f"the shortest {kind} with {name}")
     middle, passing, reasons = {}, {}, []
     for name, found in by_type.items():
         gains = gains_of(found)
@@ -130,6 +142,8 @@ def speeds_of(answer: dict) -> Speeds:
     prompt, reply = answer["prompt_tokens_per_second"], answer["generate_tokens_per_second"]
     if not all(is_amount(speed) and speed > 0 for speed in (prompt, reply)):
         raise BrokenAnswer("the server did not say how fast it was")
+    need_tokens(answer["prompt_tokens_read"], REFERENCE_PROMPT_TOKENS, "the prompt that was read")
+    need_tokens(answer["story_tokens"], REFERENCE_REPLY_TOKENS, "the shortest story")
     return Speeds(prompt, reply)
 
 
@@ -189,6 +203,9 @@ def saved_prompt(record: dict, records: dict) -> dict:
             raise BrokenAnswer(f"nothing to compare: {answer['problem']}")
         if not all(is_amount(seconds) for seconds in (*answer["first_word_seconds"].values(), answer["restore_seconds"])):
             raise BrokenAnswer("a first word or the restore was not timed")
+        need_tokens(answer["tokens"], REFERENCE_PROMPT_TOKENS, "the saved prompt")
+        for name in answer["first_word_seconds"]:
+            need_tokens(answer["prompt_tokens"][name], answer["tokens"], f"the {name} prompt")
     read, memory = (Spread(tuple(answer["first_word_seconds"][name] for answer in answers)) for name in ("read", "memory"))
     disk = Spread(tuple(answer["restore_seconds"] + answer["first_word_seconds"]["disk"] for answer in answers))
     restore, reading = (Spread(tuple(answer[name] for answer in answers)).middle for name in ("restore_seconds", "read_seconds"))
@@ -200,6 +217,8 @@ def saved_prompt(record: dict, records: dict) -> dict:
 def size_of_model(record: dict, records: dict) -> dict:
     for answer in answers_of(record):
         speeds_of(answer["speed"])
+        if not is_amount(answer["speed"]["first_token_long_cold_seconds"]):
+            raise BrokenAnswer("the first word was not timed")
         if errors := [error for part in ("chat", "code") for error in answer[part].get("errors", [])]:
             raise BrokenAnswer(f"{len(errors)} request(s) failed, the first with {errors[0]}")
     return verdict(None, "compare the models in the table of the sizes")

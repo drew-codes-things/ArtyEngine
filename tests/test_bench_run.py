@@ -138,6 +138,33 @@ def test_the_speed_part_says_unavailable_for_counts_and_first_tokens_it_never_go
     assert result["unavailable_speeds"] == bench.SPEED_REPEATS
 
 
+def speed_of(monkeypatch, stories=(400, 400), **long_prompt):
+    replies = iter(stories)
+    monkeypatch.setattr(bench, "unload_all", lambda base: None)
+    monkeypatch.setattr(bench, "vram_used_mb", lambda: None)
+    monkeypatch.setattr(bench, "call", lambda base, path, body=None: {"eval_count": next(replies) if path == "/api/chat" else 0, "eval_duration": 10_000})
+    monkeypatch.setattr(bench, "stream", lambda base, body: {"first_token_seconds": 0.1, "wall_seconds": 0.2, "tools_used": [], "prompt_eval_count": 5000,
+                                                             "prompt_eval_cached_count": 0, "prompt_eval_duration": 1_000_000_000, **long_prompt})
+    return bench.speed("http://127.0.0.1:9", "qwen3:14b", "You are Arty.", [])
+
+
+@pytest.mark.parametrize("stories", [(1, 400), (400, 1)])
+def test_the_shortest_story_is_the_one_that_is_counted(monkeypatch, stories):
+    assert speed_of(monkeypatch, stories)["story_tokens"] == 1
+
+
+def test_the_reading_speed_counts_only_what_was_read_now(monkeypatch):
+    found = speed_of(monkeypatch, prompt_eval_cached_count=4000)
+    assert found["prompt_tokens_read"] == 1000 and found["prompt_tokens_per_second"] == 1000.0 and found["long_prompt_tokens"] == 5000
+
+
+@pytest.mark.parametrize("reply, seconds", [
+    ({}, 0.1), ({"first_token_seconds": None, "tools_used": ["calendar"]}, 0.2), ({"first_token_seconds": None}, "unavailable"),
+    ({"prompt_eval_cached_count": 4000}, "unavailable")])
+def test_a_first_word_counts_only_when_one_came_after_a_prompt_that_was_read(monkeypatch, reply, seconds):
+    assert speed_of(monkeypatch, **reply)["first_token_long_cold_seconds"] == seconds
+
+
 def test_the_cpu_part_compares_the_engine_s_choice_with_given_thread_counts(tmp_path, monkeypatch):
     bodies, processor = [], {"threads": 5, "prompt_threads": 14, "cpu_library": "haswell"}
 

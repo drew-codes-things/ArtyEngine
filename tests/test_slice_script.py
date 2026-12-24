@@ -1,8 +1,10 @@
 import json
 import os
+import pty
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -20,6 +22,7 @@ class Recorder:
         self.events = []
         self.lock = threading.Lock()
         self.controller_status = 200
+        self.busy_waits = 0
 
     def add(self, role, method, path, body):
         with self.lock:
@@ -49,6 +52,7 @@ def serve(recorder, role):
         def do_POST(self):
             body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
             recorder.add(role, "POST", self.path, body)
+            time.sleep(recorder.busy_waits if self.path == "/busy" else 0)
             status = recorder.controller_status if role == "controller" else 200
             self._answer(status, {"ok": status == 200})
 
@@ -234,15 +238,22 @@ def wait_until_happened(recorder, name, seconds=30):
         time.sleep(0.05)
 
 
+def wait_until_unlocked(folder, seconds=30):
+    ends = time.monotonic() + seconds
+    while (folder / "gpu-lock").exists():
+        assert time.monotonic() < ends, (folder / "gpu-lock").read_text()
+        time.sleep(0.05)
+
+
 @pytest.fixture
 def started_slice(slice_world):
     recorder, environment, folder = slice_world
     (folder / "site.env").write_text("ARTY_MAIN_MODEL=big-main:35b\n")
     started = []
 
-    def start(code, output=subprocess.DEVNULL):
+    def start(code, output=subprocess.DEVNULL, errors=subprocess.DEVNULL):
         process = subprocess.Popen(["bash", str(SLICE_SCRIPT), sys.executable, "-c", code], env=environment, stdout=output,
-                                   stderr=subprocess.DEVNULL, start_new_session=True)
+                                   stderr=errors, start_new_session=True)
         started.append(process)
         return process
     yield recorder, folder, start
@@ -261,6 +272,8 @@ def test_a_signal_to_the_slice_alone_loads_the_live_model_once_and_after_the_ste
     code = process.wait(SCRIPT_TIMEOUT_SECONDS)
     wait_until_happened(recorder, "/done")
     time.sleep(1)
+    if sent == signal.SIGKILL:
+        wait_until_unlocked(folder)
     assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
     assert code == (-signal.SIGKILL if sent == signal.SIGKILL else 3)
     assert not (folder / "gpu-lock").exists()
@@ -282,19 +295,22 @@ def test_a_second_stop_while_the_step_ends_changes_nothing(started_slice):
     wait_until_happened(recorder, "/done")
     names = happened(recorder)
     assert names.count("live model loaded") == names.count("/done") == 1 and names.index("live model loaded") > names.index("/busy")
-    assert not (folder / "gpu-lock").exists()
+    wait_until_unlocked(folder)
 
 
 def children_of(pid):
     return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
 
 
+def guard_of(process):
+    return next(child for child in children_of(process.pid) if "slice.sh" in Path(f"/proc/{child}/cmdline").read_text())
+
+
 def test_a_killed_guard_leaves_the_loading_to_the_slice(started_slice):
     recorder, folder, start = started_slice
     process = start(STEP)
     wait_until_happened(recorder, "/step-started")
-    guard = next(child for child in children_of(process.pid) if "slice.sh" in Path(f"/proc/{child}/cmdline").read_text())
-    os.kill(guard, signal.SIGKILL)
+    os.kill(guard_of(process), signal.SIGKILL)
     process.send_signal(signal.SIGTERM)
     assert process.wait(SCRIPT_TIMEOUT_SECONDS) == 3
     assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
@@ -323,3 +339,146 @@ def test_the_exit_code_and_the_input_of_the_command_are_passed_on(slice_world):
     finished = subprocess.run(["bash", str(SLICE_SCRIPT), "sh", "-c", "read word; echo got $word; exit 7"], env=environment, input="this\n",
                               capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_SECONDS)
     assert finished.returncode == 7 and "got this" in finished.stdout and "released at" in finished.stdout
+
+
+ASKS_ITS_INPUT = "import sys; print('read', repr(sys.stdin.readline()))"
+ASKS_THE_TERMINAL = """import os
+try:
+    os.read(os.open("/dev/tty", os.O_RDWR), 10)
+except OSError:
+    print("no terminal")
+"""
+SLEEPS = """import os, time, urllib.request
+urllib.request.urlopen(os.environ["SLICE_CONTROLLER"] + "/step-started", data=b"{}").close()
+time.sleep(60)
+"""
+
+
+@pytest.fixture
+def slice_on_a_terminal(slice_world):
+    recorder, environment, folder = slice_world
+    (folder / "site.env").write_text("ARTY_MAIN_MODEL=big-main:35b\n")
+    started = []
+
+    def start(code):
+        terminal, inside = pty.openpty()
+        started.append((subprocess.Popen(["setsid", "-c", "bash", "-c", 'stty tostop; exec bash "$@"', "slice", str(SLICE_SCRIPT), sys.executable,
+                                          "-c", code], env=environment, stdin=inside, stdout=inside, stderr=inside), terminal))
+        os.close(inside)
+        said = []
+
+        def listen():
+            try:
+                while piece := os.read(terminal, 1000):
+                    said.append(piece.decode(errors="replace"))
+            except OSError:
+                return
+        threading.Thread(target=listen, daemon=True).start()
+        return terminal, said
+    yield recorder, folder, start
+    for process, terminal in started:
+        process.kill()
+        process.wait()
+        os.close(terminal)
+
+
+@pytest.mark.parametrize("code, answer", [(ASKS_ITS_INPUT, "read ''"), (ASKS_THE_TERMINAL, "no terminal")])
+def test_a_command_that_reads_the_terminal_does_not_keep_the_live_model_away(slice_on_a_terminal, code, answer):
+    recorder, folder, start = slice_on_a_terminal
+    said = start(code)[1]
+    wait_until_happened(recorder, "/done")
+    wait_until_unlocked(folder)
+    assert happened(recorder) == ["/busy", "live model loaded", "/done"] and answer in "".join(said)
+
+
+@pytest.mark.parametrize("code, told", [(STEP, ["/asked-to-stop", "/step-ended"]), (SLEEPS, [])])
+def test_ctrl_c_on_a_terminal_ends_the_command_and_loads_the_live_model(slice_on_a_terminal, code, told):
+    recorder, folder, start = slice_on_a_terminal
+    terminal, _ = start(code)
+    wait_until_happened(recorder, "/step-started")
+    os.write(terminal, termios.tcgetattr(terminal)[6][termios.VINTR])
+    wait_until_happened(recorder, "/done")
+    wait_until_unlocked(folder)
+    assert happened(recorder) == ["/busy", "/step-started", *told, "live model loaded", "/done"]
+
+
+def test_a_killed_slice_whose_output_nobody_reads_still_loads_the_live_model(started_slice):
+    recorder, folder, start = started_slice
+    reading, writing = os.pipe()
+    process = start(STEP, writing)
+    os.close(writing)
+    wait_until_happened(recorder, "/step-started")
+    os.close(reading)
+    process.kill()
+    wait_until_happened(recorder, "/done")
+    wait_until_unlocked(folder)
+    assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
+
+
+def start_time_of(pid):
+    return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+
+
+def test_a_lock_whose_slice_was_killed_before_the_guard_started_is_taken_over(started_slice):
+    recorder, folder, start = started_slice
+    recorder.busy_waits = 3
+    first = start("pass")
+    wait_until_happened(recorder, "/busy")
+    first.kill()
+    recorder.busy_waits = 0
+    assert (folder / "gpu-lock").exists()
+    second = start("pass", errors=subprocess.PIPE)
+    said = second.communicate(timeout=SCRIPT_TIMEOUT_SECONDS)[1].decode()
+    assert second.returncode == 0 and "left by a slice that is gone" in said, said
+    assert happened(recorder) == ["/busy", "/busy", "live model loaded", "/done"] and not (folder / "gpu-lock").exists()
+
+
+def test_a_process_with_the_number_of_the_owner_and_another_start_is_not_the_owner(slice_world):
+    recorder, environment, folder = slice_world
+    (folder / "gpu-lock").write_text(f"arty-engine 1 slice-1-1 {os.getpid()}:{int(start_time_of(os.getpid())) + 1}")
+    finished = run_slice(environment, "true")
+    assert finished.returncode == 0 and not (folder / "gpu-lock").exists(), finished.stderr
+
+
+@pytest.mark.parametrize("held, said", [("arty-engine 1 slice-1-1 {own}", "is held by process {pid}"), ("arty-engine 1 slice-1-1 1:1 {own}", "by process {pid}"),
+                                        ("arty-engine 1", 'held by "arty-engine 1", which names no process'), ("another program", '"another program"')])
+def test_a_slice_that_does_not_get_the_lock_says_why_and_leaves_it(slice_world, held, said):
+    recorder, environment, folder = slice_world
+    held = held.format(own=f"{os.getpid()}:{start_time_of(os.getpid())}")
+    (folder / "gpu-lock").write_text(held)
+    finished = run_slice(environment, "true")
+    assert finished.returncode == 3 and said.format(pid=os.getpid()) in finished.stderr
+    assert (folder / "gpu-lock").read_text() == held and recorder.events == []
+
+
+def test_a_lock_that_cannot_be_made_says_so(slice_world):
+    recorder, environment, folder = slice_world
+    (folder / "gpu-lock").mkdir()
+    finished = run_slice(environment, "true")
+    assert finished.returncode == 3 and "cannot be made" in finished.stderr and recorder.events == []
+
+
+@pytest.mark.parametrize("guard_too", [False, True])
+def test_the_lock_is_not_taken_over_while_the_guard_or_the_command_works(started_slice, guard_too):
+    recorder, folder, start = started_slice
+    process = start(STEP)
+    wait_until_happened(recorder, "/step-started")
+    if guard_too:
+        os.kill(guard_of(process), signal.SIGKILL)
+    process.kill()
+    if not guard_too:
+        wait_until_happened(recorder, "/asked-to-stop")
+    second = start("pass", errors=subprocess.PIPE)
+    said = second.communicate(timeout=SCRIPT_TIMEOUT_SECONDS)[1].decode()
+    if guard_too:
+        os.killpg(int(said.partition("held by process ")[2].split()[0]), signal.SIGKILL)
+    else:
+        wait_until_happened(recorder, "/done")
+    assert second.returncode == 3 and "is held by process" in said
+
+
+def test_only_one_of_many_slices_takes_over_a_lock_that_was_left(started_slice):
+    recorder, folder, start = started_slice
+    (folder / "gpu-lock").write_text("arty-engine 1 slice-1-1 1:1")
+    codes = [process.wait(SCRIPT_TIMEOUT_SECONDS) for process in [start("import time; time.sleep(5)") for _ in range(5)]]
+    assert sorted(codes) == [0, 3, 3, 3, 3] and happened(recorder) == ["/busy", "live model loaded", "/done"]

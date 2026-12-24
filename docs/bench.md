@@ -4,7 +4,15 @@
 controller for the card, unloads the engine's models, runs one bench and puts Arty's main model back; `slice.sh
 --show-settings` prints what it would use. A guard process loads the main model back, once and only after the bench has ended: a
 TERM, HUP or Ctrl-C to `slice.sh` is passed on to the bench and waited for, and when `slice.sh` itself is killed (`kill -9`) the
-guard asks the bench to stop, waits, and does the rest. What the bench leaves running holds it up for a minute at most. They expect to be copied into `/srv/ai/arty-engine`, beside `src`, with
+guard asks the bench to stop, waits, and does the rest. What the bench leaves running holds it up for a minute at most.
+The bench gets no terminal: started from one, its input is empty and `/dev/tty` cannot be opened, because a bench that waits for a
+key would keep the main model away. Input from a pipe or a file is passed on.
+
+The lock names the processes that hold it, each with its start time: `slice.sh`, the guard and the bench. When all of them are gone,
+after `kill -9` or a restart, the next `slice.sh` takes it over. Otherwise it ends with code 3 and says who holds the lock. A lock
+that names no process, from an older `slice.sh` or another program, is never taken over.
+
+The helpers expect to be copied into `/srv/ai/arty-engine`, beside `src`, with
 `engine-test.json` from `deploy/` (the bench engine's config) and a `bench-support/` folder holding Arty's
 `eval_scoring.py`, `e2e_battery.py` and `eval_images/` from the brain's `tests/` (the folder `bench.py --support`
 reads). `bench-args.sh` also points at the brain's `/srv/ai/brain/system-prompt.md` and at the tool lists in this
@@ -71,7 +79,21 @@ of the first word from disk. Reading and restoring take turns (`order`), each af
 text, so that nothing of it was read before. `--prompt-tools 40` adds that many made-up tools, marked as fixed
 ([api.md](api.md#marking-the-fixed-prompt)). `problem` says why there is nothing to compare.
 
-All measurements that need the card can run in one planned session: [bench-session.md](bench-session.md).
+All measurements that need the card can run in one planned session: [bench-session.md](bench-session.md). Its report compares these
+numbers, and only when they are valid. Otherwise the step failed, with the reason in the table:
+
+| Number | Valid when |
+|---|---|
+| Writing speed (`experts`, `sizes`) | The shortest story (`story_tokens`) has at least 250 tokens. The comparison is about a reply of 250, and a story that ends after one token gives any speed |
+| Reading speed (`experts`, `sizes`) | At least 1000 tokens were read (`prompt_tokens_read`, without what the server had read before), since the comparison is about a prompt of 1000 |
+| First word (`sizes`) | A word or a tool call came, and at most a tenth of the prompt had been read before |
+| First word read afresh, from memory and from disk, and the restore (`prompt`) | Every answer had a first word, the saved prompt has at least 1000 tokens, each prompt had at least as many as the saved one, reading was afresh and the state was restored |
+| Gain of guessing ahead (`guess`, `pair`) | The shortest answer of each kind (`fewest_tokens`), with and without guessing, has at least 34 tokens. With fewer, one token more or less is over the 3% of loss that is accepted. Asking for 160 as the least would be wrong: a rewritten paragraph is shorter. A type that changed the answers is turned down for that |
+| Seconds of a tuning (`experts`) | The runtime wrote all 64 tokens and read at least 600, five for each of the 120 sentences; a try with fewer failed and cannot win |
+| Longest useful prompt (`context`) | All 18 questions were answered, the server did not cut the text, and both first words came after a text it had not read before |
+| Chat and code (`sizes`) | No request failed |
+
+The card memory is shown and compared with nothing.
 
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It

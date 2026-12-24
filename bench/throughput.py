@@ -42,6 +42,11 @@ def token_total(replies, count_key):
     return sum(counts)
 
 
+def fewest_tokens(replies, count_key):
+    counts = [reply.get(count_key) for reply in replies]
+    return min(counts) if counts and all(map(is_amount, counts)) else UNAVAILABLE
+
+
 def reply_totals(replies, count_key, duration_key):
     if not replies:
         return None, None

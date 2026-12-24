@@ -18,7 +18,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arty_engine.config import listen_address
 from arty_engine.runner import free_port
-from arty_engine.tuning import write_json
 from session_guard import START_C, Guard, Limits, card_not_released, kill_own_processes, own_environment, read_card
 from session_plan import OWN_STORE, REPOSITORY, RUNS, Plan, Step, bench_answer, in_rounds, shortened
 from session_report import (CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, MEASURING, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer,
@@ -69,6 +68,10 @@ class StopSignal:
             signal.signal(number, handler)
 
 
+def said_plainly(error: OSError) -> str:
+    return f"{error.filename} cannot be written or read ({error.strerror})" if error.filename else str(error)
+
+
 def last_line(path: Path) -> str:
     lines = path.read_text(errors="replace").strip().splitlines() if path.exists() else []
     return lines[-1][:MOST_REASON_CHARACTERS] if lines else "it said nothing"
@@ -83,6 +86,21 @@ def read_records(folder: Path) -> dict:
         return {}
     except (ValueError, LookupError, TypeError, AttributeError) as error:
         raise ValueError(f"{folder / RESULTS} cannot be read ({error}); move it away or name another --folder") from error
+
+
+def write_new(path: Path, text: str) -> None:
+    partial = path.with_name(f"{path.name}.partial")
+    try:
+        partial.unlink(missing_ok=True)
+        with open(partial, "x") as file:
+            file.write(text)
+        partial.replace(path)
+    except OSError as error:
+        raise OSError(error.errno, error.strerror, str(path)) from error
+
+
+def write_json(path: Path, value: dict) -> None:
+    write_new(path, json.dumps(value, indent=2))
 
 
 def mark_of(folder: Path) -> list[int] | None:
@@ -111,7 +129,11 @@ class StateFolders:
 
     def make(self) -> Path:
         made = Path(tempfile.mkdtemp(prefix=STATE_PREFIX, dir=self.folder))
-        write_json(self.written_down, {**self._marks(), made.name: mark_of(made)})
+        try:
+            write_json(self.written_down, {**self._marks(), made.name: mark_of(made)})
+        except OSError:
+            made.rmdir()
+            raise
         return made
 
     def remove(self, name: str) -> None:
@@ -175,9 +197,7 @@ class Session:
                                  "about": step.about, "conditions": step.conditions, "session": self.name, **more}
         shown = with_verdicts(self.records)
         write_json(self.folder / RESULTS, {"steps": shown})
-        partial = self.folder / f"{TABLE}.partial"
-        partial.write_text(table(shown))
-        partial.replace(self.folder / TABLE)
+        write_new(self.folder / TABLE, table(shown))
         reason = shown[step.id].get("verdict", {}).get("why") or why
         print(f"{step.id}: {status}, {reason}", flush=True)
 
@@ -204,6 +224,9 @@ class Session:
         except NotReleased as error:
             print(f"STOPPED, LOOK AT THE CARD: {error}", file=sys.stderr)
             return CARD_NOT_FREE
+        except OSError as error:
+            print(f"stopped: {said_plainly(error)}. The same command goes on from here once that is solved.", file=sys.stderr)
+            return STOPPED_EARLY
         finally:
             guard.dismiss()
             self.stop.give_back()
@@ -238,6 +261,8 @@ class Session:
                     "conditions": step.conditions}, self.records)
         except SessionStopped as error:
             status, why, ending = STOPPED, str(error), error
+        except OSError as error:
+            status, why, ending = STOPPED, said_plainly(error), error
         except (StepFailed, BrokenAnswer) as error:
             status, why = FAILED, str(error)
         except Exception as error:
@@ -249,9 +274,11 @@ class Session:
                "temperature_c": {"start": before.temperature_c, "end": end.temperature_c if end else None},
                "card": {"before": before.describe(), "after": after.describe() if after else None, "released": not left}}
         earlier = self.records[step.id]["runs"] if number > 1 else []
-        self.note(step, status, why, runs=[*earlier, run])
-        if left:
-            raise NotReleased(f"after {step.id} {left}") from ending
+        try:
+            self.note(step, status, why, runs=[*earlier, run])
+        finally:
+            if left:
+                raise NotReleased(f"after {step.id} {left}") from ending
         if ending:
             raise ending
 
@@ -482,8 +509,13 @@ def main() -> int:
         if is_too_long(total := seconds_left(steps, records), arguments.until):
             print_way_out(arguments, total, records)
         return ALL_DONE
-    folder.mkdir(parents=True, exist_ok=True)
-    with os.fdopen(os.open(folder / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, LOCK_MODE), "r+") as lock:
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        opened = os.open(folder / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, LOCK_MODE)
+    except OSError as error:
+        print(f"not started: {said_plainly(error)}", file=sys.stderr)
+        return NOT_STARTED
+    with os.fdopen(opened, "r+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

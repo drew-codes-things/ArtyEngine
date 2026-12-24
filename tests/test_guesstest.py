@@ -47,6 +47,15 @@ def test_a_pool_that_remembers_earlier_prompts_is_not_a_gain(tmp_path):
     assert GUESSING not in load(pool, launcher)[0]
 
 
+@pytest.mark.parametrize("written, fewest", [(lambda guessing, asked: 1 if guessing and len(asked) == 2 else 90, 1), (lambda guessing, asked: None, None)])
+def test_the_shortest_answer_behind_every_speed_is_told(tmp_path, written, fewest):
+    def changed(guessing, asked, reply):
+        reply["json"]["timings"]["predicted_n"] = written(guessing, asked)
+        return reply
+    counted = measured(make_pool(tmp_path, Answers(changed_reply=changed))[0])["fewest_tokens"]
+    assert set(counted) == set(guesstest.KIND_PROMPTS) and counted["code edit"] == fewest
+
+
 def test_every_run_has_its_own_prompt_of_the_same_length_and_kind():
     for kind in guesstest.KIND_PROMPTS:
         prompts = [guesstest.prompt_for(kind, run) for run in range(guesstest.TOGETHER_RUN + 1)]

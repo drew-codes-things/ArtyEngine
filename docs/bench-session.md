@@ -61,7 +61,8 @@ A step that cannot run is listed as left out, with the reason: a model that is n
 does not fit. Without `--pairs big:35b=small:1b` the smallest installed model of the family, at most a quarter of the big
 one's size, is taken. Guessing with many types is split into one step per type when it would take over an hour.
 A step that takes longer than `--most-step-seconds` (7200) is ended and counts as failed. So does a step in which a request
-failed, also when other parts of it gave numbers. A changed model, runtime or option gives a failed step new tries.
+failed, also when other parts of it gave numbers, and one whose numbers rest on too few tokens
+([which numbers count](bench.md)). A changed model, runtime or option gives a failed step new tries.
 
 - The models run with the live service's runtime, cache type, batch sizes and layer settings, and with every live limit on card
   memory, RAM, disk, slots, queue and load time. Guessing ahead is off except in
@@ -104,6 +105,6 @@ has ended. This needs the `slice.sh` of this version: copy it again when `/srv/a
 |---|---|
 | 0 | Every step is done or left out |
 | 1 | A step failed; the table says why, and the same command tries it again, twice at most |
-| 2 | Not started: a file, an option or the card cannot be read |
-| 3 | Stopped early |
+| 2 | Not started: a file, an option or the card cannot be read, or the folder cannot be made |
+| 3 | Stopped early, also when a file of the session cannot be written, such as on a full disk |
 | 4 | The card's memory was not free after a step |

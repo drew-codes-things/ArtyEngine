@@ -171,6 +171,7 @@ def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int, times_t
         measured = {"speeds": {kind: found["predicted_per_second"] for kind, found in timings.items()},
                     "drafted": {kind: found.get("draft_n", 0) for kind, found in timings.items()},
                     "accepted": {kind: found.get("draft_n_accepted", 0) for kind, found in timings.items()},
+                    "written": {kind: found.get("predicted_n") for kind, found in timings.items()},
                     "texts": {kind: said(reply) for kind, reply in replies.items()}}
         checks = run_checks(pool, runner, slots) if run == 0 else {}
         return {**measured, "checks": checks, "card_mb": runner.vram_mb() or None, "ram_mb": own_memory_mb(runner.process.pid)}
@@ -218,6 +219,11 @@ def drafts_of(rounds: list, kind: str) -> int:
     return sum(guessed["drafted"][kind] for _, guessed in rounds)
 
 
+def fewest_tokens(rounds: list, kind: str) -> int | None:
+    counts = [arm.get("written", {}).get(kind) for both in rounds for arm in both]
+    return None if None in counts else min(counts)
+
+
 def is_better_at_rest_while_thinking(rounds: list) -> bool:
     if THINKING not in rounds[0][0]["texts"] or gain_of(rounds, THINKING) >= -ACCEPTABLE_LOSS:
         return False
@@ -249,8 +255,9 @@ def judged(rounds: list) -> dict:
         why = (f"not used: measured {listed}; it needs +{WORTHWHILE_GAIN:.0%} in one kind in each of {MEASUREMENTS} measurements "
                f"and no loss over {ACCEPTABLE_LOSS:.0%} in another")
     plain, guessed = rounds[0]
-    return {"kinds": kinds, "measurements": measurements, "same_text": not differing, "differs": differing, "helps": helps,
-            "why": why, RESTS_WHILE_THINKING: rests, "extra_card_mb": difference_in_memory(plain["card_mb"], guessed["card_mb"]),
+    return {"kinds": kinds, "fewest_tokens": {kind: fewest_tokens(rounds, kind) for kind in shown}, "measurements": measurements,
+            "same_text": not differing, "differs": differing, "helps": helps, "why": why, RESTS_WHILE_THINKING: rests,
+            "extra_card_mb": difference_in_memory(plain["card_mb"], guessed["card_mb"]),
             "extra_ram_mb": difference_in_memory(plain["ram_mb"], guessed["ram_mb"])}
 
 

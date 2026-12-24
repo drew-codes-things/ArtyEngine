@@ -25,6 +25,7 @@ RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
 SMALL, BIG, EXPERTS = "small:1b", "big:14b", "mix:30b"
 TOTAL_MB, IDLE_MB = 12288, 300
 WAIT_SECONDS = 240
+MOST_SECONDS_WITHOUT_A_STEP = 60
 SCORING = """from dataclasses import dataclass
 @dataclass
 class Outcome:
@@ -160,8 +161,8 @@ class Bench:
         process = self.start(*options, models=models)
         return self.finish(process)
 
-    def finish(self, process: subprocess.Popen) -> tuple[int, str]:
-        said = process.communicate(timeout=WAIT_SECONDS)[0]
+    def finish(self, process: subprocess.Popen, seconds: float = WAIT_SECONDS) -> tuple[int, str]:
+        said = process.communicate(timeout=seconds)[0]
         return process.returncode, said
 
     def records(self) -> dict:
@@ -377,6 +378,7 @@ def test_a_wait_for_a_cooler_card_can_be_stopped(bench):
     assert code == 3 and "stopped by hand (SIGINT)" in said and bench.launches() == []
 
 
+@pytest.mark.time_limit(60)
 def test_a_card_that_does_not_cool_ends_the_session(bench, monkeypatch, capsys):
     for name, value in bench.environment.items():
         monkeypatch.setenv(name, value)
@@ -387,6 +389,18 @@ def test_a_card_that_does_not_cool_ends_the_session(bench, monkeypatch, capsys):
     limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000, start_c=60)
     assert session.Session(bench.folder, [session.Step("sizes:x", "sizes", "x")], {}, limits, 60).run() == session.STOPPED_EARLY
     assert "still at 61 C" in capsys.readouterr().err
+
+
+def test_the_limits_hold_while_the_card_cools(bench, monkeypatch, capsys):
+    for name, value in bench.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(session, "MOST_COOLING_SECONDS", 2)
+    monkeypatch.setattr(session.signal, "signal", lambda number, handler: None)
+    bench.card(temperature=81)
+    bench.folder.mkdir()
+    limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000, start_c=60)
+    assert session.Session(bench.folder, [session.Step("sizes:x", "sizes", "x")], {}, limits, 60).run() == session.STOPPED_EARLY
+    assert "the card is at 81 C and the limit is 80 C (while the card cooled)" in capsys.readouterr().err
 
 
 def test_a_long_session_offers_a_short_form_with_fewer_sizes_and_as_many_runs(bench):
@@ -462,7 +476,7 @@ def test_no_step_starts_while_something_speaks_against_it(bench, reason):
     else:
         http_json(f"{bench.live.url}/api/generate", {"model": "qwen3:14b"})
         wanted = "the live service has qwen3:14b loaded"
-    code, said = bench.run("--steps", "sizes")
+    code, said = bench.finish(bench.start("--steps", "sizes"), MOST_SECONDS_WITHOUT_A_STEP)
     assert code == 3 and wanted in said, said
     assert bench.launches() == [] and bench.is_as_it_was()
 
@@ -746,6 +760,44 @@ def test_a_linked_file_in_the_folder_is_refused_and_its_target_kept(bench, name)
     code, said = bench.run("--steps", "sizes")
     assert code == 2 and f"{bench.folder / name} is a link" in said, said
     assert target.read_text() == "{}" and bench.launches() == []
+
+
+def test_a_hard_link_planted_as_a_partial_file_is_replaced_and_its_target_kept(bench):
+    target = bench.tmp_path / "precious"
+    target.write_text("kept")
+    bench.folder.mkdir()
+    for name in ("results.json", "table.md", "made-folders.json"):
+        os.link(target, bench.folder / f"{name}.partial")
+    assert bench.run("--steps", "sizes")[0] == 0 and target.read_text() == "kept"
+    assert not list(bench.folder.glob("*.partial")) and target.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize("step, most_bytes, file", [("experts", 0, "results.json"), ("sizes", 0, "results.json"), ("sizes", 2500, "results.json")])
+def test_a_disk_without_room_is_told_in_a_sentence(bench, step, most_bytes, file):
+    bench.at_start_of_python(f"import resource\nresource.setrlimit(resource.RLIMIT_FSIZE, ({most_bytes}, {most_bytes}))\n")
+    code, said = bench.run("--steps", step)
+    assert code == 3 and "Traceback" not in said, said
+    assert f"stopped: {bench.folder / file} cannot be written or read (File too large). The same command goes on from here" in said, said
+    assert bench.is_as_it_was()
+
+
+def test_a_folder_that_cannot_be_made_is_told_in_a_sentence(bench):
+    bench.folder = Path("/proc/no-such-folder")
+    code, said = bench.run("--steps", "sizes")
+    assert code == 2 and f"not started: {bench.folder} cannot be written or read (No such file or directory)" in said and "Traceback" not in said, said
+
+
+def test_card_memory_that_stays_taken_is_told_also_when_nothing_can_be_written(bench, monkeypatch, capsys):
+    for name, value in bench.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(session.signal, "signal", lambda number, handler: None)
+    monkeypatch.setattr(session, "card_not_released", lambda backend, before: "4000 MiB are in use")
+    bench.folder.mkdir()
+    (bench.folder / "results.json").mkdir()
+    limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000)
+    step = session.Step("sizes:x", "sizes", "x", command=lambda url, output: ["false"], config={"no such setting": 1})
+    assert session.Session(bench.folder, [step], {}, limits, 60).run() == session.CARD_NOT_FREE
+    assert "4000 MiB are in use" in capsys.readouterr().err
 
 
 def test_a_hard_link_as_the_lock_keeps_its_contents(bench):

@@ -22,7 +22,7 @@ from arty_engine import gpu
 from coding_tasks import TASKS
 from long_context import (CHARACTERS_PER_TOKEN, CLEARLY_FAILED, SHORTEST_LENGTH, TOOL_CHAT, cases_of, characters, clearly_failed,
                           cut_by_the_server, is_right, longest_useful_prompt)
-from throughput import (UNAVAILABLE, generated_rate, is_amount, median_rate, median_seconds, prompt_rate, shown, token_total,
+from throughput import (UNAVAILABLE, fewest_tokens, generated_rate, is_amount, median_rate, median_seconds, prompt_rate, shown, token_total,
                         unavailable_count)
 
 TIMEOUT_SECONDS = 900
@@ -177,16 +177,17 @@ def speed(base: str, model: str, system_prompt: str, tools: list, context: int =
                                         "options": {"temperature": 0, "seed": 1, "num_ctx": context, "num_predict": STORY_TOKENS},
                                         "messages": [{"role": "user", "content": "Write a 500-word story about a lighthouse keeper."}]})
                for _ in range(SPEED_REPEATS)]
-    story_speeds = [generated_rate([story]) for story in stories]
+    story_speeds, fresh = [generated_rate([story]) for story in stories], [without_cached_tokens(long_cold)]
     return {
         "load_seconds": round(load_seconds, 2), "vram_mb": vram,
         "first_token_short_seconds": median_seconds(item["first_token_seconds"] for item in short),
-        "first_token_long_cold_seconds": round(long_cold["first_token_seconds"] or long_cold["wall_seconds"], 3),
+        "first_token_long_cold_seconds": first_word_after_reading(long_cold),
         "first_token_long_warm_seconds": round(long_warm["first_token_seconds"] or long_warm["wall_seconds"], 3),
-        "long_prompt_tokens": token_total([long_cold], "prompt_eval_count"), "prompt_tokens_per_second": shown(prompt_rate([long_cold]), [long_cold], "prompt_eval_count", "prompt_eval_duration", show_inputs),
+        "long_prompt_tokens": token_total([long_cold], "prompt_eval_count"), "prompt_tokens_read": token_total(fresh, "prompt_eval_count"),
+        "prompt_tokens_per_second": shown(prompt_rate(fresh), fresh, "prompt_eval_count", "prompt_eval_duration", show_inputs),
         "generate_tokens_per_second": shown(median_rate(story_speeds), stories, "eval_count", "eval_duration", show_inputs),
         "unavailable_speeds": unavailable_count(story_speeds),
-        "story_tokens": token_total(stories[-1:], "eval_count"),
+        "story_tokens": fewest_tokens(stories, "eval_count"),
     }
 
 
@@ -249,6 +250,16 @@ def was_read_cold(reply: dict) -> bool:
 def without_cached_tokens(reply: dict) -> dict:
     cached, count = reply.get("prompt_eval_cached_count"), reply.get("prompt_eval_count")
     return {**reply, "prompt_eval_count": count - cached} if is_amount(cached) and is_amount(count) else reply
+
+
+def first_word_after_reading(reply: dict):
+    seconds = reply["first_token_seconds"] or (reply["wall_seconds"] if reply.get("tools_used") else None)
+    return round(seconds, 3) if seconds and was_read_cold(reply) else UNAVAILABLE
+
+
+def median_first_word(replies: list[dict]):
+    times = [reply["first_token_seconds"] for reply in replies]
+    return median_seconds(times) if all(map(is_amount, times)) else UNAVAILABLE
 
 
 def ask_at_length(base: str, request: dict, length: int, cases: list, tools: list, least_recall: float, deadline: float,
@@ -411,11 +422,12 @@ def prompt_eval(base: str, model: str, system_prompt: str, context: int = DEFAUL
             order.append(name)
             problem = measure(attempt)
     entry = saved_prompt(base, model)[0]
-    first_words = {name: median_seconds(reply["first_token_seconds"] for reply in replies)
-                   for name, replies in (("read", read), ("memory", remembered), ("disk", restored))}
+    asked = {"read": read, "memory": remembered, "disk": restored}
+    first_words = {name: median_first_word(replies) for name, replies in asked.items()}
+    prompt_tokens = {name: fewest_tokens(replies, "prompt_eval_count") for name, replies in asked.items()}
     return {"tokens": entry.get("tokens"), "size_bytes": entry.get("size_bytes"), "read_seconds": entry.get("read_seconds"),
-            "restore_seconds": median_seconds(restore_seconds), "first_word_seconds": first_words, "tool_count": len(tools), "order": order,
-            "problem": problem, "stopped_early": stop()}
+            "restore_seconds": median_seconds(restore_seconds), "first_word_seconds": first_words, "prompt_tokens": prompt_tokens,
+            "tool_count": len(tools), "order": order, "problem": problem, "stopped_early": stop()}
 
 
 def safe_arithmetic(expression: str) -> str:
