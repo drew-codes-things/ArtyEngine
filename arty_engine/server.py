@@ -67,7 +67,7 @@ SUCCESS = {"status": "success"}
 LISTEN_BACKLOG = 1024
 PATHS_WITHOUT_A_KEY = ("/", "/health")
 MANAGING_PATHS = ("/api/delete", "/api/pull", "/api/create", "/api/copy", "/api/rename", "/api/load-test",
-                  "/api/guess-test", "/api/tune", "/api/logs")
+                  "/api/guess-test", "/api/tune", "/api/logs", "/api/extra-runtimes")
 KEY_NEEDED = "an API key is needed: send a valid one as Authorization: Bearer <key> or x-api-key"
 LAST_ANSWERS_SECONDS = 2
 MOST_LOG_FOLLOWERS = 8

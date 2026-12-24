@@ -132,7 +132,8 @@ def test_a_model_list_follows_an_old_name(tmp_path):
 
 @pytest.mark.parametrize("path,method", [("/api/delete", "DELETE"), ("/api/delete/", "DELETE"), ("/api/pull", "POST"), ("/api/create", "POST"),
                                          ("/api/copy", "POST"), ("/api/rename", "POST"), ("/api/load-test", "POST"),
-                                         ("/api/guess-test", "POST"), ("/api/tune", "POST"), ("/api/blobs/sha256:00", "POST"), ("/api/logs", "GET")])
+                                         ("/api/guess-test", "POST"), ("/api/tune", "POST"), ("/api/blobs/sha256:00", "POST"), ("/api/logs", "GET"),
+                                         ("/api/extra-runtimes", "GET"), ("/api/extra-runtimes", "POST")])
 def test_only_a_managing_key_changes_the_store_or_reads_logs(running, path, method):
     body = {} if method != "GET" else None
     status, answer = ask(running, path, PLAIN, body, method)

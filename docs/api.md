@@ -358,7 +358,8 @@ can't read that model's file is greyed out too.
 | `{"action": "use", "id": "extra-3", "model": "<model>"}` | The model runs on it from its next load; 409 with the reason when it can't |
 | `{"action": "normal", "model": "<model>"}` | The model runs on the normal runtime again |
 
-`install` and `use` answer 403 while `extra_runtimes` is not `true` in engine.json.
+`install` and `use` answer 403 while `extra_runtimes` is not `true` in engine.json. With
+[`api_keys`](configuration.md#api-keys) set, both routes need a key with `manage`.
 
 ## Model names
 
