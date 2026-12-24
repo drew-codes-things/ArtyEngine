@@ -394,8 +394,9 @@ def main(argv: list[str]) -> int:
         print(f"worker not started: {error}", file=sys.stderr)
         return 2
     signal.signal(signal.SIGTERM, exit_on_terminate)
+    signal.signal(signal.SIGINT, exit_on_terminate)
     try:
         return run(config)
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         log.error("%s", error)
         return 1

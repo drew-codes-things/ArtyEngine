@@ -6,13 +6,16 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from fake_store import build_store
 
 REPO = Path(__file__).resolve().parents[1]
 START_TIMEOUT_SECONDS = 20
 
 
-def test_sigterm_stops_the_engine_through_its_cleanup(tmp_path):
+@pytest.mark.parametrize("stopping_signal", [signal.SIGTERM, signal.SIGINT])
+def test_a_stopping_signal_stops_the_engine_through_its_cleanup(tmp_path, stopping_signal):
     config = tmp_path / "engine.json"
     config.write_text(json.dumps({"listen": "127.0.0.1:0", "store": str(tmp_path / "own"),
                                   "model_roots": [str(build_store(tmp_path / "other"))],
@@ -21,15 +24,15 @@ def test_sigterm_stops_the_engine_through_its_cleanup(tmp_path):
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     try:
         deadline = time.monotonic() + START_TIMEOUT_SECONDS
-        while "arty-engine" not in engine.stdout.readline():
+        while "VRAM budget" not in engine.stdout.readline():
             assert time.monotonic() < deadline and engine.poll() is None, "engine did not start"
-        engine.send_signal(signal.SIGTERM)
+        engine.send_signal(stopping_signal)
         output, _ = engine.communicate(timeout=START_TIMEOUT_SECONDS)
     finally:
         if engine.poll() is None:
             engine.kill()
     assert engine.returncode == 0
-    assert "stopping" in output
+    assert "stopping" in output and "Traceback" not in output
 
 
 def test_an_engine_with_no_models_says_so_and_points_at_the_migration_tool(tmp_path):

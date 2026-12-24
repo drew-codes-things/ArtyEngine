@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import signal
 import socket
 import struct
 import subprocess
@@ -208,6 +209,28 @@ def test_the_worker_command_refuses_bad_settings_before_starting():
     finished = subprocess.run([sys.executable, "-m", "arty_engine", "worker", "--listen", "nowhere"], cwd=REPOSITORY,
                               capture_output=True, text=True, timeout=30)
     assert finished.returncode == 2 and "worker not started" in finished.stderr
+
+
+def test_the_worker_command_says_in_one_line_that_the_cache_folder_cannot_be_made(tmp_path, fake_worker):
+    (tmp_path / "file").write_text("")
+    finished = subprocess.run([sys.executable, "-m", "arty_engine", "worker", "--listen", "127.0.0.1:1", "--worker-binary", str(fake_worker),
+                               "--cache-dir", str(tmp_path / "file" / "cache")], cwd=REPOSITORY, capture_output=True, text=True, timeout=30)
+    assert finished.returncode == 1 and "Traceback" not in finished.stderr
+    assert len(finished.stdout.splitlines()) == 1 and str(tmp_path / "file" / "cache") in finished.stdout
+
+
+def test_ctrl_c_stops_the_worker_command_without_a_traceback(fake_worker):
+    worker_command = subprocess.Popen([sys.executable, "-m", "arty_engine", "worker", "--listen", f"127.0.0.1:{free_port()}",
+                                       "--worker-binary", str(fake_worker)], cwd=REPOSITORY, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT, text=True)
+    try:
+        assert "rpc worker on" in worker_command.stdout.readline()
+        worker_command.send_signal(signal.SIGINT)
+        output, _ = worker_command.communicate(timeout=20)
+    finally:
+        if worker_command.poll() is None:
+            worker_command.kill()
+    assert worker_command.returncode == 0 and "Traceback" not in output
 
 
 class EchoServer:

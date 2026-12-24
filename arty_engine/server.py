@@ -1632,6 +1632,7 @@ def serve(config: Config, settings_file: str = "") -> None:
         raise SystemExit(f"cannot listen on {config.listen}: {reason_of(error)}") from error
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, exit_on_terminate)
+    signal.signal(signal.SIGINT, exit_on_terminate)
     try:
         warn_when_no_models(engine.store, config)
         log_backend(backend, engine.pool.memory())
