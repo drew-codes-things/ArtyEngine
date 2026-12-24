@@ -564,6 +564,18 @@ def test_a_held_model_that_is_unloaded_during_the_failed_load_stays_away(shared,
     assert shared.engine.pool.loaded() == [] and shared.launcher.launched[-1].returncode is not None
 
 
+def test_a_held_model_comes_back_when_another_one_is_unloaded_during_the_failed_load(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+
+    def fail_when(arguments):
+        if loads_with(2048)(arguments):
+            shared.engine.pool.unload(EMBEDDER)
+        return loads_with(2048)(arguments)
+    shared.launcher.fail_when = fail_when
+    assert ask_for_context(shared, PLAIN, 2048)[0] == 500
+    assert [runner.name for runner in shared.engine.pool.loaded()] == [CHAT] and seconds_held(shared) == [3600]
+
+
 def test_a_held_model_that_makes_way_for_its_new_files_during_the_failed_load_stays_away(shared):
     ask_for_context(shared, OTHER, 4096, keep_alive="1h")
 
