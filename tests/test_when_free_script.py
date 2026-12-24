@@ -9,6 +9,7 @@ import pytest
 WHEN_FREE_SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "container" / "when-free.sh"
 SLICE_ENGINE_SCRIPT = WHEN_FREE_SCRIPT.with_name("slice-engine.sh")
 SCRIPT_TIMEOUT_SECONDS = 60
+MOST_KEPT_BYTES = 4096
 MOST_REFUSALS = 40
 WAITS = [1, 2, 4, 8, 16, 32] + [60] * 33
 REFUSED = 3
@@ -64,6 +65,31 @@ def test_the_command_runs_once_the_card_is_free_and_its_exit_code_is_passed_on(w
     finished, waits = when_free(f"[ $count -gt 2 ] || {{ echo '{HELD}' >&2; exit {REFUSED}; }}; echo done; echo said >&2; exit {code}")
     assert (finished.returncode, finished.stdout, waits) == (code, "done\n", [1, 2])
     assert finished.stderr == f"{HELD}\n{HELD}\nsaid\n"
+
+
+def test_a_child_that_keeps_the_output_of_a_refused_command_does_not_hold_up_the_next_try(when_free):
+    command = (f"[ $count -lt 3 ] || exit 0; /bin/sleep 300 > /dev/null & echo $! >> children; echo \"held by process $count\" >&2; exit {REFUSED}")
+    said = when_free.folder / "said"
+    try:
+        with open(said, "w") as errors:
+            finished = subprocess.run(["bash", str(WHEN_FREE_SCRIPT), "bash", "-c", COUNTS_ITS_STARTS + command], cwd=when_free.folder,
+                                      env=when_free.environment, stderr=errors, timeout=SCRIPT_TIMEOUT_SECONDS)
+    finally:
+        for child in (when_free.folder / "children").read_text().split():
+            os.kill(int(child), signal.SIGKILL)
+    assert finished.returncode == 0 and said.read_text() == "held by process 1\nheld by process 2\n"
+    assert (when_free.folder / "waits").read_text().split() == ["1", "1"]
+
+
+def test_a_command_that_says_a_lot_fills_no_disk_and_is_heard_in_full(when_free):
+    finished, _ = when_free("head -c 1000000 /dev/zero | tr '\\0' x >&2; read -t 1 <> <(:); cat \"$TMPDIR\"/* 2> /dev/null | wc -c")
+    assert len(finished.stderr) == 1_000_000 and int(finished.stdout) <= MOST_KEPT_BYTES
+
+
+def test_only_the_first_part_of_a_long_refusal_is_said_again(when_free):
+    finished, waits = when_free(f"head -c 10000 /dev/zero | tr '\\0' x >&2; echo >&2; exit {REFUSED}")
+    assert waits == WAITS and finished.stderr.splitlines() == ["x" * 10_000] * MOST_REFUSALS + [
+        f"gave up after {MOST_REFUSALS} equal refusals: {'x' * MOST_KEPT_BYTES}"]
 
 
 def test_a_stop_that_reaches_the_whole_group_leaves_the_command_its_output(when_free):
