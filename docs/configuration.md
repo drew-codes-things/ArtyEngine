@@ -319,11 +319,13 @@ for), `problems` (the last reason nothing was saved or restored, per model) and 
 ## Guessing ahead
 
 The runtime can guess the next words by looking them up in the chat itself, which can help when an answer repeats text
-it was given, as a code edit or a rewrite does. No second model is involved. `guess_ahead` in `model_settings` says
-whether a model uses it:
+it was given, as a code edit or a rewrite does. No second model is involved. Some model files also carry extra prediction
+layers, with which the runtime can draft the next words of any text. `guess_ahead` in `model_settings` says whether a
+model guesses:
 
 - `auto` (the default): off until the model has been measured on this machine, then on only when the measurement says so;
-- `on`: on, whatever a measurement says;
+- `on`: the lookup in the chat is on, whatever a measurement says. Prediction layers are only ever switched on by `auto`
+  after a measurement, or by hand with `spec_type` in `speculative`;
 - `off`: off.
 
 The engine does not assume what the runtime calls this. It reads the runtime's `--help` and takes the option whose list
@@ -342,9 +344,24 @@ Nothing is measured until the owner asks:
 ```bash
 python -m arty_engine guess-test <model>
 curl -s localhost:11438/api/guess-test -d '{"model": "<model>"}'
+python -m arty_engine guess-test <model> --type ngram-mod --type draft-mtp
+curl -s localhost:11438/api/guess-test -d '{"model": "<model>", "types": ["ngram-mod", "draft-mtp"]}'
 ```
 
-The test unloads every idle model, then loads this one twelve times, by turns without and with guessing, and asks at
+Any type of guessing the runtime's `--help` lists can be compared: the `ngram-` ones, which look words up in the chat, and
+the `draft-` ones, the drafters. Without `types` the test compares the lookup named above and every drafter this model
+can use:
+
+- a drafter with `mtp` in its name needs prediction layers in the model file (the header names them and the tensors are
+  there);
+- every other drafter needs a second model, so it is compared only when `speculative` names a `draft` for the model. What
+  is set by hand wins, so such a test shows the speeds, records nothing and switches nothing on.
+
+A type that the help does not list, or that this model cannot use, answers 409 with the reason. The best type that passes
+the rule below is the one `auto` uses; `types` in the answer has the result of each. A later test
+of the model replaces the result of the one before. With `tune` only the lookup is tried.
+
+The test unloads every idle model, then loads this one twelve times, by turns without and with guessing (six more for each further type), and asks at
 temperature 0 with the same seed: a code edit, a rewrite and a free question, in short answers. Each pair of loads gets
 prompts of its own, of the same length and kind, so no runtime is asked the same thing twice, and the first answer after
 each load is thrown away. The runs make two separate measurements of three runs each way, judged on their medians. It
@@ -358,6 +375,14 @@ runs, and the answers were the same text with and without it. The same compariso
 them, a tool call and a thinking answer, and with `parallel` above 1 for requests running together (`auto` is
 measured with one slot, the number a model that guesses gets). A difference or a failure in any of these keeps `auto` off for the model, with the reason in the status. `on` is the owner's own choice
 and stays on; the status then says that the answers differed.
+
+When a drafter is compared and the model can think, thinking is timed as a kind of text of its own, once as it is and once
+with a request that asks for no guesses. When drafting is over 3% slower while thinking, and the runtime made no guesses
+in the second request and was not slower there, the drafter rests in chats that think and that loss does not count
+against it. When the runtime does not follow the request, the loss counts and the drafter stays off. The engine cannot
+change this in the middle of an answer, so a resting drafter rests for the whole answer. It does so for `/api/chat`,
+`/api/generate` and `/v1/chat/completions`, in every chat that does not switch thinking off (`think: false`, or
+`enable_thinking: false` in `chat_template_kwargs`); other routes keep the guesses.
 
 A result belongs to the model file, the card, the runtime version and the settings the runtime was started with (such as
 `parallel`, `kv_cache_type`, `gpu_layers`, rope scaling, `extra_args`, the context settings and the runtime's own environment
