@@ -38,8 +38,8 @@ from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
 from .model_settings import (AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, INSIDE_LAYERS,
                              LIST_SEPARATOR, LOADS_WITH, NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
-                             SPLIT_MODE, CardShare, card_shares, expert_cache_refusal, layout_arguments, layout_for, run_arguments,
-                             run_settings, sizing_slots, split_layout, split_refusal, whole_split_refusal)
+                             SPLIT_MODE, CardShare, card_shares, expert_cache_refusal, extra_args_refusal, layout_arguments, layout_for,
+                             run_arguments, run_settings, sizing_slots, split_layout, split_refusal, whole_split_refusal)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
@@ -1778,6 +1778,8 @@ class RunnerPool:
         runtime, mode, cache_types = pair
         if self.refused_splits.holds(runtime, mode, [plan.model.architecture], SPLIT_MODE):
             return whole_split_refusal(mode, plan.model.architecture)
+        if self.refused_splits.refuses_extra_args(runtime, mode, plan.model.architecture, plan.extra_args):
+            return extra_args_refusal(mode)
         return split_refusal(mode, cache_types) if self._is_refused(plan, pair, CACHE_TYPE) else ""
 
     def _is_refused(self, plan: LaunchPlan, pair: tuple[str, str, list[str]], part: str) -> bool:
@@ -1795,6 +1797,8 @@ class RunnerPool:
         if part == SPLIT_MODE or names_one_kind_of_model(runtime_log, part, plan.model.architecture):
             details = [*details, plan.model.architecture]
         self.refused_splits.note(runtime, mode, details, part)
+        if part == EXPERT_CACHE and plan.extra_args and not self._uses_expert_cache(plan):
+            self.refused_splits.note_extra_args(runtime, mode, plan.model.architecture, plan.extra_args)
 
     def _without_what_is_refused(self, plan: LaunchPlan) -> LaunchPlan:
         return self._without_refused_expert_cache(self._by_layers_if_refused(plan))

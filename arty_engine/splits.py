@@ -70,6 +70,7 @@ class SplitRefusals:
         self.path = path
         self.lock = threading.Lock()
         self.refused = self._read()
+        self.extra_args_refused_in_this_run: set[tuple] = set()
 
     def _read(self) -> set[tuple]:
         try:
@@ -90,6 +91,14 @@ class SplitRefusals:
     def holds(self, runtime: str, mode: str, details: list[str], part: str = CACHE_TYPE) -> bool:
         with self.lock:
             return (runtime, mode, part, *details) in self.refused
+
+    def refuses_extra_args(self, runtime: str, mode: str, architecture: str, extra_args: list) -> bool:
+        with self.lock:
+            return (runtime, mode, architecture, *map(str, extra_args)) in self.extra_args_refused_in_this_run
+
+    def note_extra_args(self, runtime: str, mode: str, architecture: str, extra_args: list) -> None:
+        with self.lock:
+            self.extra_args_refused_in_this_run.add((runtime, mode, architecture, *map(str, extra_args)))
 
     def note(self, runtime: str, mode: str, details: list[str], part: str = CACHE_TYPE) -> None:
         with self.lock:

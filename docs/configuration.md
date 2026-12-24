@@ -740,8 +740,9 @@ Which cache types a split refuses is not known beforehand, so the engine finds o
 with `row` or `tensor`, the model is loaded by layers instead, and the engine log and `split_note` in `/api/ps` say so.
 Its saved tuning is used there too, but without `expert_split` and `expert_cache` when the log names no refusal, as those
 were measured for the other split; when it does not load with the tuning, it is loaded without. So a split that never
-starts costs one start more, or two with a saved tuning. Fewer automatic slots are then tried by layers only. On one card
-all this is done only for a refusal the runtime's log names.
+starts costs one start more, or two with a saved tuning. With an expert cache that is refused, the split is first tried
+again without the cache, which makes it up to two starts more, or up to four with a saved tuning. Fewer automatic slots are
+then tried by layers only. On one card all this is done only for a refusal the runtime's log names.
 
 A refusal is kept in `state_dir/refused_splits.json` for that runtime program (its path, size and time), and only for the
 part the log names beside the split:
@@ -749,7 +750,10 @@ part the log names beside the split:
 - the cache type: later loads with it go straight to layers, tuning skips it and `gpu-layout` suggests layers;
 - the split itself: the same, for models of that architecture;
 - the [expert cache](#often-used-experts-on-the-card): the split stays and the model loads without the expert cache.
-  `expert_cache_note` in `/api/ps` says so, or `why` under `tuned` when the cache came from a tuning.
+  `expert_cache_note` in `/api/ps` says so, or `why` under `tuned` when the cache came from a tuning. An expert cache in
+  `extra_args` is the exception: the engine does not take arguments out of it, so the model loads by layers with them. That
+  is remembered until the engine stops, so the first load costs one start more (two with a saved tuning) and later loads
+  with the same `extra_args` none.
 
 A refusal of a cache type or of the expert cache that names a kind of model is kept for models of that architecture only.
 A lack of memory is never kept, nor is a line that names another reason. When the log speaks of memory, a size or room

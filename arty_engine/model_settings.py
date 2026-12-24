@@ -343,6 +343,11 @@ def whole_split_refusal(mode: str, architecture: str) -> str:
     return f"this runtime does not start with {SPLIT_MODE} {mode} for {architecture} models; set {SPLIT_MODE} to {BY_LAYER}"
 
 
+def extra_args_refusal(mode: str) -> str:
+    return (f"this runtime did not start with {SPLIT_MODE} {mode} and the extra_args of this model together; set {SPLIT_MODE} to "
+            f"{BY_LAYER}, or take the expert cache out of extra_args")
+
+
 def expert_cache_refusal(mode: str) -> str:
     return (f"this runtime does not start with {SPLIT_MODE} {mode} and an expert cache together; "
             f"to use {EXPERT_CACHE_MB}, set {SPLIT_MODE} to {BY_LAYER}")

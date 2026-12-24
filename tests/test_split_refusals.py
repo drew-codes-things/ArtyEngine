@@ -184,6 +184,52 @@ def test_a_cache_named_in_extra_args_is_not_taken_out(tmp_path, known):
     pool.shutdown()
 
 
+def test_a_split_that_refuses_extra_args_costs_one_start_in_a_run(tmp_path, known):
+    settings = {"extra_args": {"mix": [OPTION, "64"]}, "model_settings": {"mix": {"split_mode": "tensor"}, OTHER: {"split_mode": "tensor"}}}
+    pool, launcher = pool_with_cache(tmp_path, NoCacheWithASplit(), **settings)
+    for _ in range(2):
+        assert "did not start with split_mode tensor and the extra_args" in load_once(pool).plan.split_note
+        pool.unload(MODEL)
+    assert launcher.tried == [("tensor", "64"), ("layer", "64"), ("layer", "64")]
+    assert load_once(pool, OTHER).plan.split_note == "" and launcher.tried[-1] == ("tensor", None)
+    pool.config.extra_args = {"mix": ["--made-up-flag"]}
+    assert load_once(pool).plan.split_note == "" and launcher.tried[-1] == ("tensor", None)
+    pool.shutdown()
+    pool, launcher = pool_with_cache(tmp_path, NoCacheWithASplit(), **settings)
+    load_once(pool)
+    assert launcher.tried == [("tensor", "64"), ("layer", "64")]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("says", [b"stopped\n", b"split mode tensor: moe cache is not supported, out of device mem\n"])
+def test_extra_args_that_failed_without_a_clear_refusal_are_tried_again(tmp_path, known, says):
+    launcher = NoCacheWithASplit()
+    launcher.says = says
+    pool, launcher = pool_with_cache(tmp_path, launcher, extra_args={"mix": [OPTION, "64"]}, **BY_TENSOR)
+    for _ in range(2):
+        load_once(pool)
+        pool.unload(MODEL)
+    assert launcher.tried == [("tensor", "64"), ("layer", "64")] * 2
+    pool.shutdown()
+
+
+class RefusesTheCacheOnlyWithoutTheTuning(NoCacheWithASplit):
+    def __call__(self, arguments, **kwargs):
+        self.says = b"stopped\n" if value_of(arguments, "-ub") == "256" else NO_CACHE_WITH_IT
+        return super().__call__(arguments, **kwargs)
+
+
+def test_a_split_that_never_starts_costs_up_to_four_starts_more(tmp_path, known):
+    launcher = RefusesTheCacheOnlyWithoutTheTuning()
+    launcher.fails = lambda arguments: last_split(arguments) == "tensor"
+    pool, launcher = pool_with_cache(tmp_path, launcher, model_settings={"mix": BY_HAND})
+    save_winner(pool, {"batch": 1024, "ubatch": 256})
+    load_once(pool)
+    assert [(*tried, value_of(command, "-ub")) for tried, command in zip(launcher.tried, launcher.commands)] == [
+        ("tensor", "64", "256"), ("tensor", "64", "512"), ("tensor", None, "256"), ("tensor", None, "512"), ("layer", "64", "256")]
+    pool.shutdown()
+
+
 @pytest.mark.parametrize("winner, kept, why", [
     ({**LAYOUT, EXPERT_CACHE_MB: 64}, {}, tuning.WINNER_FOR_ANOTHER_SPLIT), ({EXPERT_CACHE_MB: 64}, {}, tuning.WINNER_FOR_ANOTHER_SPLIT),
     ({**LAYOUT, EXPERT_CACHE_MB: 64, "batch": 1024, "ubatch": 256}, {"batch": 1024, "ubatch": 256}, tuning.WINNER_USED)])
