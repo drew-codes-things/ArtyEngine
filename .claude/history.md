@@ -1,0 +1,9 @@
+## 2026-12-24 - Seven small points: check, session plan, stop signals and three tests
+**Status:** DONE
+**Branch/commit:** j/batch4-24dec @ 52a1fd4 to the commit before this entry
+**Changed:** `arty_engine/readiness.py`, `arty_engine/stopping.py`, `arty_engine/runner.py`, `arty_engine/server.py`, `arty_engine/worker.py`, `bench/session.py`, two pages in `docs/`, tests
+**What:** `check` names a missing library behind any path length, in glibc's and musl's wording, with the package for Debian, Fedora, Arch and Alpine. A missing `--support` folder stops the plan. A second stop signal ends a slow runtime at once, in the engine and the worker, and a third is harmless. The tests pass in a temporary folder others may write to.
+**Why / decisions:** Later stop signals only set a mark, because an exception could break off the cleanup at any point. The pool keeps every started runtime, since one that another thread was ending was in no list. The hanging-listing test had timed the whole check: on a crowded core that passes 30 s although the listing is given up in time, so the stand-in now marks a full 30 s hang instead.
+**Verified by:** Full suite in two lanes: 5212 passed, 57 skipped, 3 failed on a stub of a name that had moved; stub corrected, both modules and test_shutdown.py then 181 passed. New tests red on the old code or with the fix taken out. Hanging-listing test beside a busy loop: 50 of 50 green; with 18 loops on its core the old test red, the new one green.
+**Not verified:** Package names on real Fedora, Arch and Alpine systems (from knowledge, no other machine was asked). Real card runtimes. Windows. The full suite was not repeated after the stub was corrected.
+**Left open:** `test_a_hanging_version_question_is_given_the_short_limit` also times a whole check (15 s). A first signal in the moments before the engine sets its handlers still ends it without cleanup.
