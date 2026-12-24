@@ -6,6 +6,7 @@ import os
 import re
 import shlex
 import subprocess
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -16,6 +17,7 @@ from .runtime import SERVER, locate_binary
 from .scrub import scrub
 from .server import SETTINGS_ERRORS, address_error, read_settings, reason_of
 from .store import ModelStore, roots_in_older_layout
+from .wsl import runtime_environment
 
 OK, MISSING, NOTE = "ok", "missing", "note"
 BUILD_FOR = {CPU: "linux-x64", CUDA: "linux-cuda-12.8-x64", ROCM: "linux-rocm-10.0-x64", VULKAN: "linux-vulkan-x64"}
@@ -25,6 +27,8 @@ VERSION_QUESTION = "--version"
 VERSION_TIMEOUT_SECONDS = 10
 VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
 MOST_QUOTED_CHARS = 200
+MOST_READ_BYTES = 65_536
+MOST_SEARCHED_CHARS = 1000
 ACCOUNT_HINT = "correct the settings file, or run the check as the account the engine runs as"
 LOOPBACK = "127.0.0.1"
 SERVER_NAME = "arty-engine/"
@@ -51,20 +55,38 @@ def quoted_line(line: str) -> str:
     return "".join(character if character.isprintable() else " " for character in scrub(line)).strip()[:MOST_QUOTED_CHARS]
 
 
+def read_answer(process: ProcessGroup, has_expired: threading.Event) -> bytes:
+    def stop_late() -> None:
+        has_expired.set()
+        process.kill()
+
+    timer = threading.Timer(VERSION_TIMEOUT_SECONDS, stop_late)
+    timer.start()
+    try:
+        output = process.stdout.read(MOST_READ_BYTES)
+        if len(output) == MOST_READ_BYTES:
+            process.kill()
+        process.wait()
+    finally:
+        timer.cancel()
+    return output
+
+
 def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
     folders = [*backend.library_path, str(binary.resolve().parent)]
+    has_expired = threading.Event()
     try:
         with ProcessGroup([str(binary), VERSION_QUESTION], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          env={**os.environ, "LD_LIBRARY_PATH": ":".join(folders)}, start_new_session=True) as process:
-            try:
-                output, _ = process.communicate(timeout=VERSION_TIMEOUT_SECONDS)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                return "", f"there was no answer within {VERSION_TIMEOUT_SECONDS} seconds"
+                          env=runtime_environment(folders, backend.name), start_new_session=True) as process:
+            output = read_answer(process, has_expired)
     except OSError as error:
         return "", error.strerror or str(error)
+    if has_expired.is_set():
+        return "", f"there was no answer within {VERSION_TIMEOUT_SECONDS} seconds"
+    if len(output) == MOST_READ_BYTES:
+        return "", f"it wrote {MOST_READ_BYTES} bytes and more, which no runtime does"
     lines = [line for line in output.decode(errors="replace").splitlines() if line.strip()]
-    version = next((line for line in lines if VERSION_LINE.search(line)), "")
+    version = next((line for line in lines if VERSION_LINE.search(line[:MOST_SEARCHED_CHARS])), "")
     if version and process.returncode == 0:
         return quoted_line(version), ""
     said = f"said: {quoted_line(lines[-1])}" if lines else "said nothing"

@@ -6,7 +6,7 @@ from threading import Thread
 
 import pytest
 
-from arty_engine import readiness
+from arty_engine import readiness, wsl
 from arty_engine.backend import Backend
 from arty_engine.config import Config
 from standalone_engine import StandaloneEngine
@@ -79,6 +79,26 @@ def test_the_check_gives_the_runtime_the_question_alone_and_the_folders_of_a_lau
     engine.write_settings(library_path=["/one", "/two"])
     line = lines_of(engine.check())["runtime"]
     assert line.endswith(f"version 7 asked with --version in /one:/two:{engine.runtime_folder}")
+
+
+@pytest.mark.parametrize("word", ["version ", "x"])
+def test_the_check_reads_only_the_start_of_an_answer_without_end(engine, word):
+    put_a_server(engine, f"#!/bin/sh\nexec yes '{word * 200}'\n")
+    started = time.monotonic()
+    line = lines_of(engine.check())["runtime"]
+    assert line.startswith("missing") and f"it wrote {readiness.MOST_READ_BYTES} bytes and more" in line
+    assert time.monotonic() - started < readiness.VERSION_TIMEOUT_SECONDS
+
+
+def test_the_check_asks_with_the_libraries_a_launch_through_wsl_gets(tmp_path, monkeypatch):
+    monkeypatch.setattr(wsl, "reaches_the_card", lambda _backend: True)
+    monkeypatch.setattr(wsl, "card_choice", dict)
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/usr/lib/wsl/lib")
+    server = tmp_path / "server"
+    server.write_text('#!/bin/sh\necho "version 7 in $LD_LIBRARY_PATH"\n')
+    server.chmod(0o755)
+    backend = Backend(name="rocm", reason="test", runner_binary=str(server), library_path=("/one",))
+    assert readiness.ask_version(server, backend) == (f"version 7 in /usr/lib/wsl/lib:/one:{tmp_path}", "")
 
 
 def test_the_check_stops_a_runtime_that_never_answers_with_everything_it_started(tmp_path, monkeypatch):

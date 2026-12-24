@@ -1,12 +1,13 @@
 # Use it with any program
 
 ArtyEngine works on its own. Any program that can talk to an OpenAI-style server can use it: give the program the
-engine's address, any text as the key, and the name of a model. Nothing else has to be installed or running.
+engine's address, any text as the key (as long as you have set no keys), and the name of a model. Nothing else has to be
+installed or running.
 
 | What the program asks for | What to give it |
 |---|---|
 | Base URL, API base, endpoint | `http://127.0.0.1:11438/v1` |
-| API key | Any text, such as `none` ([why](#the-key)) |
+| API key | Any text, such as `none`, until you set keys ([why](#the-key)) |
 | Model | A name from `GET /v1/models` |
 
 ## From nothing to a first answer
@@ -102,9 +103,11 @@ Programs that speak the common `/api` local-model protocol use `http://127.0.0.1
 
 ## The key
 
-The engine has no key of its own and does not check the one a program sends, so any text works. That is safe only
-because it listens on this machine alone. Before you let other machines reach it, put a reverse proxy that asks for a
-login or a key in front of it ([security.md](security.md)).
+As it comes, the engine asks for no key and does not check the one a program sends, so any text works. That is safe only
+because it listens on this machine alone. Before you let other machines reach it, set keys, one for each program:
+`python3 -m arty_engine key <name>` makes one and says what to add to the settings
+([configuration.md](configuration.md#api-keys)). From then on every request needs a valid key, also from this machine.
+What else to think of is in [security.md](security.md).
 
 ## What differs from the usual interface
 
