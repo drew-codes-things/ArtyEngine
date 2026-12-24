@@ -2,11 +2,12 @@ import math
 import re
 
 from .backend import Backend
-from .gpu import NVIDIA_BACKENDS, Card, GpuMemory, cards_by_uuid, named_devices, names_cards_by_uuid
-from .model_settings import LIST_SEPARATOR, NO_SPLIT, CardShare
+from .gpu import NVIDIA_BACKENDS, Card, CardLink, GpuMemory, cards_by_uuid, named_devices, names_cards_by_uuid
+from .model_settings import BY_LAYER, BY_TENSOR, LIST_SEPARATOR, NO_SPLIT, CardShare
 
 NO_DEVICE = "none"
-BY_LAYER = "layer"
+SLOWEST_FAST_LINK = CardLink(generation=3, width=16)
+LONGEST_USUAL_CONTEXT = 32768
 BETWEEN_WEIGHTS = re.compile("[,/]+")
 
 
@@ -28,13 +29,16 @@ def last_value(arguments: list[str], flags: tuple[str, ...]) -> str:
     return last
 
 
+def are_alike(cards: list[Card]) -> bool:
+    return len({(card.name, card.memory and card.memory.total_mb) for card in cards}) == 1
+
+
 def visible_in_order(cards: list[Card], backend: Backend, environment) -> tuple[list[Card], bool]:
     limit = environment.get(backend.card_list_variable)
     listed = cards_by_uuid(cards, [card.id for card in cards], limit) if names_cards_by_uuid(limit) else None
     if listed:
         return listed, True
-    alike = len({(card.name, card.memory and card.memory.total_mb) for card in cards}) == 1
-    return cards, alike or backend.name not in NVIDIA_BACKENDS
+    return cards, are_alike(cards) or backend.name not in NVIDIA_BACKENDS
 
 
 def split_weights(split: str) -> list[float] | None:
@@ -119,3 +123,20 @@ def room_mb(shares: tuple[CardShare, ...], cards: list[Card], returned_mb: dict[
     returned = returned_mb or {}
     return int(min(min(memory.total_mb, memory.free_mb + returned.get(share.id, 0)) / share_on(shares, {share.id})
                    for share, memory in zip(shares, memories)))
+
+
+def suggested_split_mode(cards: list[Card], links: dict[str, CardLink], context: int, refusal: str = "") -> tuple[str, str]:
+    if not are_alike(cards):
+        return BY_LAYER, "the cards are not alike"
+    if any(card.id not in links for card in cards):
+        return BY_LAYER, "the speed of a card's link is unknown"
+    slowest = min((links[card.id] for card in cards), key=lambda link: link.speed)
+    described = f"PCIe {slowest.generation} x{slowest.width}"
+    if slowest.speed < SLOWEST_FAST_LINK.speed:
+        return BY_LAYER, f"a card's link is slow ({described})"
+    if context > LONGEST_USUAL_CONTEXT:
+        return BY_LAYER, f"a context above {LONGEST_USUAL_CONTEXT} is for very long prompts"
+    if refusal:
+        return BY_LAYER, refusal
+    return BY_TENSOR, (f"the cards are alike and their links are fast ({described}), so replies should be quicker "
+                       "(not tried on two real cards)")

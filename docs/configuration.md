@@ -713,10 +713,36 @@ its `model_settings`:
   the engine itself runs with `CUDA_VISIBLE_DEVICES` (`cuda`) or `ROCR_VISIBLE_DEVICES` (`rocm`), that variable must list
   card ids, not numbers, and only those cards can be chosen. On `rocm`, `HIP_VISIBLE_DEVICES` and `CUDA_VISIBLE_DEVICES`
   must not be set.
-- `devices`, `tensor_split`, `split_mode`, `main_gpu` and `rpc: always` can't stand beside a chosen card, and such a model
+- `devices`, `tensor_split`, `main_gpu` and `rpc: always` can't stand beside a chosen card, nor can `split_mode`, except to
+  say [how to split](#how-a-model-is-split-over-cards) over a list of cards. Such a model
   never uses RPC workers. A request's `main_gpu` is ignored for it. A split counts as a layout set by hand, so it gets no
   [automatic context size](#automatic-context-size).
 - Older engines refuse to start with `gpu` in `model_settings`; take it out before going back to one.
+
+### How a model is split over cards
+
+Not tried on two real cards: the choices below are tested with made-up cards and a stand-in runtime only.
+
+A split is by layers unless `split_mode` says `row` or `tensor`, which split inside each layer. For a model it splits,
+`gpu-layout` also suggests the kind of split and says why on the same line:
+
+- `tensor`, for quick replies, when the cards are alike (same name and memory) and each has a link at least as fast as
+  PCIe 3 x16.
+- `layer` in every other case: unlike cards, a slower link, a link whose speed is unknown, or a context above 32768
+  tokens, which is for very long prompts.
+
+The link is the highest PCIe generation and the present width the driver reports, on `rocm` the slowest step between
+card and computer. Through WSL it is unknown.
+
+Which cache types a split refuses is not known beforehand, so the engine finds out when the runtime starts. When it exits
+with `row` or `tensor`, the model is loaded by layers instead, and the engine log and `split_note` in `/api/ps` say so.
+Its saved tuning is used there too, but without `expert_split` when the log names no refusal, as that was measured for the
+other split; when it does not load with the tuning, it is loaded without. So a split that never starts costs one start more,
+or two with a saved tuning. Fewer automatic slots are then tried by layers only. On one card all this is done only for a
+refusal the runtime's log names. When the log names the split and the cache as the reason, and not a lack of memory, that
+pair is kept in `state_dir/refused_splits.json` for that runtime program (its path, size and time): later loads go straight
+to layers, tuning skips the cache type and `gpu-layout` suggests layers. An updated runtime is asked again. To try such a
+pair again with the same one, remove the file with the engine stopped.
 
 ## Remote models (outside OpenAI-compatible servers)
 

@@ -5,15 +5,15 @@ import os
 import sys
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from .autoctx import usable_mb
-from .cards import choosable_cards, listed_card_status
+from .cards import choosable_cards, listed_card_status, suggested_split_mode
 from .config import load_config
 from .gguf import GgufError
 from .gpu import Card
 from .keys import client_headers
-from .model_settings import ANY_CARD, GPU_CHOICE, RPC_ALWAYS, SET_BY_POSITION
+from .model_settings import ANY_CARD, BY_LAYER, BY_TENSOR, GPU_CHOICE, RPC_ALWAYS, SPLIT_MODE, set_by_position
 from .rename import error_text
 from .runner import is_laid_out_on_the_cpu
 from .store import ModelNotFound
@@ -21,6 +21,7 @@ from .store import ModelNotFound
 log = logging.getLogger("arty-engine.layout")
 
 REQUEST_TIMEOUT_SECONDS = 120
+SPLIT_WORDS = {BY_LAYER: "by layers", BY_TENSOR: "inside each layer"}
 UNREADABLE_MODEL = (ModelNotFound, GgufError, OSError, ValueError, RecursionError)
 
 
@@ -33,6 +34,7 @@ class Need:
     is_main: bool = False
     is_configured: bool = False
     obstacle: str = ""
+    split_refusal: str = ""
 
 
 @dataclass(frozen=True)
@@ -40,10 +42,16 @@ class Placement:
     need: Need
     gpu: object
     why: str
+    split_mode: str | None = None
+
+    @property
+    def settings(self) -> dict:
+        kind = {SPLIT_MODE: self.split_mode} if self.split_mode not in (None, BY_LAYER) else {}
+        return {GPU_CHOICE: self.gpu, **kind}
 
     def describe(self) -> dict:
         return {"model": self.need.model, "needed_mb": self.need.needed_mb, "context_length": self.need.context,
-                "now": self.need.now, GPU_CHOICE: self.gpu, "why": self.why}
+                "now": self.need.now, GPU_CHOICE: self.gpu, SPLIT_MODE: self.split_mode, "why": self.why}
 
 
 def in_order_of_claim(need: Need) -> tuple:
@@ -95,7 +103,7 @@ def placements(needs: list[Need], room: dict[str, int], overhead_mb: int) -> lis
 
 
 def obstacle_to_choosing(plan) -> str:
-    by_position = [key for key in SET_BY_POSITION if key in plan.settings]
+    by_position = set_by_position(plan.settings)
     if by_position:
         return f"its {', '.join(by_position)} in model_settings already lays it out"
     if plan.settings.get("rpc") == RPC_ALWAYS:
@@ -113,10 +121,20 @@ def need_of(pool, model) -> Need:
         return Need(**known, obstacle=model.unrunnable_reason)
     try:
         plan = pool.plan(model, settings.get("ctx") or model.params.get("num_ctx") or pool.config.default_ctx)
-        return Need(**known, needed_mb=pool.full_estimate_mb(plan), context=plan.ctx, obstacle=obstacle_to_choosing(plan))
+        return Need(**known, needed_mb=pool.full_estimate_mb(plan), context=plan.ctx, obstacle=obstacle_to_choosing(plan),
+                    split_refusal=pool.split_refusal(plan, BY_TENSOR))
     except UNREADABLE_MODEL as error:
         log.warning("could not work out the memory %s needs: %s", model.name, error)
         return Need(**known, obstacle="the memory it needs could not be worked out; the engine log says why")
+
+
+def with_split_mode(placement: Placement, cards: list[Card], links: dict) -> Placement:
+    if isinstance(placement.gpu, str):
+        return placement
+    chosen = {share["id"] for share in placement.gpu}
+    mode, reason = suggested_split_mode([card for card in cards if card.id in chosen], links, placement.need.context or 0,
+                                        placement.need.split_refusal)
+    return replace(placement, split_mode=mode, why=f"{placement.why}, {SPLIT_WORDS[mode]} because {reason}")
 
 
 def suggest(engine) -> dict:
@@ -131,8 +149,10 @@ def suggest(engine) -> dict:
         return {"cards": described, "models": [], "model_settings": {}, "vram_budget_mb": pool.config.vram_budget_mb,
                 "suggested_vram_budget_mb": None, "note": problem}
     placed = placements([need_of(pool, model) for model in engine.listed_models()], room, pool.config.load_overhead_mb)
+    links = pool.card_links()
+    placed = [with_split_mode(placement, choosable, links) for placement in placed]
     return {"cards": described, "models": [placement.describe() for placement in placed],
-            "model_settings": {placement.need.model: {GPU_CHOICE: placement.gpu} for placement in placed
+            "model_settings": {placement.need.model: placement.settings for placement in placed
                                if placement.gpu != ANY_CARD},
             "vram_budget_mb": pool.config.vram_budget_mb, "suggested_vram_budget_mb": sum(room.values()), "note": ""}
 

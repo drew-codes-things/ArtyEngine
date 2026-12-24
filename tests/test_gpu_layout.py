@@ -5,7 +5,8 @@ import pytest
 
 from arty_engine import cli, store
 from arty_engine.autoctx import usable_mb
-from arty_engine.gpu import Card, GpuMemory
+from arty_engine.cards import suggested_split_mode
+from arty_engine.gpu import Card, CardLink, GpuMemory
 from arty_engine.layout import Need, placements
 from arty_engine.runner import RunnerPool
 from arty_engine.config import Config
@@ -195,3 +196,76 @@ def test_the_command_says_why_there_is_nothing_to_suggest(engine_for, capsys):
 def test_the_command_fails_clearly_when_no_engine_answers(capsys):
     assert cli.run(["gpu-layout", "--engine", "http://127.0.0.1:9"]) == 1
     assert "couldn't reach the engine" in capsys.readouterr().err
+
+
+FAST, SLOW = CardLink(4, 16), CardLink(4, 4)
+SHORT_CONTEXT, LONG_CONTEXT = 32768, 32769
+
+
+def twins(total_mb=24576):
+    return [Card(card_id, "Twin Card", GpuMemory(total_mb, 0)) for card_id in (BIG, SMALL)]
+
+
+@pytest.mark.parametrize("cards, links, context, refusal, expected, words", [
+    (twins(), {BIG: FAST, SMALL: FAST}, SHORT_CONTEXT, "", "tensor", "PCIe 4 x16"),
+    (twins(), {BIG: FAST, SMALL: CardLink(3, 16)}, SHORT_CONTEXT, "", "tensor", "PCIe 3 x16"),
+    (twins(), {BIG: FAST, SMALL: CardLink(3, 8)}, SHORT_CONTEXT, "", "layer", "slow (PCIe 3 x8)"),
+    (twins(), {BIG: FAST, SMALL: SLOW}, SHORT_CONTEXT, "", "layer", "slow (PCIe 4 x4)"),
+    (twins(), {BIG: FAST}, SHORT_CONTEXT, "", "layer", "unknown"),
+    (two_cards(), {BIG: FAST, SMALL: FAST}, SHORT_CONTEXT, "", "layer", "not alike"),
+    (twins(), {BIG: FAST, SMALL: FAST}, LONG_CONTEXT, "", "layer", "very long prompts"),
+    (twins(), {BIG: FAST, SMALL: FAST}, SHORT_CONTEXT, "a refusal", "layer", "a refusal"),
+])
+def test_the_kind_of_split_follows_the_cards_their_links_and_the_context(cards, links, context, refusal, expected, words):
+    mode, why = suggested_split_mode(cards, links, context, refusal)
+    assert mode == expected and words in why
+
+
+def split_over_twins(engine_for, links):
+    running = engine_for(two_cards, vram_budget_mb=100_000)
+    needed = by_model(suggestion(running))["qwen3:14b"]["needed_mb"]
+    running.engine.pool.cards = lambda: twins(needed * 3 // 4 + 512)
+    running.engine.pool.card_links = lambda: links
+    return running
+
+
+def test_a_split_inside_each_layer_is_suggested_in_one_line_with_settings_that_load(engine_for, capsys):
+    running = split_over_twins(engine_for, {BIG: FAST, SMALL: FAST})
+    pool = running.engine.pool
+    settings = suggestion(running)["model_settings"]["qwen3:14b"]
+    assert settings["split_mode"] == "tensor" and len(settings["gpu"]) == 2
+    assert cli.run(["gpu-layout", "--engine", running.url]) == 0
+    line, = [line for line in capsys.readouterr().out.splitlines() if line.startswith("  qwen3:14b")]
+    assert "split over" in line and "inside each layer because the cards are alike" in line
+    assert "not tried on two real cards" in line
+    Config(model_settings={"qwen3:14b": settings})
+    pool.config.model_settings, pool.config.auto_ctx = {"qwen3:14b": settings}, False
+    assert suggestion(running)["model_settings"]["qwen3:14b"] == settings
+    assert pool.warm_load(pool.store.get("qwen3:14b")) == "loaded"
+    arguments = running.launcher.launched[0].arguments
+    assert arguments[arguments.index("-sm") + 1] == "tensor" and "-ts" in arguments
+
+
+def test_an_unknown_link_keeps_the_split_by_layers_and_says_so(engine_for):
+    answer = suggestion(split_over_twins(engine_for, {}))
+    entry = by_model(answer)["qwen3:14b"]
+    assert entry["split_mode"] == "layer" and "by layers because the speed of a card's link is unknown" in entry["why"]
+    assert set(answer["model_settings"]["qwen3:14b"]) == {"gpu"}
+
+
+def test_a_split_this_runtime_refused_is_not_suggested(engine_for, tmp_path):
+    running = split_over_twins(engine_for, {BIG: FAST, SMALL: FAST})
+    pool = running.engine.pool
+    server = tmp_path / "arty-runtime-server"
+    server.write_text("runtime")
+    pool.config.runner_binary = str(server)
+    plan = pool.plan(pool.store.get("qwen3:14b"), 4096)
+    pool.refused_splits.note(*pool._split_pair(plan, "tensor"))
+    entry = by_model(suggestion(running))["qwen3:14b"]
+    assert entry["split_mode"] == "layer" and "cache type q8_0" in entry["why"]
+
+
+def test_one_card_never_has_its_link_read(engine_for):
+    running = engine_for(lambda: two_cards()[:1])
+    running.engine.pool.card_links = lambda: pytest.fail("the links were read")
+    assert suggestion(running)["models"] == []

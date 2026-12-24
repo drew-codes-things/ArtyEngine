@@ -167,3 +167,41 @@ def test_a_machine_without_a_readable_card_lists_none(tools):
     assert gpu.listed_cards("cuda") == []
     calls = len(fake.calls)
     assert gpu.listed_cards("cpu") == [] and len(fake.calls) == calls
+
+
+def test_the_nvidia_links_are_read_by_card_id_and_an_unreadable_one_is_left_out(tools):
+    fake = tools({"nvidia-smi": "GPU-aa, 4, 16\nGPU-bb, [N/A], 16\nGPU-cc, 4, [N/A]\nGPU-dd, 4, 0\n[N/A], 4, 16\nGPU-ee, 9, 16\n\n"})
+    assert gpu.card_links("cuda") == {"GPU-aa": gpu.CardLink(4, 16)}
+    assert fake.calls[0][0][1] == "--query-gpu=uuid,pcie.link.gen.max,pcie.link.width.current"
+    tools({})
+    assert gpu.card_links("cuda") == {} == gpu.card_links("cpu")
+
+
+def test_a_link_width_no_link_can_have_is_left_out(tools):
+    tools({"nvidia-smi": f"GPU-aa, 4, 16\nGPU-bb, 4, {'9' * 5000}\nGPU-cc, 4, 99\n"})
+    assert gpu.card_links("cuda") == {"GPU-aa": gpu.CardLink(4, 16)}
+
+
+def pci_step(folder, speed, width):
+    folder.mkdir()
+    (folder / "max_link_speed").write_text(f"{speed}\n")
+    (folder / "current_link_width").write_text(f"{width}\n")
+    return folder
+
+
+@pytest.mark.parametrize("slot, expected", [(("8.0 GT/s PCIe", 4), gpu.CardLink(3, 4)), (("32.0 GT/s PCIe", 16), gpu.CardLink(4, 16)),
+                                            (("Unknown", 16), None), (("8.0 GT/s PCIe", 0), None)])
+def test_an_amd_link_is_the_slowest_step_from_the_card_to_the_computer(tmp_path, monkeypatch, slot, expected):
+    monkeypatch.setattr(gpu, "driver_name", lambda device: gpu.AMD_DRIVER)
+    monkeypatch.setattr(gpu, "DRM_FOLDER", tmp_path / "drm")
+    device = pci_step(pci_step(tmp_path / "slot", *slot) / "card", "16.0 GT/s PCIe", 16)
+    (device / "unique_id").write_text("ab12cd34ef56ab12\n")
+    (tmp_path / "drm" / "card0").mkdir(parents=True)
+    (tmp_path / "drm" / "card0" / "device").symlink_to(device)
+    assert gpu.card_links("rocm") == ({"GPU-ab12cd34ef56ab12": expected} if expected else {})
+
+
+def test_a_link_through_wsl_is_unknown(monkeypatch):
+    monkeypatch.setattr(gpu, "reads_through_wsl", lambda backend: True)
+    monkeypatch.setattr(gpu, "amd_card_links", lambda: pytest.fail("the links were read"))
+    assert gpu.card_links("rocm") == {}

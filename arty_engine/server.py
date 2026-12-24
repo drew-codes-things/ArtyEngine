@@ -599,7 +599,7 @@ def ps_entry(runner: Runner) -> dict:
             "processor": processor_entry(runner),
             "load_mode": {"mode": runner.plan.run.get("load_mode"), "why": runner.plan.load_choice.why},
             "slots": runner.slots, "slots_note": runner.plan.slots_note,
-            "tuned": runner.plan.tuned.describe(),
+            "tuned": runner.plan.tuned.describe(), "split_note": runner.plan.split_note,
             "load_seconds": round(runner.load_seconds, 3), "guess_ahead": runner.plan.guess.describe()}
 
 

@@ -75,7 +75,7 @@ the workers are used (`with_workers` takes the layout settings only).
 | `gpu_layers` | Layers on the GPUs: a number, `"auto"` or `"all"` |
 | `devices` | Devices to use, such as `["CUDA0", "RPC0"]` |
 | `tensor_split` | Share of the model per device, such as `[23, 18, 0]` |
-| `split_mode` | `none`, `layer` or `row` |
+| `split_mode` | `none`, `layer`, `row` or `tensor` ([which one](configuration.md#how-a-model-is-split-over-cards)) |
 | `main_gpu` | The device for intermediate results |
 | `tensor_overrides` | `"<tensor name pattern>=<device>"` items, such as `"blk\\.(2[3-9])\\.ffn_.*_exps\\.=RPC0"` |
 | `cpu_moe` | `true` keeps every expert tensor on the CPU |

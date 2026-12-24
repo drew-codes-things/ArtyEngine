@@ -15,6 +15,10 @@ CGROUP_ROOT = Path("/sys/fs/cgroup")
 SELF_CGROUP = Path("/proc/self/cgroup")
 UUID_PREFIX = "GPU-"
 UNLIMITED_BYTES = 2 ** 60
+LINK_GENERATIONS = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
+LINK_GENERATION_NUMBERS = tuple(map(str, LINK_GENERATIONS.values()))
+LINK_WIDTH_NUMBERS = ("1", "2", "4", "8", "12", "16", "32")
+LINK_SPEED, LINK_WIDTH = "max_link_speed", "current_link_width"
 AMD_DRIVER = "amdgpu"
 AMD_SMI_MEMORY = ["amd-smi", "metric", "--mem-usage", "--json"]
 ROCM_SMI_MEMORY = ["rocm-smi", "--showmeminfo", "vram", "--json"]
@@ -47,6 +51,16 @@ class Card:
     id: str
     name: str
     memory: GpuMemory | None
+
+
+@dataclass(frozen=True)
+class CardLink:
+    generation: int
+    width: int
+
+    @property
+    def speed(self) -> int:
+        return self.width * 2 ** (self.generation - 1)
 
 
 @dataclass
@@ -111,6 +125,12 @@ def nvidia_listed_cards() -> list[Card]:
         memory = GpuMemory(int(total), int(used), "nvidia-smi") if total.isdigit() and used.isdigit() else None
         listed.append(Card(uuid if uuid.startswith(UUID_PREFIX) else "", ", ".join(name), memory))
     return listed
+
+
+def nvidia_card_links() -> dict[str, CardLink]:
+    rows = [row for row in _query(["--query-gpu=uuid,pcie.link.gen.max,pcie.link.width.current"]) if len(row) == 3]
+    return {uuid: CardLink(int(generation), int(width)) for uuid, generation, width in rows
+            if uuid.startswith(UUID_PREFIX) and generation in LINK_GENERATION_NUMBERS and width in LINK_WIDTH_NUMBERS}
 
 
 def nvidia_card_rows() -> list[list[str]]:
@@ -258,6 +278,25 @@ def amd_listed_cards(drm: Path | None = None) -> list[Card]:
                  _sysfs_card_memory(card)) for card in amd_cards(drm)]
 
 
+def _link_step(folder: Path) -> CardLink | None:
+    generation = LINK_GENERATIONS.get(_reading(_text(folder / LINK_SPEED).partition(" ")[0]))
+    width = _sysfs_number(folder / LINK_WIDTH)
+    return CardLink(generation, width) if generation and width else None
+
+
+def _slowest_link_step(device: Path) -> CardLink | None:
+    folder, steps = device.resolve(), []
+    while (folder / LINK_WIDTH).exists():
+        steps.append(_link_step(folder))
+        folder = folder.parent
+    return min(steps, key=lambda step: step.speed) if steps and None not in steps else None
+
+
+def amd_card_links(drm: Path | None = None) -> dict[str, CardLink]:
+    links = {_amd_card_id(card): _slowest_link_step(card / "device") for card in amd_cards(drm)}
+    return {card_id: link for card_id, link in links.items() if card_id and link}
+
+
 def reads_through_wsl(backend: str) -> bool:
     return backend == wsl.ROCM and wsl.is_wsl()
 
@@ -291,6 +330,14 @@ def listed_cards(backend: str = "cuda") -> list[Card]:
     if backend in AMD_BACKENDS:
         return amd_listed_cards()
     return []
+
+
+def card_links(backend: str = "cuda") -> dict[str, CardLink]:
+    if backend in NVIDIA_BACKENDS:
+        return nvidia_card_links()
+    if backend in AMD_BACKENDS and not reads_through_wsl(backend):
+        return amd_card_links()
+    return {}
 
 
 def sysfs_memory(drm: Path | None = None) -> GpuMemory | None:

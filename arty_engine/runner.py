@@ -32,17 +32,19 @@ from .expertcache import ExpertCacheOptions
 from .extras import KEY_ENDING, ExtraRuntimes, needed_environment
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
-from .guessahead import Guess, GuessAhead
+from .guessahead import Guess, GuessAhead, installed_server
 from .keys import EVERYBODY, OWNER, caller_of
 from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
-from .model_settings import (AUTO_PARALLEL, EXPERT_CACHE_MB, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, LIST_SEPARATOR, LOADS_WITH,
-                             NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE, CardShare, card_shares,
-                             layout_arguments, layout_for, run_arguments, run_settings, sizing_slots, split_layout)
+from .model_settings import (AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, INSIDE_LAYERS,
+                             LIST_SEPARATOR, LOADS_WITH, NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
+                             SPLIT_MODE, CardShare, card_shares, layout_arguments, layout_for, run_arguments, run_settings,
+                             sizing_slots, split_layout, split_refusal)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
+from .splits import SplitRefusals, says_it_refuses
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .timedask import ask_within, seconds_left
 from .translate import THINKING_SWITCH, now_iso
@@ -75,6 +77,7 @@ DEATH_POLL_SECONDS = 0.1
 LOAD_TIMES_FILE = "load_times.json"
 TUNING_FILE = "tuning.json"
 TUNING_FOLDER = "tuning"
+REFUSED_SPLITS_FILE = "refused_splits.json"
 MEASURE_POLL_SECONDS = 0.1
 FIRST_ANSWER_TIMEOUT_SECONDS = 120
 WARM, TEST, HELD = "warm", "test", "held"
@@ -84,6 +87,8 @@ LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
 COMPACT_SEPARATORS = 'separators=(",", ":")'
 RUNTIME_VARIABLE_PREFIX = f"{LIBRARY_WORD.upper()}_ARG_"
+SPLIT_MODE_FLAGS = ("-sm", "--split-mode")
+SPLIT_MODE_VARIABLE = f"{RUNTIME_VARIABLE_PREFIX}SPLIT_MODE"
 CARD_VARIABLE_PREFIXES = ("CUDA_", "HIP_", "ROCR_", "HSA_")
 CHECK_HINT = "python3 -m arty_engine check, run on the engine's machine with its settings file, says what is missing"
 
@@ -267,6 +272,7 @@ class LaunchPlan:
     slots_note: str = ""
     tuned: TunedChoice = TunedChoice()
     expert_cache_flag: str = ""
+    split_note: str = ""
     ready_by: float | None = None
     asker_left: Callable[[], bool] | None = None
     caller: str = ANY_CALLER
@@ -428,12 +434,25 @@ def is_reranker(model: Model) -> bool:
 
 def layout_of(plan: LaunchPlan) -> dict:
     asked = {key: plan.load_options[key] for key in ("gpu_layers", "main_gpu") if key in plan.load_options}
-    by_hand = {**layout_for(plan.settings, with_workers=bool(plan.workers)), **split_layout(plan.card_shares), **asked}
-    return {**layout_for(plan.tuned.settings, with_workers=False), **by_hand}
+    by_hand = {**layout_for(plan.settings, with_workers=bool(plan.workers)),
+               **split_layout(plan.card_shares, plan.settings.get(SPLIT_MODE, BY_LAYER)), **asked}
+    kept_by_layers = {SPLIT_MODE: BY_LAYER} if plan.split_note else {}
+    return {**layout_for(plan.tuned.settings, with_workers=False), **by_hand, **kept_by_layers}
 
 
 def passed_on_arguments(plan: LaunchPlan) -> list[str]:
-    return [] if plan.model.is_embedding else [str(item) for item in plan.extra_args]
+    if plan.model.is_embedding:
+        return []
+    arguments = [str(item) for item in plan.extra_args]
+    names_a_split = bool(chosen_cards.last_value(arguments, SPLIT_MODE_FLAGS))
+    return [*arguments, SPLIT_MODE_FLAGS[0], BY_LAYER] if plan.split_note and names_a_split else arguments
+
+
+def split_mode_of(plan: LaunchPlan) -> str:
+    if plan.cpu_only:
+        return BY_LAYER
+    return (chosen_cards.last_value(passed_on_arguments(plan), SPLIT_MODE_FLAGS) or layout_of(plan).get(SPLIT_MODE)
+            or os.environ.get(SPLIT_MODE_VARIABLE) or BY_LAYER)
 
 
 def with_passed_on_layout(plan: LaunchPlan) -> LaunchPlan:
@@ -511,7 +530,7 @@ def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path 
     if plan.template_file:
         arguments += ["--chat-template-file", str(plan.template_file)]
     arguments += speculative_arguments(config, plan, kv_cache_type)
-    return arguments + [str(item) for item in plan.extra_args]
+    return arguments + passed_on_arguments(plan)
 
 
 def launch_fingerprint(config: Config, plan: LaunchPlan, backend_name: str) -> str:
@@ -574,6 +593,7 @@ class RunnerPool:
         self.memory = memory or partial(gpu.card_memory, self.backend.memory_backend)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.memory_backend))
         self.cards = cards or partial(gpu.listed_cards, self.backend.memory_backend)
+        self.card_links = partial(gpu.card_links, self.backend.memory_backend)
         self.card_metrics = card_metrics or partial(gpu.card_metrics, self.backend.memory_backend)
         self.ram = ram or gpu.host_memory_available_mb
         self.processor = processor or read_processor()
@@ -602,6 +622,7 @@ class RunnerPool:
         self.expert_cache = ExpertCacheOptions(self.backend.name)
         self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
         self.tuning = TuningRecords(self.state_dir / TUNING_FILE)
+        self.refused_splits = SplitRefusals(self.state_dir / REFUSED_SPLITS_FILE)
         self.card_names = gpu.nvidia_names if self.backend.memory_backend in gpu.NVIDIA_BACKENDS else list
         self.prompts = PromptKeeper(self, self.state_dir / SLOTS_FOLDER, safe_file_name)
         self.guesses = GuessAhead(config, self.backend, self.state_dir / GUESS_FILE,
@@ -1357,9 +1378,18 @@ class RunnerPool:
             raise LoadError("the runtime could not lock the model in memory")
         return round(seconds, 3)
 
+    def _launch_test(self, plan: LaunchPlan, estimate: int) -> Runner:
+        try:
+            return self._launch(plan, estimate)
+        except RunnerExited:
+            by_layers = self._by_layers_if_refused(plan)
+            if by_layers is plan:
+                raise
+        return self._launch(by_layers, estimate)
+
     @contextmanager
     def _test_runner(self, plan: LaunchPlan, estimate: int):
-        runner = self._launch(replace(plan, purpose=TEST), estimate)
+        runner = self._launch_test(replace(self._by_layers_if_refused(plan), purpose=TEST), estimate)
         with self.state:
             self.loading[id(runner)] = runner
         try:
@@ -1399,7 +1429,10 @@ class RunnerPool:
             return self._try_settings(plan, settings, min(time.monotonic() + limits.try_seconds, ends))
 
         def obstacle(settings: dict) -> str:
-            return tuning.OUT_OF_TIME if time.monotonic() >= ends else self._shortage(plan, settings)
+            if time.monotonic() >= ends:
+                return tuning.OUT_OF_TIME
+            tried = replace(self._by_layers_if_refused(plan), tuned=TunedChoice(settings=settings))
+            return self.split_refusal(tried) or self._shortage(plan, settings)
 
         return tuning.search(self._tuning_stages(plan), attempt, obstacle)
 
@@ -1620,6 +1653,14 @@ class RunnerPool:
         settings = tuning.without_knobs(winner["settings"], self._set_by_hand(plan) | decided_elsewhere)
         if not settings:
             return TunedChoice(tuning.WINNER_SET_BY_HAND)
+        if self._left_a_split_that_failed(plan):
+            settings = tuning.without_knobs(settings, {SPLIT})
+            if not settings:
+                return TunedChoice(tuning.WINNER_FOR_ANOTHER_SPLIT)
+        if refusal := self.split_refusal(replace(plan, tuned=TunedChoice(settings=settings))):
+            settings = tuning.without_knobs(settings, {CACHE_TYPE})
+            if not settings:
+                return TunedChoice(refusal)
         if EXPERT_CACHE_MB in settings and self._expert_cache_option(plan)[1]:
             settings = tuning.without_knobs(settings, {EXPERT_CACHE})
         settings = self._within_free_memory(plan, settings)
@@ -1696,8 +1737,8 @@ class RunnerPool:
             except RunnerExited as error:
                 log.warning("%s did not load with %d slots (%s); trying %d", plan.model.name, plan.fitted_slots, error, fewer)
             failed.append(str(plan.fitted_slots))
-            plan = replace(plan, fitted_slots=fewer, slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; "
-                                                                f"{' and '.join(failed)} did not load")
+            plan = replace(self._by_layers_after_failing(plan), fitted_slots=fewer,
+                           slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; {' and '.join(failed)} did not load")
         return self._load_with_tuning(plan, purpose)
 
     def _with_guess_and_slots(self, plan: LaunchPlan) -> LaunchPlan:
@@ -1706,7 +1747,54 @@ class RunnerPool:
         plan = replace(plan, guess=self.guesses.choose(plan, self.resolve_name))
         return self._with_fitted_slots(plan) if asks_for_auto_slots(self.config, plan) else plan
 
+    def _split_pair(self, plan: LaunchPlan, mode: str) -> tuple[str, str, list[str]] | None:
+        if mode not in INSIDE_LAYERS or self.extras.is_extra(plan.runtime_name) or plan.model.is_embedding:
+            return None
+        installed = installed_server(plan.runtime)
+        if installed is None:
+            return None
+        binary, (size, modified_ns) = installed
+        cache_types = cache_types_in(plan.extra_args, plan.run.get("kv_cache_type", self.config.kv_cache_type))
+        return f"{binary.resolve()}|{size}|{modified_ns}", mode, cache_types
+
+    def split_refusal(self, plan: LaunchPlan, mode: str = "") -> str:
+        pair = self._split_pair(plan, mode or split_mode_of(plan))
+        return split_refusal(*pair[1:]) if pair and self.refused_splits.holds(*pair) else ""
+
+    def _by_layers_if_refused(self, plan: LaunchPlan) -> LaunchPlan:
+        refusal = self.split_refusal(replace(plan, tuned=TunedChoice()))
+        return replace(plan, split_note=f"split by layers: {refusal}") if refusal else plan
+
+    def _by_layers_after_failing(self, plan: LaunchPlan) -> LaunchPlan:
+        mode = split_mode_of(plan)
+        if mode not in INSIDE_LAYERS or self.extras.is_extra(plan.runtime_name):
+            return plan
+        by_layers = self._by_layers_if_refused(plan)
+        if by_layers.split_note or self._runs_on_one_card(plan):
+            return by_layers
+        return replace(plan, split_note=f"split by layers: the runtime did not start with {SPLIT_MODE} {mode}")
+
+    def _left_a_split_that_failed(self, plan: LaunchPlan) -> bool:
+        return bool(plan.split_note) and not self.split_refusal(replace(plan, split_note="", tuned=TunedChoice()))
+
+    def _runs_on_one_card(self, plan: LaunchPlan) -> bool:
+        cards = plan.card_shares or self._cards_the_runner_can_use(plan.settings) or []
+        return len(cards) == 1 and not plan.workers
+
     def _load_with_tuning(self, plan: LaunchPlan, purpose: str) -> Runner:
+        plan = self._by_layers_if_refused(plan)
+        if plan.split_note:
+            log.warning("%s is %s", plan.model.name, plan.split_note)
+        try:
+            return self._load_with_saved_tuning(plan, purpose)
+        except RunnerExited as error:
+            by_layers = self._by_layers_after_failing(plan)
+            if by_layers is plan:
+                raise
+            log.warning("%s did not load (%s); trying it %s", plan.model.name, error, by_layers.split_note)
+        return self._load_with_saved_tuning(by_layers, purpose)
+
+    def _load_with_saved_tuning(self, plan: LaunchPlan, purpose: str) -> Runner:
         tuned = self._with_tuned(plan, self._tuned_choice(plan))
         if not tuned.tuned.settings:
             return self._launch_as_chosen(tuned, purpose)
@@ -2271,6 +2359,7 @@ class RunnerPool:
         logs.mkdir(parents=True, exist_ok=True)
         log_path = self._log_path(plan.model.name)
         log_offset = size_of(log_path)
+        split_pair = self._split_pair(plan, split_mode_of(plan))
         environment = wsl.runtime_environment(library_folders(plan), self.backend.name)
         is_extra = self.extras.is_extra(plan.runtime_name)
         if is_extra:
@@ -2317,8 +2406,10 @@ class RunnerPool:
                 self._finish_loading(runner, started, log_path, log_offset)
                 runner.prompt_launch = self._prompt_launch(plan)
                 slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
-            except LoadError:
+            except LoadError as error:
                 self._stop(runner)
+                if split_pair and isinstance(error, RunnerExited) and says_it_refuses(text_from(log_path, log_offset)):
+                    self.refused_splits.note(*split_pair)
                 raise
             except Exception as error:
                 self._stop(runner)
