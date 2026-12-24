@@ -121,7 +121,8 @@ def handler_for(start: dict, fault: str):
 def main(arguments: list[str]) -> None:
     start = read_start(arguments)
     with open(os.environ[RECORD], "w") as record:
-        json.dump({**start, "arguments": arguments, "pid": os.getpid(), "child_port": start_child()}, record)
+        json.dump({**start, "arguments": arguments, "pid": os.getpid(), "environment": dict(os.environ),
+                   "settings_mode": os.stat(start["settings_file"]).st_mode & 0o777 if start["settings_file"] else None, "child_port": start_child()}, record)
     print(f"started with the key {start['key']}", flush=True)
     ThreadingHTTPServer((start["host"], start["port"]), handler_for(start, os.environ.get(FAULT, ""))).serve_forever()
 

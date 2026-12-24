@@ -28,7 +28,7 @@ from .backend import Backend, resolve_backend
 from .config import (DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, configured_for,
                      depth_below)
 from .durations import FOREVER, parse_keep_alive
-from .extras import KEY_ENDING, ExtraRuntimes
+from .extras import KEY_ENDING, ExtraRuntimes, needed_environment
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
 from .guessahead import Guess, GuessAhead
@@ -2132,7 +2132,9 @@ class RunnerPool:
         logs.mkdir(parents=True, exist_ok=True)
         log_path = self._log_path(plan.model.name)
         log_offset = size_of(log_path)
-        environment = {**os.environ, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
+        is_extra = self.extras.is_extra(plan.runtime_name)
+        inherited = needed_environment(os.environ) if is_extra else os.environ
+        environment = {**inherited, "LD_LIBRARY_PATH": ":".join(library_folders(plan))}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
         if plan.card_shares:
@@ -2143,7 +2145,6 @@ class RunnerPool:
         started = time.monotonic()
         on_workers = f", with rpc workers {', '.join(worker.label for worker in plan.workers)}" if plan.workers else ""
         api_key = secrets.token_urlsafe(KEY_BYTES)
-        is_extra = self.extras.is_extra(plan.runtime_name)
         private_file = self.extras.private_file(plan, port, api_key) if is_extra else (api_key, KEY_ENDING)
         key_file = self._write_private_file(plan.model.name, *private_file)
         if is_extra:

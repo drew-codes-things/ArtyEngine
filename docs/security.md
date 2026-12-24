@@ -84,6 +84,8 @@ interpreter it needs is [checked too](configuration.md#extra-runtimes). It gets 
 start. Two of the programs take it only as an argument, where other users of the machine can read it. The key goes to the port only after a made-up
 key was refused there; a program of someone else that took the port and refuses it too is not told apart. A program that can be
 reached at another address or answers without its key is stopped once it is ready; until then it may have been open.
+The engine's
+own tokens and keys are left out of its environment, but it can read whatever files the engine's user can.
 On Windows the files with keys are as private as `state_dir` is, because the engine sets no access list there.
 
 ## The load test

@@ -24,6 +24,13 @@ TOKENS_PER_K = 1024
 KEY_ENDING, SETTINGS_ENDING = "key", "json"
 EXTRAS_FOLDER = "extra"
 SWITCHED_OFF = f"extra runtimes are switched off; set {SWITCH} to true in engine.json and restart the engine"
+PASSED_ON = frozenset((
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LANGUAGE", "TZ", "TMPDIR", "TMP", "TEMP", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+    "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "USERPROFILE", "USERNAME", "HOMEDRIVE", "HOMEPATH", "APPDATA",
+    "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+    "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
+    "HSA_OVERRIDE_GFX_VERSION", "ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", "OMP_NUM_THREADS"))
+PASSED_ON_PREFIX = "LC_"
 NO_START = "this engine does not know how to start it yet, so no model can run on it"
 PATHS = "extra_runtime_paths"
 NEEDS_PINNING_NOTE = "it needs pinning: this engine does not hold the size and the checksum of its download yet"
@@ -73,6 +80,10 @@ def filled(value, values: dict):
     if isinstance(value, dict):
         return {name: filled(item, values) for name, item in value.items()}
     return values.get(value, value) if isinstance(value, str) else value
+
+
+def needed_environment(environment) -> dict:
+    return {name: value for name, value in environment.items() if name in PASSED_ON or name.startswith(PASSED_ON_PREFIX)}
 
 
 def start_values(plan, port: int, key: str) -> dict:

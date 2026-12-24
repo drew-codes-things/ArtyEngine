@@ -149,6 +149,27 @@ def test_an_answer_that_never_ends_does_not_keep_the_other_loads_waiting(tmp_pat
     stand_in.pool.shutdown()
 
 
+def test_a_runtime_gets_only_the_variables_it_needs(tmp_path, monkeypatch):
+    kept = {"HOME": str(tmp_path), "CUDA_VISIBLE_DEVICES": "0", "LC_ALL": "C.UTF-8"}
+    for name, value in {**kept, "HF_TOKEN": "made-up", "SOME_PROVIDER_API_KEY": "made-up", "PYTHONPATH": "made-up"}.items():
+        monkeypatch.setenv(name, value)
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    stand_in.load()
+    given = stand_in.start["environment"]
+    assert kept.items() <= given.items() and given["PATH"] == os.environ["PATH"] and "LD_LIBRARY_PATH" in given
+    assert "made-up" not in given.values()
+    stand_in.pool.shutdown()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses the permission bits of Linux and macOS")
+@pytest.mark.parametrize("runtime_id", ["extra-1", "extra-3"])
+def test_the_settings_file_with_the_key_is_only_for_the_user(tmp_path, monkeypatch, runtime_id):
+    stand_in = StandIn(tmp_path, monkeypatch, runtime_id)
+    stand_in.load()
+    assert stand_in.start["settings_mode"] == 0o600
+    stand_in.pool.shutdown()
+
+
 def test_a_program_that_took_the_port_never_gets_the_key(tmp_path, monkeypatch):
     stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
     seen = []
