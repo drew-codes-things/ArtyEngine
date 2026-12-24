@@ -762,6 +762,44 @@ def test_a_linked_file_in_the_folder_is_refused_and_its_target_kept(bench, name)
     assert target.read_text() == "{}" and bench.launches() == []
 
 
+def test_a_hard_link_planted_as_a_partial_file_is_replaced_and_its_target_kept(bench):
+    target = bench.tmp_path / "precious"
+    target.write_text("kept")
+    bench.folder.mkdir()
+    for name in ("results.json", "table.md", "made-folders.json"):
+        os.link(target, bench.folder / f"{name}.partial")
+    assert bench.run("--steps", "sizes")[0] == 0 and target.read_text() == "kept"
+    assert not list(bench.folder.glob("*.partial")) and target.stat().st_nlink == 1
+
+
+@pytest.mark.parametrize("step, most_bytes, file", [("experts", 0, "results.json"), ("sizes", 0, "results.json"), ("sizes", 2500, "results.json")])
+def test_a_disk_without_room_is_told_in_a_sentence(bench, step, most_bytes, file):
+    bench.at_start_of_python(f"import resource\nresource.setrlimit(resource.RLIMIT_FSIZE, ({most_bytes}, {most_bytes}))\n")
+    code, said = bench.run("--steps", step)
+    assert code == 3 and "Traceback" not in said, said
+    assert f"stopped: {bench.folder / file} cannot be written or read (File too large). The same command goes on from here" in said, said
+    assert bench.is_as_it_was()
+
+
+def test_a_folder_that_cannot_be_made_is_told_in_a_sentence(bench):
+    bench.folder = Path("/proc/no-such-folder")
+    code, said = bench.run("--steps", "sizes")
+    assert code == 2 and f"not started: {bench.folder} cannot be written or read (No such file or directory)" in said and "Traceback" not in said, said
+
+
+def test_card_memory_that_stays_taken_is_told_also_when_nothing_can_be_written(bench, monkeypatch, capsys):
+    for name, value in bench.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(session.signal, "signal", lambda number, handler: None)
+    monkeypatch.setattr(session, "card_not_released", lambda backend, before: "4000 MiB are in use")
+    bench.folder.mkdir()
+    (bench.folder / "results.json").mkdir()
+    limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000)
+    step = session.Step("sizes:x", "sizes", "x", command=lambda url, output: ["false"], config={"no such setting": 1})
+    assert session.Session(bench.folder, [step], {}, limits, 60).run() == session.CARD_NOT_FREE
+    assert "4000 MiB are in use" in capsys.readouterr().err
+
+
 def test_a_hard_link_as_the_lock_keeps_its_contents(bench):
     target = bench.tmp_path / "precious"
     target.write_text("kept")

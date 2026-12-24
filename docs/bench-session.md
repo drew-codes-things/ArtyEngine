@@ -103,6 +103,6 @@ has ended. This needs the `slice.sh` of this version: copy it again when `/srv/a
 |---|---|
 | 0 | Every step is done or left out |
 | 1 | A step failed; the table says why, and the same command tries it again, twice at most |
-| 2 | Not started: a file, an option or the card cannot be read |
-| 3 | Stopped early |
+| 2 | Not started: a file, an option or the card cannot be read, or the folder cannot be made |
+| 3 | Stopped early, also when a file of the session cannot be written, such as on a full disk |
 | 4 | The card's memory was not free after a step |
