@@ -7,6 +7,7 @@ import urllib.request
 from .config import load_config
 from .extracheck import MET
 from .extras import ExtraError, ExtraRuntimes
+from .keys import client_headers
 from .rename import error_text
 
 ROUTE = "/api/extra-runtimes"
@@ -62,7 +63,7 @@ def install(extras: ExtraRuntimes, runtime_id: str, agreed: bool) -> None:
 
 def ask_engine(base_url: str, body: dict) -> dict:
     request = urllib.request.Request(f"{base_url.rstrip('/')}{ROUTE}", data=json.dumps(body).encode(),
-                                     headers={"Content-Type": "application/json"}, method="POST")
+                                     headers=client_headers(), method="POST")
     with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
         return json.loads(response.read())
 

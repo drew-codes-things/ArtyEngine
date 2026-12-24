@@ -224,9 +224,9 @@ The config holds the hash only, and an entry with the key itself stops the engin
 | `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test, a guess test or a tuning, list and change the [extra runtimes](#extra-runtimes), read the logs, unload a model by an empty prompt with `keep_alive: 0`, save, restore or erase a slot, choose one with `id_slot` and set the scales of `/lora-adapters`; without it those answer 403. It reaches every model, so it can't be combined with `models` |
 
 A missing or wrong key answers 401, something the key may not do 403, and a limit that is reached 429. The counts start
-again when the engine does. `arty-engine rename`, `formats`, `guess-test`, `tune` and `gpu-layout` send the key in the
-environment variable `ARTY_ENGINE_KEY`; the scripts in `tools` and `bench` send none. The random key each model runtime gets is separate and
-works as before.
+again when the engine does. `arty-engine rename`, `formats`, `guess-test`, `tune`, `gpu-layout`, `extras use` and
+`extras normal` send the key in the environment variable `ARTY_ENGINE_KEY`; the scripts in `tools` and `bench` send none.
+The random key each model runtime gets is separate and works as before.
 
 ## Unloading while a model is answering
 
