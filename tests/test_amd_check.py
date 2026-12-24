@@ -1258,6 +1258,14 @@ def test_the_rented_guide_names_the_models_and_what_the_real_run_found_about_the
     assert "No such run has been done" not in guide
 
 
+def test_the_amd_page_says_what_was_tested_and_what_was_not():
+    page = " ".join((REPO / "docs" / "amd.md").read_text().split())
+    for part in ("RX 7900 XTX", "gfx1100", "through WSL", "ROCm 10.0.0", "20,264", "221.5", "273", "45.6",
+                 "other AMD cards", "a model bigger than the card", "plain Linux without WSL"):
+        assert part in page, part
+    assert "No real AMD run" not in page
+
+
 def called_for_downloads(rig: Rig) -> list[str]:
     return [call for call in rig.curl_calls() if "/releases/download/" in call]
 

@@ -1,8 +1,16 @@
-# AMD GPUs (untested)
+# AMD GPUs
 
-**No real AMD run has been done.** The AMD path is written and tested only against fakes (fake `amd-smi`, `rocm-smi`,
-sysfs and device nodes) on machines without an AMD card. Treat it as a starting point; `tools/amd-check.sh`
-([amd-check.md](amd-check.md)) checks it on a machine that has one.
+One card has been tested: a Radeon RX 7900 XTX (gfx1100), on Linux inside Windows (through WSL), with AMD's ROCm 10.0.0
+packages, on 24 December 2026. Chat, embeddings, pictures and tuning work. Qwen3 0.6B Q8 did this, in tokens a second:
+
+| | Reading | Writing |
+|---|---|---|
+| On the card | 20,264 | 221.5 |
+| On the processor | 273 | 45.6 |
+
+Not tested: other AMD cards, a model bigger than the card, plain Linux without WSL. The rest is tested only against
+fakes (fake `amd-smi`, `rocm-smi`, sysfs and device nodes), so treat it as a starting point; `tools/amd-check.sh`
+([amd-check.md](amd-check.md)) checks it on a machine that has an AMD card.
 
 ## Runtime builds
 

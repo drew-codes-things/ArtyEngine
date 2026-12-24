@@ -1,7 +1,7 @@
 # Checking ArtyEngine on an AMD GPU
 
-ArtyEngine's AMD support has **never run on a real AMD card**. `tools/amd-check.sh` is the check to run on a Linux
-machine that has one (a rented cloud machine is fine). It starts from a fresh copy of this repository, puts the
+ArtyEngine's AMD support has run on one real AMD card so far ([what was and was not tested](amd.md)).
+`tools/amd-check.sh` is the check to run on a Linux machine that has an AMD card (a rented cloud machine is fine). It starts from a fresh copy of this repository, puts the
 runtime, the models, AMD's packages and pip's and Mesa's caches in a temporary folder under `$TMPDIR` (`/var/tmp` when
 that is not set, since `/tmp` is often in memory), and removes it at the end. With `--engine-url` the three models
 are pulled into that engine's own store and stay there. It writes `amd-check-report.txt` with a PASS, PARTLY or FAIL line
