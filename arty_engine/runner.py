@@ -907,14 +907,44 @@ class RunnerPool:
                     plan.runtime = self._installed_runtime(plan)
                 with self._swap_wait() as marked:
                     self._wait_for_chosen_cards(plan, self.estimate_mb(plan), marked)
-                held_until = self._retire(model.name)
-                runner = self._load_and_record(plan, self._load)
+                retired = self._retire(model.name)
+                try:
+                    runner = self._load_and_record(plan, self._load)
+                except Exception:
+                    self._bring_back(retired)
+                    raise
                 with self.state:
-                    runner.held_until = held_until
+                    runner.held_until = retired.held_until if retired else {}
                     runner.in_flight = 1
                     self.runners[model.name] = runner
                     self.rested.discard(model.name)
                 return runner, runner.load_seconds
+
+    def _is_still_held(self, retired: Runner | None) -> bool:
+        if not retired or retired.unload_requested or retired.name in self.rested or self.closing:
+            return False
+        return max(retired.held_until.values(), default=0) > time.monotonic()
+
+    def _bring_back(self, retired: Runner | None) -> None:
+        if not self._is_still_held(retired):
+            return
+        log.warning("%s did not load with other settings and is still held, so it is loaded again as it was", retired.name)
+        try:
+            runner = self._load_and_record(replace(retired.plan, workers=(), purpose=""), self._load)
+        except Exception:
+            log.exception("%s did not load again as it was", retired.name)
+            return
+        with self.state:
+            is_wanted = self._is_still_held(retired) and not runner.unload_requested
+            if is_wanted:
+                runner.held_until = retired.held_until
+                held_seconds = max(runner.held_until.values()) - time.monotonic()
+                if held_seconds != math.inf:
+                    runner.expires_at = time.monotonic() + held_seconds
+                    runner.expires_wall = time.time() + held_seconds
+                self.runners[runner.name] = runner
+        if not is_wanted:
+            self._stop(runner)
 
     def _load_and_record(self, plan: LaunchPlan, load) -> Runner:
         started, evictions = time.monotonic(), self.evictions
@@ -1800,11 +1830,11 @@ class RunnerPool:
             self.state.notify_all()
         self._stop(runner)
 
-    def _retire(self, name: str) -> dict[str, float]:
+    def _retire(self, name: str) -> Runner | None:
         with self.state:
             runner = self.runners.get(name)
             if not runner:
-                return {}
+                return None
             deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
             self.awaited[name] += 1
             try:
@@ -1821,7 +1851,7 @@ class RunnerPool:
             if self.runners.get(name) is runner:
                 del self.runners[name]
         self._stop(runner)
-        return runner.held_until
+        return runner
 
     def _read_cards(self) -> CardReadings:
         return CardReadings(self.cards(), self.process_memory_by_card() if self.runners else {})

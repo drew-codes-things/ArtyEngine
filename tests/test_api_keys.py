@@ -475,6 +475,56 @@ def test_a_hold_without_an_end_stays_without_one(shared):
     assert [runner.expires_at for runner in shared.engine.pool.loaded()] == [None]
 
 
+def loads_with(context: int):
+    return lambda arguments: arguments[arguments.index("-c") + 1] == str(context)
+
+
+def ask_for_context(engine, key: str, context: int, **settings) -> tuple[int, dict]:
+    return ask(engine, "/api/generate", key, {"model": CHAT, "options": {"num_ctx": context}, **settings})
+
+
+@pytest.mark.parametrize("keep_alive,held", [("1h", [3600]), (-1, None)])
+def test_a_held_model_comes_back_when_loading_it_with_another_context_fails(shared, keep_alive, held):
+    ask_for_context(shared, OTHER, 4096, keep_alive=keep_alive)
+    shared.launcher.fail_when = loads_with(2048)
+    status, answer = ask_for_context(shared, PLAIN, 2048, keep_alive="1ms")
+    assert status == 500 and "exited with 1 while loading" in answer["error"]
+    runners = shared.engine.pool.loaded()
+    assert [runner.plan.ctx for runner in runners] == [4096] and runners[0].in_flight == 0
+    assert ask(shared, "/tokenize", PLAIN, {"model": CHAT, "content": "hi", "keep_alive": 0})[0] == 200
+    shared.engine.open_answers.wait_until_sent(20)
+    assert shared.engine.pool.loaded() == runners
+    assert seconds_held(shared) == held if held else (runners[0].expires_at, runners[0].expires_wall) == (None, None)
+
+
+def test_a_model_that_does_not_load_again_either_leaves_the_first_error(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    shared.launcher.fail_when = lambda arguments: True
+    status, answer = ask_for_context(shared, PLAIN, 2048)
+    assert status == 500 and "exited with 1 while loading" in answer["error"] and shared.engine.pool.loaded() == []
+
+
+def test_a_model_nobody_holds_any_more_does_not_come_back(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    shared.engine.pool.loaded()[0].held_until["other"] = time.monotonic()
+    shared.launcher.fail_when = loads_with(2048)
+    assert ask_for_context(shared, PLAIN, 2048)[0] == 500 and shared.engine.pool.loaded() == []
+
+
+@pytest.mark.parametrize("unloaded_at", [2048, 4096])
+def test_a_held_model_that_is_unloaded_during_the_failed_load_stays_away(shared, unloaded_at):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    answers = []
+
+    def fail_when(arguments):
+        if loads_with(unloaded_at)(arguments):
+            answers.append(ask(shared, "/api/generate", MANAGER, {"model": CHAT, "keep_alive": 0})[0])
+        return loads_with(2048)(arguments)
+    shared.launcher.fail_when = fail_when
+    assert ask_for_context(shared, PLAIN, 2048)[0] == 500 and set(answers) == {200}
+    assert shared.engine.pool.loaded() == [] and shared.launcher.launched[-1].returncode is not None
+
+
 @pytest.mark.parametrize("path,body", [("/completion", {"prompt": "hi"}), ("/infill", {}), ("/v1/completions", {"prompt": "hi"}),
                                        ("/v1/chat/completions", {"messages": MESSAGES}), ("/v1/messages", {}), ("/v1/responses", {})])
 def test_only_a_managing_key_chooses_the_slot_that_answers(tmp_path, path, body):
