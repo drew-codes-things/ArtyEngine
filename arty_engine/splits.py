@@ -1,5 +1,6 @@
 import json
 import logging
+import os
 import re
 import threading
 from pathlib import Path
@@ -13,6 +14,8 @@ log = logging.getLogger("arty-engine.splits")
 REFUSED_PARTS = "refused_parts"
 SAVED_WITHOUT_THE_PART = "refused"
 
+MOST_BYTES_READ = 64 * 1024
+CUT_OFF = "cut off here, loading may have begun: "
 LINES_AROUND = 2
 PROGRESS_LINE = re.compile(r"^[ \t]*\.{3,}[ \t\r]*$", re.MULTILINE)
 LOG_START = re.compile(r"^(?:\d+(?:\.\d+)+ )?(?:[DIWE] )?")
@@ -34,13 +37,24 @@ PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|mutually exclusive|\bunkno
                            r"|\bcan(?:not|['\u2019]t) be (?:used|combined) (?:with|together|in)\b"
                            r"|\bonly (?:supported|available|implemented) with\b"
                            r"|\b(?:requires?|needs?) (?:--)?split", re.IGNORECASE)
-NAMES_EXPERT_CACHE = re.compile(r"(?:(?<![a-z])moe|experts?)[ _-](?:(?!kv)\w+[ _-])?cache|(?<!kv )\bcache (?:for|of) [\w ]*experts", re.IGNORECASE)
-NAMES_KV_CACHE = re.compile(r"kv|cache.*(?:type|quanti)|(?:type|quanti).*cache", re.IGNORECASE)
+NAMES_EXPERT_CACHE = re.compile(r"(?:(?<![a-z])moe|experts?)[ _-](?:(?!kv)\w{1,32}[ _-])?cache|(?<!kv )\bcache (?:for|of) [\w ]{0,64}experts", re.IGNORECASE)
+NAMES_KV_CACHE = re.compile(r"kv|^(?=.*cache).*(?:type|quanti)", re.IGNORECASE)
 NAMES_ANOTHER_CACHE = re.compile(r"unified|offload|shift|reuse|prompt", re.IGNORECASE)
 NAMES_SPLIT_MODE = re.compile(r"split[ _-]?mode", re.IGNORECASE)
 NAMES_A_CONDITION = re.compile(r"cache|kv|\b(?:with|without|when|while|unless|if|and|together|only|requires?|needs?|devices?|gpus?|cards?"
                                r"|(?:this|the) model)\b", re.IGNORECASE)
 NAMES_A_KIND_OF_MODEL = re.compile(r"\b(?:arch(?:itectures?)?|models?|mixtures?)\b", re.IGNORECASE)
+
+
+def last_part_of(log_path: Path, offset: int) -> str:
+    try:
+        with open(log_path, "rb") as handle:
+            start = max(offset, handle.seek(0, os.SEEK_END) - MOST_BYTES_READ)
+            handle.seek(start)
+            text = handle.read(MOST_BYTES_READ).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    return f"{CUT_OFF}{text}" if start > offset else text
 
 
 def part_refused_on(line: str) -> str:

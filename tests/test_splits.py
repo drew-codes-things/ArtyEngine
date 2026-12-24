@@ -1,5 +1,7 @@
 import io
 import os
+import re
+import time
 from dataclasses import replace
 
 import pytest
@@ -596,6 +598,82 @@ def test_the_log_of_a_refused_start_is_looked_through_once(tmp_path, monkeypatch
     pool, launcher = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
     load_once(pool)
     assert launcher.tried == [("tensor", "q8_0"), ("layer", "q8_0")] and len(looked_through) == 1
+    pool.shutdown()
+
+
+REPEATED = ["a", " ", ".", "-", "_", "'", "1 ", "1.", "E ", "\n", " \n", "...\n", ".... ", "cache ", "type ", "quanti", "cache of ", "cache for x ", "moe_",
+            "expert ", "expert-a", "moe kv", "not ", "n't ", "not yet ", "only ", "cannot be ", "requires ", "split", "split mode ", "error: ", "--split",
+            "load", "alloc ", "buffer ", "size ", "the model ", "memory", "memory ", "mix"]
+LENGTHS = [32 * 1024, 64 * 1024, 128 * 1024]
+MOST_GROWTH_WHEN_DOUBLED = 3
+TOO_SHORT_TO_COMPARE_SECONDS = 0.002
+MEASURED_AT_MOST = 3
+
+
+def seconds_taken(work, text):
+    began = time.thread_time()
+    work(text)
+    return max(time.thread_time() - began, TOO_SHORT_TO_COMPARE_SECONDS)
+
+
+def grows_with_the_length(work, repeated):
+    seconds = []
+    for length in LENGTHS:
+        seconds.append(seconds_taken(work, repeated * (length // len(repeated))))
+        if len(seconds) > 1 and seconds[-1] > MOST_GROWTH_WHEN_DOUBLED * seconds[-2]:
+            return False
+    return True
+
+
+def first_slow_text(work):
+    return next((repeated for repeated in REPEATED if not any(grows_with_the_length(work, repeated) for _ in range(MEASURED_AT_MOST))), None)
+
+
+def patterns_of_the_file():
+    return {name: value for name, value in vars(splits).items() if isinstance(value, re.Pattern)}
+
+
+@pytest.mark.parametrize("name", patterns_of_the_file())
+def test_no_pattern_takes_longer_than_the_text_grows(name):
+    pattern = patterns_of_the_file()[name]
+    assert first_slow_text(lambda text: sum(1 for _ in pattern.finditer(text))) is None
+
+
+def test_looking_through_a_log_takes_no_longer_than_it_grows():
+    assert first_slow_text(lambda text: refusal_in(f"unsupported split mode {text}", "mix")) is None
+
+
+def test_at_most_the_last_64_kb_of_a_log_are_read(tmp_path):
+    log, refusal = tmp_path / "model.log", MADE_UP_REFUSAL.decode()
+    earlier, last = "stopped\n" * 10, "x" * (64 * 1024 - 1) + "\n"
+    log.write_text(f"{earlier}{last}")
+    assert splits.last_part_of(log, len(earlier)) == last and splits.last_part_of(log, len(earlier) + 1) == last[1:]
+    assert splits.last_part_of(log, 0) == splits.CUT_OFF + last and splits.last_part_of(tmp_path / "none.log", 0) == ""
+    log.write_text(refusal + last)
+    assert refused_part(splits.last_part_of(log, 0)) == ""
+    log.write_text(last + "stopped\nstopped\n" + refusal)
+    assert refused_part(splits.last_part_of(log, 0)) == CACHE_TYPE
+
+
+@pytest.mark.parametrize("refusal", [MADE_UP_REFUSAL.decode(), "error: --cache-type-k q8_0 cannot be used with --split-mode tensor\n"])
+def test_a_refusal_at_the_place_where_a_log_is_cut_off_is_in_doubt(tmp_path, refusal):
+    log = tmp_path / "model.log"
+    log.write_text("out of memory\n" + "stopped\n" * (64 * 1024 // 8) + refusal)
+    assert refused_part(splits.last_part_of(log, 0)) == CACHE_TYPE
+    for rest_of_the_line_before in ("", "ped\n"):
+        kept = rest_of_the_line_before + refusal
+        log.write_text("out of memory\nstop" + kept.ljust(64 * 1024, "\n"))
+        assert refused_part(splits.last_part_of(log, 0)) == ""
+
+
+def test_a_refused_start_reads_no_more_than_the_last_part_of_its_log(tmp_path):
+    says = MADE_UP_REFUSAL + b"x" * (64 * 1024) + b"\n"
+    pool, _ = split_pool(tmp_path, SplitRuntime(says=says), **BY_TENSOR)
+    read, look = [], splits.clear_refusals
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(splits, "clear_refusals", lambda *arguments: read.append(arguments[0]) or look(*arguments))
+        load_once(pool)
+    assert len(read) == 1 and len(read[0]) <= len(splits.CUT_OFF) + 64 * 1024
     pool.shutdown()
 
 

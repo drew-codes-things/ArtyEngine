@@ -44,7 +44,7 @@ from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_libr
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
-from .splits import Refusal, SplitRefusals, refusal_in
+from .splits import Refusal, SplitRefusals, last_part_of, refusal_in
 from .stopping import STOP_POLL_SECONDS, StopSignals, end_process
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .timedask import ask_within, seconds_left
@@ -2484,7 +2484,7 @@ class RunnerPool:
                 slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError as error:
                 self._stop(runner)
-                runtime_log = text_from(log_path, log_offset) if split_pair and isinstance(error, RunnerExited) else ""
+                runtime_log = last_part_of(log_path, log_offset) if split_pair and isinstance(error, RunnerExited) else ""
                 refusal = refusal_in(runtime_log, plan.model.architecture)
                 if refusal:
                     self._note_refusal(plan, split_pair, refusal)
