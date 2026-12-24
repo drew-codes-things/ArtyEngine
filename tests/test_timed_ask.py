@@ -5,7 +5,7 @@ import time
 
 import pytest
 
-from arty_engine.timedask import ask_within
+from arty_engine.timedask import TimedSocket, ask_within
 
 LIMIT_SECONDS, ENOUGH_SECONDS = 0.5, 3
 HEAD = b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n"
@@ -72,3 +72,19 @@ def test_a_refusal_keeps_its_status(answering):
     with pytest.raises(OSError, match="404") as refusal:
         ask_within(ENOUGH_SECONDS, answering(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), "/", {})
     assert refusal.value.code == 404
+
+
+def test_an_endless_answer_is_only_read_up_to_the_limit(answering):
+    port = answering(b"HTTP/1.1 200 OK\r\n\r\n" + b"x" * 5000, b"x" * 1000)
+    with pytest.raises(ValueError, match="longer than 1000 bytes"):
+        ask_within(ENOUGH_SECONDS, port, "/", {}, most_bytes=1000)
+
+
+def test_a_question_nobody_reads_ends_at_the_deadline():
+    asking, silent = socket.socketpair()
+    with asking, silent:
+        asking.settimeout(ENOUGH_SECONDS)
+        started = time.monotonic()
+        with pytest.raises(TimeoutError):
+            TimedSocket(asking, started + LIMIT_SECONDS).sendall(b"x" * 50_000_000)
+        assert LIMIT_SECONDS <= time.monotonic() - started < ENOUGH_SECONDS

@@ -35,13 +35,14 @@ time.sleep(60)
 
 
 @ON_LINUX
-def test_a_killed_engine_takes_its_runtime_with_it():
+@pytest.mark.parametrize("with_its_group", [False, True], ids=["alone", "with its group"])
+def test_a_killed_engine_takes_its_runtime_with_it(with_its_group):
     engine = subprocess.Popen([sys.executable, "-c", ENGINE, stand_in_runtime.__file__], stdout=subprocess.PIPE, text=True,
-                              cwd=Path(processgroup.__file__).parents[1])
+                              cwd=Path(processgroup.__file__).parents[1], start_new_session=True)
     port, group, _ = map(int, engine.stdout.readline().split())
     engine.stdout.close()
     assert is_listening(port)
-    engine.kill()
+    os.killpg(engine.pid, signal.SIGKILL) if with_its_group else engine.kill()
     engine.wait(10)
     try:
         assert is_gone(port)
@@ -61,6 +62,21 @@ def test_the_guard_ends_with_the_process_and_also_when_nothing_could_start(monke
     with pytest.raises(FileNotFoundError):
         ProcessGroup(["/there/is/no/such/program"], start_new_session=True)
     assert guards[0].returncode is not None
+
+
+@ON_LINUX
+def test_the_guard_leaves_a_later_group_with_the_same_number_alone(monkeypatch):
+    with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], start_new_session=True) as later:
+        tell_guard = ProcessGroup._tell_guard
+        monkeypatch.setattr(ProcessGroup, "_tell_guard", lambda process, words: tell_guard(
+            process, b"%d\n" % later.pid if words == b"%d\n" % process.pid else words))
+        process = ProcessGroup([sys.executable, "-c", ""], start_new_session=True)
+        assert process.wait(30) == 0 and process.guard.returncode is not None
+        try:
+            with pytest.raises(subprocess.TimeoutExpired):
+                later.wait(0.5)
+        finally:
+            later.kill()
 
 
 class StandInKernel:

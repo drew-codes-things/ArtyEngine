@@ -7,6 +7,9 @@ import subprocess
 import sys
 import tarfile
 import threading
+import time
+import urllib.error
+from contextlib import nullcontext
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,6 +22,7 @@ from arty_engine.config import Config
 from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
 from arty_engine.extracheck import check
 from arty_engine.extrafacts import CardFacts
+from arty_engine.extrainstall import folder_of
 from arty_engine.extras import CHOICES_FILE, ExtraError, ExtraRuntimes
 from arty_engine.gpu import GpuMemory
 from arty_engine.processgroup import ProcessGroup
@@ -301,6 +305,45 @@ def test_the_python_of_a_script_is_checked_behind_its_link(tmp_path, opened):
     assert extras.problem_with(entry) == ""
     (tmp_path / opened).chmod(0o777)
     assert "others can write to" in extras.problem_with(entry)
+
+
+def test_the_script_of_an_installed_runtime_is_checked(tmp_path):
+    extras = extras_with(tmp_path, "extra-1", extra_runtime_paths={})
+    entry = extras.catalogue["extra-3"]
+    script = place_program(folder_of(entry, extras.folder), "extra-3")
+    assert extras.problem_with(entry) == ""
+    script.chmod(0o777)
+    assert f"others can write to {script}" in extras.problem_with(entry)
+
+
+@pytest.mark.parametrize("code, is_refusal", [(401, True), (403, True), (404, False), (500, False), (503, False)])
+def test_only_a_refused_key_counts_as_a_refusal(tmp_path, monkeypatch, code, is_refusal):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    loaded = stand_in.load()
+
+    def answer_with_the_code(*_):
+        raise urllib.error.HTTPError("", code, "", None, None)
+    monkeypatch.setattr(runner, "ask_runner", answer_with_the_code)
+    assert runner.refuses_a_made_up_key(loaded) is is_refusal
+    with nullcontext() if is_refusal else pytest.raises(urllib.error.HTTPError):
+        runner.check_it_is_closed_to_others(loaded, {}, time.monotonic() + 10)
+    stand_in.pool.shutdown()
+
+
+def test_the_checks_after_a_start_share_one_deadline(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    given, ask_runner = [], runner.ask_runner
+
+    def ask_slowly(asked, path, body, timeout):
+        if timeout != runner.HEALTH_TIMEOUT_SECONDS:
+            given.append(timeout)
+            time.sleep(0.5)
+        return ask_runner(asked, path, body, timeout)
+    monkeypatch.setattr(runner, "ask_runner", ask_slowly)
+    assert stand_in.load().plan.runtime_name == "extra-2"
+    without_key, with_key = given
+    assert with_key <= without_key - 0.5 and without_key < runner.FIRST_ANSWER_TIMEOUT_SECONDS
+    stand_in.pool.shutdown()
 
 
 def test_the_path_is_checked_again_right_before_the_start(tmp_path, monkeypatch):

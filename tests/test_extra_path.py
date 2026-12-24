@@ -112,6 +112,31 @@ def test_a_folder_or_program_of_someone_else_is_refused(tmp_path, monkeypatch, g
 
 
 @ON_LINUX
+def test_a_link_of_someone_else_is_refused(tmp_path, monkeypatch):
+    (tmp_path / "link").symlink_to(program_in(tmp_path, "real"))
+    assert extrapath.program_problem(tmp_path / "link") == ""
+    give_to_someone_else(monkeypatch, tmp_path / "link")
+    assert f"the link {tmp_path / 'link'} on the way to it belongs to someone else" in extrapath.program_problem(tmp_path / "link")
+
+
+def test_a_relative_path_is_refused(tmp_path, monkeypatch):
+    program_in(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    assert extrapath.program_problem(Path("program")) == "program is not an absolute path"
+
+
+@ON_LINUX
+def test_a_way_may_go_through_only_so_many_links(tmp_path):
+    before = program_in(tmp_path)
+    for number in range(extrapath.MOST_LINKS + 1):
+        (tmp_path / str(number)).symlink_to(before)
+        before = tmp_path / str(number)
+    assert extrapath.followed(tmp_path / str(extrapath.MOST_LINKS - 1))[0] == tmp_path / "program"
+    with pytest.raises(OSError, match="too many links"):
+        extrapath.followed(before)
+
+
+@ON_LINUX
 def test_a_link_to_a_folder_leads_to_the_folders_above_its_target(tmp_path):
     program_in(tmp_path / "open" / "hidden" / "bin")
     (tmp_path / "bin").symlink_to(tmp_path / "open" / "hidden" / "bin")
@@ -130,10 +155,12 @@ def test_the_file_a_link_leads_to_is_checked_and_a_link_of_someone_else_is_refus
 
 
 @ON_LINUX
-def test_links_in_a_circle_are_refused(tmp_path):
+def test_links_in_a_circle_are_refused(tmp_path, monkeypatch):
     (tmp_path / "one").symlink_to(tmp_path / "two")
     (tmp_path / "two").symlink_to(tmp_path / "one")
     assert extrapath.program_problem(tmp_path / "one")
+    targets = iter([os.readlink(tmp_path / "one"), os.readlink(tmp_path / "two")] * extrapath.MOST_LINKS)
+    monkeypatch.setattr(extrapath.os, "readlink", lambda link: next(targets))
     with pytest.raises(OSError, match="too many links"):
         extrapath.followed(tmp_path / "one")
 
