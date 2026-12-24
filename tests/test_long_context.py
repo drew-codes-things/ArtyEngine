@@ -5,10 +5,10 @@ from pathlib import Path
 
 import pytest
 
-BENCH = Path(__file__).resolve().parents[1] / "bench"
-sys.path.insert(0, str(BENCH))
+from bench import bench
 
-import long_context
+long_context = sys.modules["long_context"]
+BENCH = Path(bench.__file__).resolve().parent
 
 
 def row(length, right=18, first_word=1.0, ended="", tokens=None):
