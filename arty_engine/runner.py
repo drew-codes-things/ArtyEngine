@@ -44,7 +44,7 @@ from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_libr
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
-from .splits import SplitRefusals, says_it_refuses
+from .splits import SplitRefusals, refused_part
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .timedask import ask_within, seconds_left
 from .translate import THINKING_SWITCH, now_iso
@@ -2408,7 +2408,7 @@ class RunnerPool:
                 slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError as error:
                 self._stop(runner)
-                if split_pair and isinstance(error, RunnerExited) and says_it_refuses(text_from(log_path, log_offset)):
+                if split_pair and isinstance(error, RunnerExited) and refused_part(text_from(log_path, log_offset)) == CACHE_TYPE:
                     self.refused_splits.note(*split_pair)
                 raise
             except Exception as error:

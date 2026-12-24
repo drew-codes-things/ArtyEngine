@@ -4,21 +4,44 @@ import re
 import threading
 from pathlib import Path
 
-from .tuning import write_json
+from .model_settings import SPLIT_MODE
+from .tuning import CACHE_TYPE, EXPERT_CACHE, write_json
 
 log = logging.getLogger("arty-engine.splits")
 
-PLAIN_LACK = (r"out.?of[\w ]*(?:memory|vram)|(?<![a-z])oom(?![a-z])|(?:not enough|insufficient)[\w ]* (?:memory|vram|room|space)\b"
-              r"|(?:\bnot|\bcannot|n't) fit\b|\btoo (?:large|big)\b")
-PLAIN_REFUSAL = (r"unsupported|incompatible|\bnot (?:yet )?(?:supported|implemented|compatible)\b|\bnot support\b"
-                 r"|\bnot available with\b|\bcannot be (?:used|combined)\b")
-ABOUT_MEMORY = r"\bmemory\b(?! types?\b)|alloc|vram"
-REFUSING_LINE = re.compile(rf"(?!.*(?:{PLAIN_LACK}))(?=.*split)(?=.*(?:cache|kv))(?=.*(?:\bnot\b|unsupported|incompatible|cannot))"
-                           rf"(?:(?=.*(?:{PLAIN_REFUSAL}))|(?!.*(?:{ABOUT_MEMORY})))", re.IGNORECASE)
+PLAIN_LACK = re.compile(r"out.?of[\w ]*(?:memory|vram)|(?<![a-z])oom(?![a-z])"
+                        r"|(?:not enough|insufficient)[\w ]* (?:memory|vram|room|space)\b"
+                        r"|(?:\bnot|\bcannot|n't) fit\b|\btoo (?:large|big)\b", re.IGNORECASE)
+PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|\bnot (?:yet )?(?:supported|implemented|compatible)\b"
+                           r"|(?:\bnot|n['\u2019]t) (?:support|work)\b|\bnot available with\b"
+                           r"|\bcannot (?:be )?(?:used?|combined?)\b|\bonly (?:supported|available|implemented) with\b"
+                           r"|\b(?:requires?|needs?) (?:--)?split", re.IGNORECASE)
+CANNOT_DO = re.compile(r"\bnot\b|\bcannot\b", re.IGNORECASE)
+ABOUT_MEMORY = re.compile(r"\bmemory\b(?! types?\b)|alloc|vram|reserv|buffer|\bbytes\b|\d\s*[kmgt]i?b\b", re.IGNORECASE)
+NAMES_EXPERT_CACHE = re.compile(r"(?:(?<![a-z])moe|experts?)[ _-]cache|(?<!kv )\bcache (?:for|of) [\w ]*experts", re.IGNORECASE)
+NAMES_KV_CACHE = re.compile(r"kv|cache.*(?:type|quanti)|(?:type|quanti).*cache", re.IGNORECASE)
+NAMES_A_TYPE = re.compile(r"types?\b|quanti", re.IGNORECASE)
+NAMES_ANOTHER_CACHE = re.compile(r"unified|offload|shift|reuse|prompt", re.IGNORECASE)
+NAMES_SPLIT_MODE = re.compile(r"split[ _-]?mode", re.IGNORECASE)
+NAMES_A_CONDITION = re.compile(r"cache|kv|\b(?:with|without|when|while|unless|if|and|together|only|requires?|needs?|devices?|gpus?|cards?"
+                               r"|(?:this|the) model)\b", re.IGNORECASE)
 
 
-def says_it_refuses(runtime_log: str) -> bool:
-    return any(REFUSING_LINE.match(line) for line in runtime_log.splitlines())
+def part_refused_on(line: str) -> str:
+    if PLAIN_LACK.search(line) or "split" not in line.lower():
+        return ""
+    is_plain = bool(PLAIN_REFUSAL.search(line))
+    if NAMES_EXPERT_CACHE.search(line):
+        return EXPERT_CACHE if is_plain else ""
+    if NAMES_KV_CACHE.search(line) and not NAMES_ANOTHER_CACHE.search(line):
+        cannot_do_a_type = CANNOT_DO.search(line) and NAMES_A_TYPE.search(line) and not ABOUT_MEMORY.search(line)
+        return CACHE_TYPE if is_plain or cannot_do_a_type else ""
+    return SPLIT_MODE if is_plain and NAMES_SPLIT_MODE.search(line) and not NAMES_A_CONDITION.search(line) else ""
+
+
+def refused_part(runtime_log: str) -> str:
+    refused = {part_refused_on(line) for line in runtime_log.splitlines()}
+    return next((part for part in (EXPERT_CACHE, CACHE_TYPE, SPLIT_MODE) if part in refused), "")
 
 
 class SplitRefusals:
