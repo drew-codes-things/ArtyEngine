@@ -152,7 +152,8 @@ def longest_useful_prompt(rows: list[dict], ended: str, least_recall: float, mos
     if best is rows[-1]:
         reasons.append("nothing longer was measured, so more may be useful")
     measured = best["prompt_tokens"] != UNAVAILABLE
+    tokens = best["prompt_tokens"] if measured else best["length"]
+    reasons.append(f"{tokens} tokens without tools, the tools of the chat come on top")
     if not measured:
         reasons.append("the server counted no tokens, so this is the length asked for")
-    return {"tokens": best["prompt_tokens"] if measured else best["length"],
-            "reason": "; ".join([*reasons, *failures, *([ended] if ended else [])]), **limits}
+    return {"tokens": tokens, "reason": "; ".join([*reasons, *failures, *([ended] if ended else [])]), **limits}

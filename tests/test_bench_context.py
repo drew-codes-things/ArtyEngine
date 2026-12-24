@@ -168,7 +168,23 @@ def test_a_text_the_server_cut_is_not_reported_as_forgetting(server):
 def test_a_length_that_does_not_fit_in_the_context_is_not_asked(server):
     result = measured(server, [1000, 2000, 4000], context=3000)
     assert lengths_run(result) == [1000, 2000]
-    assert "length 4000: does not fit with the tools in a context of 3000 tokens" in result["longest_useful_prompt"]["reason"]
+    reason = result["longest_useful_prompt"]["reason"]
+    assert "length 4000: does not fit with the tools in a context of 3000 tokens" in reason
+    assert "so it was not asked, a larger --num-ctx is needed" in reason
+
+
+@pytest.mark.parametrize("counts_tokens", [True, False])
+def test_the_reason_says_that_the_number_is_without_tools(server, counts_tokens):
+    server.counts_tokens = counts_tokens
+    useful = measured(server, [1000])["longest_useful_prompt"]
+    assert f"{useful['tokens']} tokens without tools" in useful["reason"]
+
+
+def test_the_default_context_with_the_fixture_tools_says_that_16000_was_not_asked(server):
+    tools = json.loads((FIXTURES / "brain_tools.json").read_text())
+    result = bench.context_eval(server.url, MODEL, "You are Arty.", tools, [8000, 16000], 1, 60, 0.9, 30)
+    assert lengths_run(result) == [8000]
+    assert "length 16000: does not fit with the tools in a context of 24576 tokens, so it was not asked" in result["longest_useful_prompt"]["reason"]
 
 
 def test_a_model_that_does_not_load_is_reported(server):

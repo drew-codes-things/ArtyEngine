@@ -289,7 +289,7 @@ def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths
         cases = cases_of(seed, length, system_prompt)
         largest = max(characters(case.messages, tools if case.setting == TOOL_CHAT else []) for case in cases)
         if largest / characters_per_token + CONTEXT_ANSWER_TOKENS > context:
-            ended = f"length {length}: does not fit with the tools in a context of {context} tokens"
+            ended = f"length {length}: does not fit with the tools in a context of {context} tokens, so it was not asked, a larger --num-ctx is needed"
             break
         row = ask_at_length(base, request, length, cases, tools, least_recall, deadline, stop, show_inputs)
         rows.append(row)
