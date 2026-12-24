@@ -247,6 +247,22 @@ def test_following_sends_the_newest_lines_then_each_new_one(running):
         assert json.loads(response.readline()) == {"line": "four"}
 
 
+def test_a_line_written_once_the_answer_began_is_followed(running, monkeypatch):
+    has_written = threading.Event()
+    last = LogFileReader.last
+
+    def slow_last(reader, count, with_unfinished):
+        has_written.wait(0.5)
+        return last(reader, count, with_unfinished)
+    monkeypatch.setattr(LogFileReader, "last", slow_last)
+    monkeypatch.setattr(server, "QUIET_LOG_SECONDS", 3)
+    model_log(running, "old\n")
+    with urllib.request.urlopen(f"{running.url}/api/logs?model={MODEL}&follow=true&lines=0", timeout=WAIT_SECONDS) as response:
+        model_log(running, "new\n")
+        has_written.set()
+        assert response.readline() == b'{"line": "new"}\n'
+
+
 def test_a_quiet_log_sends_an_empty_line_and_the_stream_ends_with_the_engine(running, monkeypatch):
     monkeypatch.setattr(server, "QUIET_LOG_SECONDS", 0.05)
     with urllib.request.urlopen(f"{running.url}/api/logs?model={MODEL}&follow=true", timeout=WAIT_SECONDS) as response:

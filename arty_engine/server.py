@@ -935,8 +935,8 @@ def make_handler(engine: Engine):
             return [line_to_show(line, keys) for line in lines]
 
         def _follow_log(self, reader, count: int) -> None:
-            self._start_stream()
             lines = reader.last(count, with_unfinished=False)
+            self._start_stream()
             quiet_since = time.monotonic()
             while True:
                 for line in self._safe_lines(lines):
