@@ -8,8 +8,11 @@ from arty_engine.config import Config
 from arty_engine.guesstest import measure
 from arty_engine.runner import LoadError, LoadTestRefused
 from test_expert_cache_options import HELP, HELP_WITHOUT, OPTION, install, known, says
+from test_rpc import worker
 from test_tuning import (CARD_THAT_HOLDS_HALF, LAYERS, MIX, MODEL, ONLY_DENSE, OTHER, PINNED, TimedRuntime, load_once,
                          make_pool, tried_values, tuned, value_of, why_skipped)
+
+__all__ = ["known", "worker"]
 
 CACHE = "expert_cache_mb"
 BIG_WEIGHTS_MB = 1000
@@ -107,6 +110,21 @@ def test_memory_held_by_a_model_that_is_answering_is_no_reason_to_refuse(tmp_pat
     plan = pool.plan(pool.store.get(MODEL), None)
     pool.expert_cache.option_of(plan.runtime, [])
     assert pool._on_installed_runtime(plan).expert_cache_flag == OPTION
+    pool.shutdown()
+
+
+def test_a_size_that_does_not_fit_here_is_not_refused_when_workers_would_help(tmp_path, known, worker):
+    pool, launcher = pool_with(tmp_path, by_hand={CACHE: 5000, "rpc": "always"}, rpc_workers=[worker.address])
+    runner = load_once(pool)
+    assert value_of(launcher.commands[0], OPTION) == "5000" and runner.plan.workers
+    pool.shutdown()
+
+
+def test_a_size_is_not_refused_when_the_free_memory_cannot_be_read(tmp_path, known):
+    pool, launcher = pool_with(tmp_path, by_hand={CACHE: 5000})
+    pool.memories, pool.memory = list, lambda: None
+    load_once(pool)
+    assert value_of(launcher.commands[0], OPTION) == "5000"
     pool.shutdown()
 
 
