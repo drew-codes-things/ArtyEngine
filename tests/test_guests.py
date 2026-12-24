@@ -12,7 +12,7 @@ import pytest
 from arty_engine import guests, server, turns
 from arty_engine.config import Config
 from arty_engine.guestdoor import GuestDoor
-from arty_engine.guestrequest import MOST_REPEATS, Unwelcome, clean_request
+from arty_engine.guestrequest import MOST_REPEATS, MOST_REPEATS_IN_ALL, MOST_SCHEMA_PARTS, Unwelcome, clean_request
 from arty_engine.guests import OTHER_WORDS, PLAIN_WORDS, GuestWriter
 from engine_harness import RunningEngine, http_json
 from stand_in_model import StandInModel
@@ -189,6 +189,73 @@ def test_a_request_is_rebuilt_from_what_is_known():
         deep = {"items": deep}
     with pytest.raises(Unwelcome, match="deeply"):
         clean_request({"messages": HELLO, "response_format": {"type": "json_schema", "json_schema": {"schema": deep}}}, 50)
+
+
+SLOW_EXPRESSION = {"type": "string", "pattern": "^(a+)+$"}
+TEXT_FIELD = {"type": "string"}
+FEW = {"type": "array", "items": TEXT_FIELD, "maxItems": MOST_REPEATS}
+
+
+def with_schema(where: str, schema: dict) -> dict:
+    if where == "tool":
+        return {"messages": HELLO, "tools": [{"type": "function", "function": {"name": "a", "parameters": schema}}]}
+    return {"messages": HELLO, "response_format": {"type": "json_schema", "json_schema": {"schema": schema}}}
+
+
+@pytest.mark.parametrize("where", ["tool", "format"])
+@pytest.mark.parametrize("schema", [
+    SLOW_EXPRESSION, {"properties": {"a": SLOW_EXPRESSION}}, {"properties": {"pattern": SLOW_EXPRESSION}}, {"items": SLOW_EXPRESSION},
+    {"items": [SLOW_EXPRESSION]}, {"prefixItems": [SLOW_EXPRESSION]}, {"additionalProperties": SLOW_EXPRESSION}, {"not": SLOW_EXPRESSION},
+    *({name: [TEXT_FIELD, {"items": SLOW_EXPRESSION}]} for name in ("anyOf", "oneOf", "allOf")), {"if": {"then": SLOW_EXPRESSION}},
+    {"$defs": {"a": SLOW_EXPRESSION}}, {"definitions": {"pattern": SLOW_EXPRESSION}}, {"dependentSchemas": {"a": SLOW_EXPRESSION}},
+    {"patternProperties": {"^(a+)+$": TEXT_FIELD}}, {"propertyNames": SLOW_EXPRESSION}, {"never-heard-of": {"a": SLOW_EXPRESSION}},
+    {"default": SLOW_EXPRESSION, "properties": {"a": {"$ref": "#/default"}}}, {"$defs": {"a": {"enum": [SLOW_EXPRESSION]}}, "$ref": "#/$defs/a/enum/0"}])
+def test_a_guest_gives_no_regular_expression_anywhere(where, schema):
+    with pytest.raises(Unwelcome, match="regular expression|its own definitions"):
+        clean_request(with_schema(where, schema), 50)
+
+
+@pytest.mark.parametrize("where", ["tool", "format"])
+@pytest.mark.parametrize("schema", [
+    {"properties": {"pattern": TEXT_FIELD, "$ref": TEXT_FIELD, "patternProperties": {"type": "integer"}}, "required": ["pattern"]},
+    {"$defs": {"pattern": TEXT_FIELD}, "properties": {"a": {"$ref": "#/$defs/pattern"}, "b": {"$ref": "#/$defs/pattern"}}},
+    {"properties": {"a": {"enum": ["pattern", {"pattern": "x"}], "default": {"pattern": "x"}, "description": "a pattern"}}},
+    {"properties": {f"field{number}": {**TEXT_FIELD, "description": "x", "maxLength": 50} for number in range(100)}}, {}])
+def test_a_plain_schema_is_taken_as_it_is(where, schema):
+    clean = clean_request(with_schema(where, schema), 50)
+    assert (clean["tools"][0]["function"]["parameters"] if where == "tool" else clean["response_format"]["json_schema"]["schema"]) == schema
+
+
+def doubling(levels: int) -> dict:
+    named = {f"a{level}": {"anyOf": [{"$ref": f"#/$defs/a{level + 1}"}] * 2} for level in range(levels)}
+    return {"$defs": {**named, f"a{levels}": TEXT_FIELD}, "$ref": "#/$defs/a0"}
+
+
+@pytest.mark.parametrize("where", ["tool", "format"])
+@pytest.mark.parametrize("schema", [
+    {"$defs": {"a": {"items": {"$ref": "#/$defs/a"}}}, "$ref": "#/$defs/a"}, {"items": {"$ref": "#"}}, {"$dynamicRef": "#a"}, doubling(11),
+    {"enum": list(range(MOST_SCHEMA_PARTS))}, {"enum": ["x"] * MOST_SCHEMA_PARTS}, {"anyOf": [TEXT_FIELD] * MOST_SCHEMA_PARTS}, {"properties": []},
+    {"properties": {str(number): FEW for number in range(MOST_REPEATS_IN_ALL // MOST_REPEATS + 1)}},
+    {"minimum": 10 ** 400}, {"maximum": float("inf")}, {"enum": [float("nan")]}, {"maxLength": 10 ** 400}, {"minLength": -1}])
+def test_a_schema_that_costs_too_much_is_refused(where, schema):
+    began = time.monotonic()
+    with pytest.raises(Unwelcome):
+        clean_request(with_schema(where, schema), 50)
+    assert time.monotonic() - began < 1
+
+
+def test_the_schemas_of_all_tools_are_counted_together():
+    tool = with_schema("tool", {"anyOf": [TEXT_FIELD] * (MOST_SCHEMA_PARTS - 10)})["tools"][0]
+    assert clean_request({"messages": HELLO, "tools": [tool] * 4}, 50)
+    with pytest.raises(Unwelcome, match="too many parts"):
+        clean_request({"messages": HELLO, "tools": [tool] * 5}, 50)
+
+
+@pytest.mark.parametrize("value", [10 ** 400, -10 ** 400, float("inf"), float("nan"), True, "1"])
+@pytest.mark.parametrize("name", ["temperature", "top_p", "min_p", "presence_penalty", "frequency_penalty", "repeat_penalty", "top_k", "seed"])
+def test_a_number_of_no_usable_size_is_refused(name, value):
+    with pytest.raises(Unwelcome, match=name):
+        clean_request({"messages": HELLO, name: value}, 50)
 
 
 def test_length_and_size_are_limited(opened):

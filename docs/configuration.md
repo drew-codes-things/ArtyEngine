@@ -894,7 +894,10 @@ With more than one slot, a guest runs beside other requests as long as a slot is
 | `max_seconds` | `870` | Longest time for an answer, waiting included; after it the answer ends with a 503 |
 
 A request through the door is always a guest, whatever it claims. The engine builds the request anew from the fields it
-knows and answers 400 to the others, such as grammars, slots, cache settings, files and pictures. The answer holds the
+knows and answers 400 to the others, such as grammars, slots, cache settings, files and pictures. The schema of a tool or
+an answer can't hold a regular expression (`pattern`, `patternProperties`), can refer only to its own `$defs` or
+`definitions` and not in a circle, and is limited in depth, in parts (1000, and 4000 for all tools together) and in
+repeats. A property may be called `pattern`. The answer holds the
 text, the thinking, the tool calls and the three token counts, without timings, and errors in general words only.
 Instructions that belong to a model itself go to guests' requests too, so name no model whose instructions are private.
 [Security notes](security.md#the-guests-door) says what the door does not protect against. If the door can't open, for
