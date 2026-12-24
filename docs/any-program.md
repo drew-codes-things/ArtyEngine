@@ -15,7 +15,10 @@ This keeps everything in `~/arty-engine` and needs no root account. For a servic
 [install.md](install.md) instead. Run every command from the folder that holds this repository.
 
 **Step 1.** Install the model runtime for your machine: `linux-x64` (processor only), `linux-cuda-12.8-x64` (NVIDIA) or
-another one of [the platforms](install.md#the-model-runtime).
+another one of [the platforms](install.md#the-model-runtime). On an AMD card these steps run the
+models on the processor. To use the card, also install `linux-vulkan-x64` into a folder of its own and name its `server`
+in `runtimes.vulkan`, or the ROCm build in `runtimes.rocm`; [amd.md](amd.md) has the settings, what else each build
+needs and which cards it is for. No real AMD card has been tried yet.
 
 ```bash
 python3 -m arty_engine runtime install --platform linux-x64 --dir ~/arty-engine/runtime
@@ -77,7 +80,8 @@ with `data: [DONE]`.
 
 ## What `check` tells you
 
-`python3 -m arty_engine check` starts, downloads and changes nothing. It prints a line for the settings, the runtime, the
+`python3 -m arty_engine check` starts no model, downloads and changes nothing. It starts the runtime once, only to ask for
+its version, and takes the engine's address for a moment when it is free. It prints a line for the settings, the runtime, the
 folders it cannot write to, the models and the address. Each line starts with `ok`, `missing` or `note`; a `missing`
 line says what to do, and a `note` does not stop the engine. It exits 0 when nothing is missing and 1 otherwise. Give it the
 same `--config` as the engine, and run it as the same account.

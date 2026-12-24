@@ -61,6 +61,12 @@ def test_nothing_said_from_install_to_answer_names_a_sister_project(engine):
     assert SISTER_PROJECTS.findall(everything.replace(str(engine.folder), "").replace(str(REPO), "")) == []
 
 
+def test_the_page_for_any_program_says_what_an_amd_card_needs():
+    page = (REPO / "docs" / "any-program.md").read_text()
+    first_step = page[page.index("**Step 1.**"):page.index("**Step 2.**")]
+    assert "AMD" in first_step and "`runtimes.vulkan`" in first_step and "(amd.md)" in first_step
+
+
 def test_a_missing_runtime_is_said_plainly_and_without_its_path(engine):
     engine.start()
     engine.add_models()
