@@ -42,7 +42,7 @@ from .promptdisk import marked_messages
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import UNRESTRICTED, LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
-from .scrub import line_to_show, scrub
+from .scrub import line_to_show, message_to_log, scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, TemplateDonors, iso_time, parse_name, roots_in_older_layout
 from .tuning import DEFAULT_TOTAL_SECONDS, DEFAULT_TRY_SECONDS, Limits
 from .turns import BACKGROUND, INTERIM_ANSWER, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
@@ -765,7 +765,7 @@ def make_handler(engine: Engine):
             except ModelNotFound as error:
                 self._fail(400, str(error))
             except remote.RemoteError as error:
-                log.warning("%s %s: %s", self.command, path, error.message)
+                log.warning("%s %s: %s", self.command, path, message_to_log(error.message))
                 self._fail(error.status, error.message)
             except (BrokenPipeError, ConnectionResetError):
                 log.info("client went away during %s %s", self.command, path)

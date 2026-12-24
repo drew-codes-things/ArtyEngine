@@ -457,6 +457,17 @@ def test_a_check_failure_is_logged_once_not_every_minute(tmp_path, caplog):
     assert caplog.text.count("is offline") == 1
 
 
+@pytest.mark.parametrize("message", ["is offline", "out of the model list"])
+def test_a_line_break_in_the_error_of_a_server_starts_no_line_in_the_log(engine, monkeypatch, caplog, message):
+    def refuse(*_):
+        raise remote_module.RemoteError(502, "no\na forged line")
+    monkeypatch.setattr(remote_module.Remote, "json_from" if message == "is offline" else "models", refuse)
+    remotes = engine.engine.remotes
+    remotes.check_all() if message == "is offline" else remotes.models()
+    logged = [record.getMessage() for record in caplog.records if message in record.getMessage()]
+    assert len(logged) == 1 and logged[0].endswith("no\\na forged line")
+
+
 def test_while_a_server_is_offline_the_model_list_waits_for_the_timer_not_for_it(engine, upstream, monkeypatch):
     remote = engine.engine.remotes.by_name["remote"]
     tags_by_name(engine)

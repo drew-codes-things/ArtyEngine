@@ -12,6 +12,7 @@ import pytest
 
 from arty_engine import logs, server
 from arty_engine.logs import LogFileReader, RecentLog, RecentLogReader
+from arty_engine.remote import RemoteError
 from arty_engine.runner import last_lines
 from arty_engine.scrub import CUT, MOST_LINE_CHARS, LaterPromptLines, capped, hide_secrets, line_to_show, scrub
 from engine_harness import RunningEngine, error_of, http_json
@@ -214,6 +215,21 @@ def test_a_control_character_in_an_entry_of_the_engine_log_starts_no_line(runnin
     server.log.warning("could not read %s", f"a{character}{FORGED}")
     lines = http_json(f"{running.url}/api/logs")["lines"]
     assert lines[-1].endswith(f"could not read a{escaped(character)}{FORGED}")
+
+
+@pytest.mark.parametrize("said,shown", [
+    (f"no\n{FORGED}", f"no\\n{FORGED}"),
+    (f"no\nbearer {SHORT}{SHORT}\nend", "no\\nbearer (hidden)\\nend"),
+    ("no\nprompt: dear diary\nmore diary", "no\\n(hidden)\\n(hidden)"),
+])
+def test_a_line_break_in_the_error_of_a_remote_server_forges_no_line(running, monkeypatch, caplog, said, shown):
+    def refuse(name):
+        raise RemoteError(502, said)
+    monkeypatch.setattr(running.engine, "model", refuse)
+    assert error_of(lambda: http_json(f"{running.url}/api/show", {"model": "remote/other"})) == (502, {"error": said})
+    lines = http_json(f"{running.url}/api/logs")["lines"]
+    assert lines[-1].endswith(f"WARNING arty-engine POST /api/show: {shown}")
+    assert caplog.records[-1].getMessage() == f"POST /api/show: {shown}"
 
 
 @pytest.mark.parametrize("text", [f"{{}}bearer {SHORT}{SHORT}", f"bearer{{}}{SHORT}{SHORT}", f"{{}}--api-key {SHORT}", f"--api-key{{}}{SHORT}"])

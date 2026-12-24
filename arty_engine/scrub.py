@@ -110,6 +110,11 @@ def line_to_log(line: str) -> str:
     return controls_escaped(hide_secrets(line)) if CONTROL_CHARACTER.search(line) else line
 
 
+def message_to_log(text: str) -> str:
+    lines = text.split("\n")
+    return line_to_log("\n".join(LaterPromptLines().hide(lines))) if len(lines) > 1 else text
+
+
 def line_to_show(line: str, known: set[str] = frozenset()) -> str:
     text = scrub(capped(line))
     for private in (HEADER_VALUE, PROMPT_TEXT, PRIVATE_KEY, QUERY_STRING):

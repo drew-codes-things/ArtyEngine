@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from .scrub import message_to_log
+
 log = logging.getLogger("arty-engine")
 
 REMOTE_PREFIX = "remote/"
@@ -410,7 +412,7 @@ class Remote:
         except RemoteError as error:
             self.list_failure, self.listed_at = error, time.monotonic()
             if not was_offline:
-                log.warning("%s is offline: %s", self.label, error.message)
+                log.warning("%s is offline: %s", self.label, message_to_log(error.message))
             return
         self.listed, self.list_failure, self.listed_at, self.has_listed = listed_models(answer), None, time.monotonic(), True
         if was_offline:
@@ -512,7 +514,7 @@ class Remotes:
             try:
                 listed += remote.models()
             except RemoteError as error:
-                log.warning("left %s's models out of the model list: %s", remote.label, error.message)
+                log.warning("left %s's models out of the model list: %s", remote.label, message_to_log(error.message))
         return listed
 
     def model(self, name: str) -> RemoteModel:
