@@ -111,7 +111,7 @@ def characters(messages: list[dict], tools: list) -> int:
 
 def cut_by_the_server(messages: list[dict], counted_tokens) -> str:
     words = sum(len(message["content"].split()) for message in messages)
-    if not is_amount(counted_tokens) or counted_tokens >= words:
+    if not is_amount(counted_tokens) or not counted_tokens or counted_tokens >= words:
         return ""
     return f"the server cut the text, it counted {counted_tokens} tokens for {words} words"
 
@@ -134,7 +134,7 @@ def problem_with(row: dict, least_recall: float, most_seconds: float) -> str:
     if row["ended"] or row["right"] / row["questions"] < least_recall:
         return f"{row['right']} of {row['asked']} answers right, at least {least_recall:.0%} wanted"
     if not is_amount(row["first_word_seconds"]):
-        return "the server had read part of a first question before, so its first word says nothing, another seed gives a new text"
+        return "the server had read part of a first question before, so its first word says nothing, start the model again for a fresh measurement"
     if row["first_word_seconds"] > most_seconds:
         return f"first word after {row['first_word_seconds']} s, at most {most_seconds:g} s wanted"
     return ""

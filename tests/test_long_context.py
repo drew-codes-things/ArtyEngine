@@ -94,3 +94,8 @@ def test_the_rule_follows_both_limits():
 def test_a_length_that_was_not_finished_is_never_named():
     assert named([row(1000), row(2000, ended="the set time ran out")])["tokens"] == 1000
     assert named([])["tokens"] is None
+
+
+@pytest.mark.parametrize("counted, is_cut", [(0, False), (None, False), (2, True), (3, False)])
+def test_only_a_real_count_below_the_words_says_that_the_server_cut_the_text(counted, is_cut):
+    assert bool(long_context.cut_by_the_server([{"content": "three plain words"}], counted)) is is_cut

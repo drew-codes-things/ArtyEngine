@@ -28,9 +28,11 @@ marks as fixed. Put such text after the marked
 characters, or in a later system message that is not marked. Every program that can reach the API can set the mark, so
 switch `prompt_on_disk` on only when you trust all of them with this.
 
-With `api_keys` set, a state that holds tools is only ever restored for the key that marked them
-([how](configuration.md#the-fixed-prompt-on-disk)), so no other key can find out from the speed of an answer what they
-were. A state without tools is common to all keys. While a model stays loaded, its slots are shared by all callers as before.
+With `api_keys` set, a state that holds tools is only ever restored from disk for the key that marked them
+([how](configuration.md#the-fixed-prompt-on-disk)). A state without tools is common to all keys. While a model stays
+loaded, its slots are shared by all callers as before: another key that sends the same tools can then tell from the speed
+of the answer that somebody used them. `/api/status` shows every key how many tokens each saved state holds and when it
+was used, not what is in it.
 
 Nothing else is written: the runtime reads the marked text alone before the slot is saved, no request reaches the slot
 until the file is written or given up, and a file whose token count is not that of the marked text is deleted. The files go
