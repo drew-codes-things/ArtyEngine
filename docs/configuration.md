@@ -670,8 +670,9 @@ The link is the highest PCIe generation and the present width the driver reports
 card and computer. Through WSL it is unknown.
 
 Which cache types a split refuses is not known beforehand, so the engine finds out when the runtime starts. When it exits
-with `row` or `tensor`, the model is loaded by layers instead, and the engine log and `split_note` in `/api/ps` say so. When
-the runtime's log names the split and the cache as the reason, that pair is kept in `state_dir/refused_splits.json` for
+with `row` or `tensor`, the model is loaded by layers instead, without its saved tuning, and the engine log and
+`split_note` in `/api/ps` say so. On one card this is done only for a refusal the runtime's log names. When the log names
+the split and the cache as the reason, that pair is kept in `state_dir/refused_splits.json` for
 that runtime program (its path, size and time): later loads go straight to layers, tuning skips the cache type and
 `gpu-layout` suggests layers. An updated runtime is asked again. To try such a pair again with the same one, remove the
 file with the engine stopped.

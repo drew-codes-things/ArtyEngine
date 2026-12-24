@@ -1,5 +1,6 @@
 import io
 import os
+from dataclasses import replace
 
 import pytest
 
@@ -140,6 +141,43 @@ def test_a_load_on_the_processor_has_no_split_to_fall_back_from(tmp_path):
     with pytest.raises(LoadError, match="exited with 1"):
         load_once(pool, cpu_only=True)
     assert len(launcher.launched) == 1 and not (tmp_path / REFUSED_FILE).exists()
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("mode, cards, starts", [("tensor", 2, ["tensor", "layer", "layer", "layer"]),
+                                                 ("row", 2, ["row", "layer", "layer", "layer"]),
+                                                 ("tensor", 1, ["tensor", "tensor", "tensor"]), ("layer", 2, ["layer", "layer", "layer"])])
+def test_a_split_that_never_starts_costs_one_start_more_and_none_on_one_card(tmp_path, mode, cards, starts):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), cards=cards, parallel="auto",
+                                model_settings={"mix": {"split_mode": mode}})
+    pool._with_fitted_slots = lambda plan: replace(plan, fitted_slots=4)
+    with pytest.raises(LoadError, match="exited with 1"):
+        load_once(pool)
+    assert [last_split(command) for command in launcher.commands] == starts
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("mode, starts", [("tensor", [("tensor", "2048"), ("tensor", "512"), ("layer", "512")]),
+                                          ("layer", [("layer", "2048"), ("layer", "512")])])
+def test_a_saved_tuning_adds_no_second_start_by_layers(tmp_path, mode, starts):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), model_settings={"mix": {"split_mode": mode}})
+    save_winner(pool, {"batch": 2048, "ubatch": 2048})
+    with pytest.raises(LoadError, match="exited with 1"):
+        load_once(pool)
+    assert [(last_split(command), value_of(command, "-ub")) for command in launcher.commands] == starts
+    pool.shutdown()
+
+
+def test_one_card_beside_workers_of_other_machines_is_not_the_only_one(tmp_path):
+    pool, _ = split_pool(tmp_path, cards=1, **BY_TENSOR)
+    plan = pool.plan(pool.store.get("mix:latest"), None)
+    assert pool._runs_on_one_card(plan) and not pool._runs_on_one_card(replace(plan, workers=("a worker",)))
+    pool.shutdown()
+
+
+def test_a_split_refused_on_one_card_still_loads_by_layers(tmp_path):
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), cards=1, **BY_TENSOR)
+    assert load_once(pool).alive and launcher.tried == [("tensor", "q8_0"), ("layer", "q8_0")]
     pool.shutdown()
 
 

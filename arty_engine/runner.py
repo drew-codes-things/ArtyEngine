@@ -1604,8 +1604,8 @@ class RunnerPool:
             except RunnerExited as error:
                 log.warning("%s did not load with %d slots (%s); trying %d", plan.model.name, plan.fitted_slots, error, fewer)
             failed.append(str(plan.fitted_slots))
-            plan = replace(plan, fitted_slots=fewer, slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; "
-                                                                f"{' and '.join(failed)} did not load")
+            plan = replace(self._by_layers_after_failing(plan), fitted_slots=fewer,
+                           slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; {' and '.join(failed)} did not load")
         return self._load_with_tuning(plan, purpose)
 
     def _with_guess_and_slots(self, plan: LaunchPlan) -> LaunchPlan:
@@ -1632,6 +1632,19 @@ class RunnerPool:
         refusal = self.split_refusal(replace(plan, tuned=TunedChoice()))
         return replace(plan, split_note=f"split by layers: {refusal}") if refusal else plan
 
+    def _by_layers_after_failing(self, plan: LaunchPlan) -> LaunchPlan:
+        mode = split_mode_of(plan)
+        if mode not in INSIDE_LAYERS or self.extras.is_extra(plan.runtime_name):
+            return plan
+        by_layers = self._by_layers_if_refused(plan)
+        if by_layers.split_note or self._runs_on_one_card(plan):
+            return by_layers
+        return replace(plan, split_note=f"split by layers: the runtime did not start with {SPLIT_MODE} {mode}")
+
+    def _runs_on_one_card(self, plan: LaunchPlan) -> bool:
+        cards = plan.card_shares or self._cards_the_runner_can_use(plan.settings) or []
+        return len(cards) == 1 and not plan.workers
+
     def _load_with_tuning(self, plan: LaunchPlan, purpose: str) -> Runner:
         plan = self._by_layers_if_refused(plan)
         if plan.split_note:
@@ -1639,14 +1652,13 @@ class RunnerPool:
         try:
             return self._load_with_saved_tuning(plan, purpose)
         except RunnerExited as error:
-            mode = split_mode_of(plan)
-            if mode not in INSIDE_LAYERS or self.extras.is_extra(plan.runtime_name):
+            by_layers = self._by_layers_after_failing(plan)
+            if by_layers is plan:
                 raise
-            by_layers = self._by_layers_if_refused(plan)
-            if not by_layers.split_note:
-                by_layers = replace(plan, split_note=f"split by layers: the runtime did not start with {SPLIT_MODE} {mode}")
             log.warning("%s did not load (%s); trying it %s", plan.model.name, error, by_layers.split_note)
-        return self._load_with_saved_tuning(by_layers, purpose)
+        tuned = self._tuned_choice(by_layers)
+        untuned = TunedChoice(tuning.WINNER_DID_NOT_LOAD) if tuned.settings else tuned
+        return self._launch_as_chosen(replace(by_layers, tuned=untuned), purpose)
 
     def _load_with_saved_tuning(self, plan: LaunchPlan, purpose: str) -> Runner:
         tuned = replace(plan, tuned=self._tuned_choice(plan))
