@@ -2,7 +2,9 @@
 
 `tools/container/` holds the bench helpers that run inside the container: `slice.sh` takes the GPU lock, asks the
 controller for the card, unloads the engine's models, runs one bench and puts Arty's main model back; `slice.sh
---show-settings` prints what it would use. They expect to be copied into `/srv/ai/arty-engine`, beside `src`, with
+--show-settings` prints what it would use. A guard process loads the main model back, once and only after the bench has ended: a
+TERM, HUP or Ctrl-C to `slice.sh` is passed on to the bench and waited for, and when `slice.sh` itself is killed (`kill -9`) the
+guard asks the bench to stop, waits, and does the rest. What the bench leaves running holds it up for a minute at most. They expect to be copied into `/srv/ai/arty-engine`, beside `src`, with
 `engine-test.json` from `deploy/` (the bench engine's config) and a `bench-support/` folder holding Arty's
 `eval_scoring.py`, `e2e_battery.py` and `eval_images/` from the brain's `tests/` (the folder `bench.py --support`
 reads). `bench-args.sh` also points at the brain's `/srv/ai/brain/system-prompt.md` and at the tool lists in this

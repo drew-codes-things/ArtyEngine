@@ -95,6 +95,9 @@ also does so for processes whose parent was killed. When the memory stays in use
 stops. When the session itself is killed (`kill -9`), a small helper process ends the rest, but nobody asks the card then: look
 with `nvidia-smi`.
 
+Stopping `slice.sh` instead stops the session in the same way, also with `kill -9`, and the main model comes back once the session
+has ended. This needs the `slice.sh` of this version: copy it again when `/srv/ai/arty-engine` holds an older one.
+
 | Exit code | Meaning |
 |---|---|
 | 0 | Every step is done or left out |

@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -17,6 +18,7 @@ from arty_engine import gpu
 from arty_engine.keys import KEY_VARIABLE, client_headers
 
 MARK = "ARTY_BENCH_SESSION"
+SLICE_COMMAND_FD = "SLICE_COMMAND_FD"
 PROCESSES = Path("/proc")
 KILL_SECONDS = 15
 KILL_POLL_SECONDS = 0.1
@@ -58,10 +60,18 @@ def kill_own_processes(token: str, children: tuple = ()) -> list[int]:
     return left
 
 
+def pipe_of_the_slice() -> tuple:
+    try:
+        held = int(os.environ.get(SLICE_COMMAND_FD, ""))
+        return (held,) if stat.S_ISFIFO(os.fstat(held).st_mode) else ()
+    except (OSError, ValueError, OverflowError):
+        return ()
+
+
 class Guard:
     def __init__(self, token: str):
         self.process = subprocess.Popen([sys.executable, __file__, token], stdin=subprocess.PIPE, start_new_session=True,
-                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, pass_fds=pipe_of_the_slice())
 
     def dismiss(self) -> None:
         self.process.stdin.close()

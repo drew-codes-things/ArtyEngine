@@ -594,6 +594,27 @@ def test_nothing_is_left_when_a_process_is_killed(bench, killed, ignores_stop):
     assert bench.records()[f"sizes:{SMALL}"]["runs"][-1]["card"]["released"] and bench.is_as_it_was()
 
 
+def test_the_guard_keeps_the_slice_waiting_until_it_has_ended_everything(monkeypatch):
+    waiting, held = os.pipe()
+    monkeypatch.setenv("SLICE_COMMAND_FD", str(held))
+    os.set_blocking(waiting, False)
+    guard = session.Guard("no such token")
+    os.close(held)
+    with pytest.raises(BlockingIOError):
+        os.read(waiting, 1)
+    guard.dismiss()
+    assert os.read(waiting, 1) == b""
+    os.close(waiting)
+
+
+@pytest.mark.parametrize("value", ["", "no number", "999"])
+def test_a_guard_without_a_slice_starts_as_before(monkeypatch, value):
+    monkeypatch.setenv("SLICE_COMMAND_FD", value)
+    guard = session.Guard("no such token")
+    guard.dismiss()
+    assert guard.process.returncode == 0
+
+
 def test_a_killed_runtime_is_loaded_again_by_the_engine_and_nothing_is_left(bench):
     bench.runtime(waits=100)
     process = bench.start("--steps", "sizes")
