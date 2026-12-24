@@ -376,7 +376,7 @@ def test_only_a_kind_of_split_may_stand_beside_several_chosen_cards(settings, wo
 
 
 @pytest.mark.parametrize("content", ["", "[]", "{}", '{"refused": 3}', '{"refused": [["a", 1]]}', '{"refused": [[["a"]]]}',
-                                     '{"refused_parts": 3}', '{"refused_parts": [["a", 1]]}', '{"refused_parts": [[["a"]]]}'])
+                                     '{"refused_parts": 3}', '{"refused_parts": [["a", 1]]}', '{"refused_parts": ["ab"]}', '{"refused_parts": [[["a"]]]}'])
 def test_a_broken_file_of_refused_splits_starts_over(tmp_path, content):
     path = tmp_path / "refused.json"
     path.write_text(content)
@@ -384,6 +384,34 @@ def test_a_broken_file_of_refused_splits_starts_over(tmp_path, content):
     assert refusals.refused == set()
     refusals.note("release", "tensor", ["q8_0", "q8_0"])
     assert SplitRefusals(path).holds("release", "tensor", ["q8_0", "q8_0"])
+
+
+def test_a_file_with_the_parts_and_an_earlier_list_is_read(tmp_path):
+    path = tmp_path / "refused.json"
+    path.write_text('{"refused": [], "refused_parts": [["release", "tensor", "cache_type", "q8_0", "q8_0"]]}')
+    assert SplitRefusals(path).holds("release", "tensor", ["q8_0", "q8_0"])
+
+
+@pytest.mark.parametrize("content", ["{}", '{"refused_parts": ' + "[" * 100_000], ids=["no parts", "too deep"])
+def test_a_file_that_is_no_list_of_parts_is_said_to_be_unreadable(tmp_path, caplog, content):
+    path = tmp_path / "refused.json"
+    path.write_text(content)
+    assert SplitRefusals(path).refused == set()
+    assert [record.getMessage().split(" (")[0] for record in caplog.records] == [f"could not read the refused splits in {path}"]
+
+
+def test_no_file_yet_is_no_problem_to_speak_of(tmp_path, caplog):
+    assert SplitRefusals(tmp_path / "refused.json").refused == set() and caplog.records == []
+
+
+def test_a_file_that_cannot_be_written_or_read_is_said_and_the_refusal_known_until_the_end(tmp_path, caplog):
+    path = tmp_path / "refused.json"
+    path.mkdir()
+    refusals = SplitRefusals(path)
+    refusals.note("release", "tensor", ["q8_0", "q8_0"])
+    assert refusals.holds("release", "tensor", ["q8_0", "q8_0"])
+    assert [record.getMessage().split(" (")[0] for record in caplog.records] == [
+        f"could not read the refused splits in {path}", f"could not write the refused splits to {path}"]
 
 
 def test_a_file_of_an_earlier_version_is_left_out_and_said_so_in_the_log(tmp_path, caplog):
@@ -494,6 +522,45 @@ WHAT_A_LINE_MEANS = [
     ("unknown split mode: tensor", SPLIT_MODE),
     ("split mode tensor: unknown cache type q8_0", CACHE_TYPE),
     ("split mode tensor: unknown moe cache option", EXPERT_CACHE),
+    ("split mode tensor: unknown kv cache", CACHE_TYPE),
+    ("split mode tensor: unknown expert cache", EXPERT_CACHE),
+    ("split mode tensor is incompatible with a quantized kv cache", CACHE_TYPE),
+    ("split mode tensor is not compatible with a quantized kv cache", CACHE_TYPE),
+    ("split mode tensor is not yet implemented for a quantized kv cache", CACHE_TYPE),
+    ("split mode tensor is not known to this build", SPLIT_MODE),
+    ("split mode tensor is not supported by this type of backend", SPLIT_MODE),
+    ("split mode tensor does not support a quantized cache", CACHE_TYPE),
+    ("split mode tensor isn't available with a quantized kv cache", CACHE_TYPE),
+    ("split mode tensor and a quantized kv cache cannot be used together", CACHE_TYPE),
+    ("a quantized kv cache can\u2019t be used in split mode tensor", CACHE_TYPE),
+    ("a quantized kv cache is only implemented with split mode layer", CACHE_TYPE),
+    ("quantized kv types require split mode layer", CACHE_TYPE),
+    ("a quantized kv cache needs split mode layer", CACHE_TYPE),
+    ("quantized kv types need split mode layer", CACHE_TYPE),
+    ("--cache-type-k q8_0 requires --split-mode layer", CACHE_TYPE),
+    ("split_mode tensor is not supported with a kv cache", CACHE_TYPE),
+    ("split mode tensor does not support quantized weights in this cache", CACHE_TYPE),
+    ("the expert kv cache is not supported with split mode tensor", CACHE_TYPE),
+    ("a kv cache for often used experts is not supported with split mode tensor", CACHE_TYPE),
+    ("the kv_cache for experts is not supported with split mode tensor", CACHE_TYPE),
+    ("a cache of experts is not supported with split mode tensor", EXPERT_CACHE),
+    ("the experts cache is not supported with split mode tensor", EXPERT_CACHE),
+    ("a moe weight-cache is not supported with split mode tensor", EXPERT_CACHE),
+    ("error - unsupported split mode: tensor", SPLIT_MODE),
+    ("a moe weight cache is not supported with split mode tensor", EXPERT_CACHE),
+    ("moe_weight_cache is not supported with split mode tensor", EXPERT_CACHE),
+    ("the split of a quantized kv cache is not supported", SOMETHING_ELSE),
+    ("split mode tensor is not supported for this cache", SOMETHING_ELSE),
+    ("split mode tensor does not work with this backend", SOMETHING_ELSE),
+    ("split mode tensor and split mode row are not supported", SOMETHING_ELSE),
+    ("split mode tensor cannot be used together", SOMETHING_ELSE),
+    ("only split mode layer is available, split mode tensor is not supported", SOMETHING_ELSE),
+    ("split mode tensor is not supported, it requires split mode layer", SOMETHING_ELSE),
+    ("split mode tensor is not supported, models require weights", SOMETHING_ELSE),
+    ("split mode tensor is not supported, this build requires weights", SOMETHING_ELSE),
+    ("split mode tensor is not supported, models need weights", SOMETHING_ELSE),
+    ("split mode tensor is not supported, this build needs weights", SOMETHING_ELSE),
+    ("split mode tensor is not supported by the model", SOMETHING_ELSE),
     ("error: invalid split file, version 9 is not supported", SOMETHING_ELSE),
     ("runtime_model_load: error loading model: unknown model architecture: 'mix'", SOMETHING_ELSE),
 ]
@@ -509,7 +576,7 @@ REFUSALS = [(MADE_UP_REFUSAL.decode().strip(), CACHE_TYPE), ("moe cache is not s
 
 
 @pytest.mark.parametrize("refusal, part", REFUSALS)
-@pytest.mark.parametrize("around", ["{}\nneeded 2048 MiB", "card 1 has 300 MiB free\n{}", "{}\n\nneeded 2048 MiB", "{}\nstopped\nout of device mem",
+@pytest.mark.parametrize("around", ["{}\nneeded 2048 MiB", "card 1 has 300 MiB free\n{}", "{}\n\nneeded 2048 MiB", "{}\n\n \n\nneeded 2048 MiB", "{}\nstopped\nout of device mem",
                                     "failed to allocate a buffer\nstopped\n{}"])
 def test_a_line_beside_the_refusal_that_speaks_of_memory_puts_it_in_doubt(refusal, part, around):
     assert refused_part(around.format(refusal)) == ""
@@ -518,13 +585,14 @@ def test_a_line_beside_the_refusal_that_speaks_of_memory_puts_it_in_doubt(refusa
 @pytest.mark.parametrize("refusal, part", REFUSALS)
 @pytest.mark.parametrize("around", ["{}\nfailed to create the context\nfailed to load the model\nfreed 2048 MiB",
                                     "model buffer size = 4096 MiB\n......................\n{}\nfailed to load the model",
+                                    "needed 2048 MiB\nfailed\nstopped\n{}", "needed 2048 MiB\n...\n{}", "needed 2048 MiB\r\n \t.... \t\r\n{}",
                                     "needed 2048 MiB\n{0}\nfailed\nstopped\nstarted again\n{0}"])
 def test_memory_spoken_of_elsewhere_in_the_log_leaves_the_refusal_clear(refusal, part, around):
     assert refused_part(around.format(refusal)) == part
 
 
 @pytest.mark.parametrize("words", ["12 megs short", "the card has nothing left", "try a smaller context", "3 of 4 tiles placed", "needs 2 GB more",
-                                   "\u043d\u0435 \u0445\u0432\u0430\u0442\u0430\u0435\u0442", "100 %", "99 != 98"])
+                                   "\u043d\u0435 \u0445\u0432\u0430\u0442\u0430\u0435\u0442", "100 %", "?", "stopped 1.5 again"])
 @pytest.mark.parametrize("refusal, part", REFUSALS)
 def test_words_nobody_listed_put_a_refusal_in_doubt(refusal, part, words):
     assert refused_part(refusal) == part
@@ -532,14 +600,14 @@ def test_words_nobody_listed_put_a_refusal_in_doubt(refusal, part, words):
         assert refused_part(doubtful) == ""
 
 
-@pytest.mark.parametrize("before", ["0.00.123.456 E ", "E ", "0.00.123.456 "])
+@pytest.mark.parametrize("before", ["0.00.123.456 E ", "E ", "W ", "I ", "D ", "0.00.123.456 "])
 def test_the_time_and_the_level_before_a_line_are_no_words_of_it(before):
     assert refused_part(f"{before}{MADE_UP_REFUSAL.decode()}") == CACHE_TYPE
 
 
 OF_THE_ARGUMENTS = [("error: --cache-type-k q8_0 cannot be used with --split-mode tensor", CACHE_TYPE),
                     ("error: --moe-cache-mib cannot be combined with --split-mode tensor", EXPERT_CACHE),
-                    ("0.00.012.345 E error: --split-mode tensor is not supported by this build", SPLIT_MODE)]
+                    ("0.00.012.345 E Error: --split-mode tensor is not supported by this build", SPLIT_MODE)]
 
 
 @pytest.mark.parametrize("refusal, part", OF_THE_ARGUMENTS)
@@ -552,7 +620,8 @@ def test_a_refusal_of_the_arguments_before_any_loading_is_kept_beside_lines_abou
 @pytest.mark.parametrize("refusal, part", OF_THE_ARGUMENTS)
 @pytest.mark.parametrize("around", ["loading model\n{}\nfreeing 3 buffers", "failed to allocate 3 buffers\n{}", "CUDA0 buffer size = 12 MiB\n{}",
                                     "......\n{}\nfreeing 3 buffers", "load_tensors: 3 buffers\n\n\nstopped\nstopped\n{}\nfreeing 3 buffers",
-                                    "{}: 3 buffers", "warning: {}\nfreeing 3 buffers"])
+                                    "{}: 3 buffers", "main: {}\nfreeing 3 buffers", "Loading model\n{}\nfreeing 3 buffers",
+                                    "main: load_backend: 3\n{}\nfreeing 3 buffers"])
 def test_a_refusal_of_the_arguments_that_is_not_alone_or_comes_after_loading_began_stays_in_doubt(refusal, part, around):
     assert refused_part(around.format(refusal)) == ""
 
@@ -574,12 +643,36 @@ def test_a_refusal_of_the_arguments_beside_buffers_is_not_asked_again_after_a_re
     ("kv cache type q8_0 is not supported with split mode tensor for a mixture of experts", CACHE_TYPE, True),
     ("moe cache is not supported with split mode tensor for architecture 'rwkv7'", EXPERT_CACHE, True),
     ("moe cache is not supported with split mode tensor", EXPERT_CACHE, False),
+    ("moe cache is not supported with split mode tensor for this arch", EXPERT_CACHE, True),
+    ("moe cache is not supported with split mode tensor for this architecture", EXPERT_CACHE, True),
+    ("moe cache is not supported with split mode tensor by often used architectures", EXPERT_CACHE, True),
+    ("moe cache is not supported with split mode tensor by often used models", EXPERT_CACHE, True),
+    ("moe cache is not supported with split mode tensor for RWKV7", EXPERT_CACHE, True),
+    ("moe cache is not supported with split mode tensor for this model\nmoe cache is not supported with split mode tensor", EXPERT_CACHE, False),
     ("runtime_init_from_model: simultaneous use of SPLIT_MODE_TENSOR and KV cache quantization not implemented", CACHE_TYPE, False),
     ("moe cache is not supported with split mode tensor\nkv cache type q8_0 is not supported with split mode tensor by this model",
      EXPERT_CACHE, False),
 ])
 def test_a_refusal_that_names_a_kind_of_model_is_told_from_one_for_all(line, part, names_one):
     assert refusal_in(line, "rwkv7") == (part, names_one)
+
+
+@pytest.mark.parametrize("architecture, names_one", [("", False), ("tens", False), ("sor", False), ("m.e", False), ("MOE", True)])
+def test_only_the_whole_name_of_the_architecture_names_a_kind_of_model(architecture, names_one):
+    assert refusal_in("error: moe cache is not supported with split mode tensor", architecture) == (EXPERT_CACHE, names_one)
+
+
+def test_the_architecture_is_a_known_word_in_capitals_too():
+    assert refused_part("split mode tensor is not supported for architecture 'mix'", "MIX") == SPLIT_MODE
+
+
+def test_an_architecture_that_ends_like_the_expert_cache_does_not_name_one():
+    assert refused_part("olmoe cache type q8_0 is not supported with split mode tensor", "olmoe") == CACHE_TYPE
+
+
+@pytest.mark.parametrize("dots", ["..", "... 3", "x...", "... stopped"])
+def test_dots_that_are_no_progress_do_not_part_a_log(dots):
+    assert refused_part(f"needed 2048 MiB\n{dots}\n{MADE_UP_REFUSAL.decode()}") == ""
 
 
 def test_a_lack_of_memory_is_tried_again_after_a_restart(tmp_path):

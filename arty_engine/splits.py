@@ -19,7 +19,7 @@ CUT_OFF = "cut off here, loading may have begun: "
 LINES_AROUND = 2
 PROGRESS_LINE = re.compile(r"^[ \t]*\.{3,}[ \t\r]*$", re.MULTILINE)
 LOG_START = re.compile(r"^(?:\d+(?:\.\d+)+ )?(?:[DIWE] )?")
-REFUSES_AN_ARGUMENT = re.compile(r"^error: .*--split-mode\b", re.IGNORECASE)
+REFUSES_AN_ARGUMENT = re.compile(r"^error: .*--split-mode", re.IGNORECASE)
 SPEAKS_OF_LOADING = re.compile(r"^(?!load_backend:).*(?:load|alloc|buffer size)", re.IGNORECASE)
 WORD_OR_SIGN = re.compile(r"[\w'\u2019-]+|[^\s\w'\u2019:;,.\"()`-]")
 QUOTES_AND_DASHES = "'\u2019-"
@@ -39,11 +39,9 @@ PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|mutually exclusive|\bunkno
                            r"|\b(?:requires?|needs?) (?:--)?split", re.IGNORECASE)
 NAMES_EXPERT_CACHE = re.compile(r"(?:(?<![a-z])moe|experts?)[ _-](?:(?!kv)\w{1,32}[ _-])?cache|(?<!kv )\bcache (?:for|of) [\w ]{0,64}experts", re.IGNORECASE)
 NAMES_KV_CACHE = re.compile(r"kv|^(?=.*cache).*(?:type|quanti)", re.IGNORECASE)
-NAMES_ANOTHER_CACHE = re.compile(r"unified|offload|shift|reuse|prompt", re.IGNORECASE)
-NAMES_SPLIT_MODE = re.compile(r"split[ _-]?mode", re.IGNORECASE)
-NAMES_A_CONDITION = re.compile(r"cache|kv|\b(?:with|without|when|while|unless|if|and|together|only|requires?|needs?|devices?|gpus?|cards?"
-                               r"|(?:this|the) model)\b", re.IGNORECASE)
-NAMES_A_KIND_OF_MODEL = re.compile(r"\b(?:arch(?:itectures?)?|models?|mixtures?)\b", re.IGNORECASE)
+NAMES_SPLIT_MODE = re.compile(r"split[ _-]mode", re.IGNORECASE)
+NAMES_A_CONDITION = re.compile(r"\b(?:cache|with|and|together|only|requires?|needs?|(?:this|the) model)\b", re.IGNORECASE)
+NAMES_A_KIND_OF_MODEL = re.compile(r"\b(?:arch(?:itectures?)?|models?|mixture)\b", re.IGNORECASE)
 
 
 def last_part_of(log_path: Path, offset: int) -> str:
@@ -62,7 +60,7 @@ def part_refused_on(line: str) -> str:
         return ""
     if NAMES_EXPERT_CACHE.search(line):
         return EXPERT_CACHE
-    if NAMES_KV_CACHE.search(line) and not NAMES_ANOTHER_CACHE.search(line):
+    if NAMES_KV_CACHE.search(line):
         return CACHE_TYPE
     return "" if NAMES_A_CONDITION.search(line) else SPLIT_MODE
 
