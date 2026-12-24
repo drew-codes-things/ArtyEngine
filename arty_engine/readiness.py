@@ -25,6 +25,7 @@ VERSION_QUESTION = "--version"
 VERSION_TIMEOUT_SECONDS = 10
 VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
 MOST_QUOTED_CHARS = 200
+ACCOUNT_HINT = "correct the settings file, or run the check as the account the engine runs as"
 LOOPBACK = "127.0.0.1"
 SERVER_NAME = "arty-engine/"
 
@@ -119,7 +120,7 @@ def folder_findings(config: Config) -> list[Finding]:
 
 
 def nearest_folder(path: Path) -> Path:
-    return next(folder for folder in (path.absolute(), *path.absolute().parents) if folder.exists())
+    return next(folder for folder in (path.absolute(), *path.absolute().parents) if os.path.exists(folder))
 
 
 def is_writable(folder: Path) -> bool:
@@ -158,15 +159,24 @@ def other_program(config: Config) -> Finding:
     return Finding(MISSING, "engine", f"another program has {config.listen}; stop it or set listen to a free address")
 
 
+def look(about: str, find, *subjects) -> list[Finding]:
+    try:
+        found = find(*subjects)
+    except SETTINGS_ERRORS as error:
+        return [Finding(MISSING, about, f"{reason_of(error)}; {ACCOUNT_HINT}")]
+    return found if isinstance(found, list) else [found]
+
+
 def findings(path: str | None) -> list[Finding]:
     try:
         config, _, _ = read_settings(path)
     except SETTINGS_ERRORS as error:
-        return [Finding(MISSING, "settings", str(error))]
+        return [Finding(MISSING, "settings", f"{reason_of(error)}; {ACCOUNT_HINT}")]
     backend = resolve_backend(config)
     source = path or os.environ.get(CONFIG_ENV) or "the built-in defaults"
-    return [Finding(OK, "settings", source), runtime_finding(config, backend), *cuda_library_findings(backend),
-            *folder_findings(config), model_finding(config), engine_finding(config)]
+    return [Finding(OK, "settings", source), *look("runtime", runtime_finding, config, backend),
+            *look("library_path", cuda_library_findings, backend), *look("folders", folder_findings, config),
+            *look("model", model_finding, config), *look("engine", engine_finding, config)]
 
 
 def verdict(missing: int) -> str:

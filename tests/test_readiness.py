@@ -103,6 +103,31 @@ def is_running(pid: int) -> bool:
 
 
 @pytest.mark.parametrize("setting", ["store", "state_dir"])
+def test_the_check_says_in_one_line_when_a_folder_cannot_be_read(engine, closed, setting):
+    engine.write_settings(**{setting: str(closed)})
+    finished = engine.check()
+    line = lines_of(finished)["model" if setting == "store" else "settings"]
+    assert finished.returncode == 1 and finished.stderr == ""
+    assert line.startswith("missing") and str(closed) in line and "Permission denied" in line
+    assert "run the check as the account the engine runs as" in line
+
+
+@pytest.mark.parametrize("setting", ["store", "state_dir"])
+def test_the_check_names_the_closed_folder_above_a_folder_to_be_made(engine, closed, setting):
+    engine.write_settings(**{setting: str(closed / "inner" / "folder")})
+    finished = engine.check()
+    assert finished.returncode == 1 and finished.stderr == ""
+    assert any(line.startswith("missing") and str(closed) in line for line in finished.stdout.splitlines())
+
+
+def test_the_check_says_when_the_runtime_s_folder_is_closed(engine, closed):
+    engine.write_settings(runner_binary=str(closed / "server"))
+    finished = engine.check()
+    assert finished.returncode == 1 and finished.stderr == ""
+    assert lines_of(finished)["runtime"].startswith("missing") and str(closed) in lines_of(finished)["runtime"]
+
+
+@pytest.mark.parametrize("setting", ["store", "state_dir"])
 def test_the_check_says_when_a_folder_cannot_be_written(engine, setting):
     closed = engine.folder / "closed"
     closed.mkdir(mode=0o500)
