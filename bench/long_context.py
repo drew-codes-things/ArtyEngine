@@ -109,6 +109,13 @@ def characters(messages: list[dict], tools: list) -> int:
     return sum(len(message["content"]) for message in messages) + (len(json.dumps(tools)) if tools else 0)
 
 
+def cut_by_the_server(messages: list[dict], counted_tokens) -> str:
+    words = sum(len(message["content"].split()) for message in messages)
+    if not is_amount(counted_tokens) or counted_tokens >= words:
+        return ""
+    return f"the server cut the text, it counted {counted_tokens} tokens for {words} words"
+
+
 def is_right(question: Question, answer: str) -> bool:
     numbers = set(re.findall(r"\d+", re.sub(r"(?<=\d)[.,\s](?=\d{3}\b)", "", answer)))
     says_unknown = UNKNOWN.lower() in answer.lower()

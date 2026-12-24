@@ -44,8 +44,11 @@ same texts and questions.
   first word is `"unavailable"` and the length does not pass, however fast the other one was: take another seed. A model
   whose template puts the tools before the system prompt can hit this at every length after the first, with any seed.
 - The run goes from short to long and stops at a length with too many wrong answers to reach three quarters of
-  `--least-recall`, with a first word over its limit, with a server error, or that does not fit in `--num-ctx` with the
+  `--least-recall`, with a first word over its limit, with a server error, with a text the server cut, or that does not fit in `--num-ctx` with the
   tools and the answer. A narrow miss does not stop it.
+- A server that cuts a prompt without saying so looks like a model that forgets. When it counts fewer tokens than the
+  prompt has words, the length ends with "the server cut the text" instead of wrong answers. A small cut, or one by a
+  server that counts no tokens, does not show.
 - `--context-seconds` (1200) is the most time per model, unloading the others and loading included. A question still
   running then is cut off, and an unfinished length is never named. A server that falls silent in the middle of an answer
   can take longer.

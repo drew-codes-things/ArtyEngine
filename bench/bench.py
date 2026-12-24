@@ -18,8 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arty_engine import gpu
 from coding_tasks import TASKS
-from long_context import (CHARACTERS_PER_TOKEN, CLEARLY_FAILED, SHORTEST_LENGTH, TOOL_CHAT, cases_of, characters, clearly_failed, is_right,
-                          longest_useful_prompt)
+from long_context import (CHARACTERS_PER_TOKEN, CLEARLY_FAILED, SHORTEST_LENGTH, TOOL_CHAT, cases_of, characters, clearly_failed,
+                          cut_by_the_server, is_right, longest_useful_prompt)
 from throughput import (UNAVAILABLE, generated_rate, is_amount, median_rate, median_seconds, prompt_rate, shown, token_total,
                         unavailable_count)
 
@@ -248,6 +248,9 @@ def ask_at_length(base: str, request: dict, length: int, cases: list, tools: lis
             ended = OUT_OF_TIME if time.monotonic() >= deadline else f"{type(error).__name__}: {error}"
             break
         first_replies.setdefault(case.setting, reply)
+        ended = cut_by_the_server(case.messages, reply.get("prompt_eval_count"))
+        if ended:
+            break
         passed = is_right(case.question, reply["content"])
         right += passed
         results.append({"setting": case.setting, "kind": case.question.kind, "depths": case.question.depths, "question": case.question.text,

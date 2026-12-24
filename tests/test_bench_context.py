@@ -155,6 +155,16 @@ def test_a_server_error_is_named_and_not_counted_as_forgetting(server):
     assert "length 2000: not finished (HTTPError: HTTP Error 500" in result["longest_useful_prompt"]["reason"]
 
 
+def test_a_text_the_server_cut_is_not_reported_as_forgetting(server):
+    server.cuts_at_tokens = 1500
+    result = measured(server, [1000, 2000, 4000])
+    assert lengths_run(result) == [1000, 2000]
+    useful = result["longest_useful_prompt"]
+    assert useful["tokens"] == result["lengths"][0]["prompt_tokens"]
+    assert "length 2000: not finished (the server cut the text, it counted 1500 tokens for " in useful["reason"]
+    assert "length 2000: 0 of" not in useful["reason"]
+
+
 def test_a_length_that_does_not_fit_in_the_context_is_not_asked(server):
     result = measured(server, [1000, 2000, 4000], context=3000)
     assert lengths_run(result) == [1000, 2000]

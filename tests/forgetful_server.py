@@ -35,6 +35,7 @@ class ForgetfulServer:
         self.counts_tokens = True
         self.calls_a_tool = False
         self.trickles = False
+        self.cuts_at_tokens = None
         self.share_of_chats_read_before = 0
         self.loads = True
         self.load_waits = 0
@@ -80,6 +81,9 @@ class ForgetfulServer:
                 if server.breaks_at_tokens and tokens >= server.breaks_at_tokens:
                     self._start(500)
                     return
+                if server.cuts_at_tokens and tokens > server.cuts_at_tokens:
+                    tokens = server.cuts_at_tokens
+                    text = text[-tokens * CHARACTERS_PER_TOKEN:]
                 with_tools = bool(body.get("tools"))
                 was_read = text in server.read
                 read_before = int(tokens * server.share_of_chats_read_before) if with_tools else 0
