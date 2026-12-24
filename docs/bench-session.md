@@ -34,7 +34,9 @@ With `api_keys` on the live service, put a key in `ARTY_ENGINE_KEY`; it is only 
 
 ## How long it takes
 
-Hours; plan a night for three models. The dry run gives a time for each step and for all together. These are guesses from the
+Hours; plan several nights for three models, since every step runs three times. The dry run gives a time for each step and for
+all together. When that is over 8 hours or past `--until`, it says so and gives the time with `--short`, which takes every second
+of `--expert-sizes` and `--context-lengths` and keeps the three runs. These are guesses from the
 file sizes and assumed speeds, not measurements. `--steps context,sizes` runs only some of the steps, and `--folder` keeps
 what is done, so the work can be spread over several nights.
 
@@ -46,6 +48,12 @@ what is done, so the work can be spread over several nights.
 | `experts` | Often used experts on the card: off, each of `--expert-sizes`, and a tuning | `bench.py --parts speed`, `tune` |
 | `prompt` | The setup prompt read afresh, from memory and from disk; once alone and once with 40 made-up tools marked as fixed | `bench.py --parts prompt` |
 | `sizes` | Speed, chat and code with the same questions for every model | `bench.py --parts speed,chat,code` |
+
+Steps that are compared run in turns, there and back and there again (A B, B A, A B), so that a card that warms up favours none:
+the sizes of the expert cache of one model, and the models in `sizes`. Before each run the session waits until the card is at
+`--start-at` (60 C) or cooler, for up to 30 minutes. The table gives the middle value of the runs, the lowest and the highest, and the
+card's temperature at the start and the end of each run. Something is only called faster when it gains over 5% and more than the
+spread of the runs. `guess-test` and `tune` take their own turns inside a run, and there the card does not cool in between.
 
 A step that cannot run is listed as left out, with the reason: a model that is not installed, no expert layers, a pair that
 does not fit. Without `--pairs big:35b=small:1b` the smallest installed model of the family, at most a quarter of the big
@@ -62,7 +70,7 @@ failed, also when other parts of it gave numbers. A changed model, runtime or op
 
 ## How to stop it
 
-Press Ctrl-C once and wait, up to a minute. The step that was running is lost, the finished ones are kept. The same command
+Press Ctrl-C once and wait, up to a minute. The runs of the steps in progress are lost, the finished steps are kept. The same command
 goes on where it stopped; a step runs again when the model file, the runtime, an input file or its options have changed.
 
 The table keeps the starts of the session apart. A size of the expert cache is only compared with an `off` from the same start,

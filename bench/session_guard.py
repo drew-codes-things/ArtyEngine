@@ -24,6 +24,7 @@ LIVE_TIMEOUT_SECONDS = 10
 RELEASE_SECONDS = 30
 RELEASE_POLL_SECONDS = 1
 RELEASE_TOLERANCE_MB = 200
+START_C = 60
 UNKNOWN_USE = "so nobody can tell whether it is in use"
 
 
@@ -127,6 +128,7 @@ class Limits:
     until: datetime | None = None
     disks: tuple = ()
     keep_disk_free_mb: int = 0
+    start_c: int = START_C
 
     def reason_to_end(self) -> str:
         if self.until and datetime.now() >= self.until:

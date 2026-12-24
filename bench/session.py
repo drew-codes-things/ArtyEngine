@@ -19,9 +19,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from arty_engine.config import listen_address
 from arty_engine.runner import free_port
 from arty_engine.tuning import write_json
-from session_guard import Guard, Limits, card_not_released, kill_own_processes, own_environment, read_card
-from session_plan import OWN_STORE, REPOSITORY, Plan, Step, bench_answer
-from session_report import CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer, compared_step, judged, name_apart, table, with_verdicts
+from session_guard import START_C, Guard, Limits, card_not_released, kill_own_processes, own_environment, read_card
+from session_plan import OWN_STORE, REPOSITORY, RUNS, Plan, Step, bench_answer, in_rounds, shortened
+from session_report import CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, MEASURING, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer, compared_step, judged, name_apart, table, with_verdicts
 
 LIVE_CONFIG = "/srv/ai/arty-engine/engine.json"
 FIXTURES = REPOSITORY / "tests" / "fixtures"
@@ -33,6 +33,8 @@ READY_SECONDS = 60
 ENGINE_STOP_SECONDS = 30
 MOST_REASON_CHARACTERS = 300
 MOST_FAILURES = 3
+MOST_COOLING_SECONDS, COOLING_POLL_SECONDS, COOLING_GUESS_SECONDS = 1800, 1, 60
+LONG_SESSION_SECONDS = 8 * 3600
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 ALL_DONE, SOME_FAILED, NOT_STARTED, STOPPED_EARLY, CARD_NOT_FREE = 0, 1, 2, 3, 4
 RESULTS, TABLE, LOCK, LOGS, STATE_PREFIX = "results.json", "table.md", "session.lock", "logs", "session-state-"
@@ -185,13 +187,16 @@ class Session:
             to_run = unfinished(self.records, self.steps)
             for step in self.steps:
                 if step.id in to_run:
-                    self._start(step)
-                elif was_done(self.records, step):
+                    continue
+                if was_done(self.records, step):
                     print(f"{step.id}: done before", flush=True)
                 elif has_failed_for_good(self.records, step):
                     print(f"{step.id}: failed {MOST_FAILURES} times and is not tried again: {self.records[step.id]['why']}", flush=True)
                 else:
                     self.note(step, SKIPPED, step.skip)
+            for step, number in in_rounds([step for step in self.steps if step.id in to_run]):
+                if number == 1 or self.records[step.id]["status"] == MEASURING:
+                    self._start(step, number)
         except SessionStopped as error:
             print(f"stopped: {error}. The same command goes on from here.", file=sys.stderr)
             return STOPPED_EARLY
@@ -203,16 +208,32 @@ class Session:
             self.stop.give_back()
         return SOME_FAILED if any(self.records[step.id]["status"] == FAILED for step in self.steps) else ALL_DONE
 
-    def _start(self, step: Step) -> None:
+    def _cool_down(self) -> None:
+        ends, is_told = time.monotonic() + MOST_COOLING_SECONDS, False
+        while (card := read_card(self.limits.backend)) and card.temperature_c is not None and card.temperature_c > self.limits.start_c:
+            if why := self.stop.why or self.limits.reason_to_end():
+                raise SessionStopped(f"{why} (while the card cooled)")
+            if time.monotonic() >= ends:
+                raise SessionStopped(f"the card is still at {card.temperature_c} C after {MOST_COOLING_SECONDS / 60:.0f} min, "
+                                     f"and a run starts at {self.limits.start_c} C or less (--start-at)")
+            if not is_told:
+                print(f"waits for the card to cool from {card.temperature_c} C to {self.limits.start_c} C", flush=True)
+                is_told = True
+            time.sleep(COOLING_POLL_SECONDS)
+
+    def _start(self, step: Step, number: int) -> None:
+        self._cool_down()
         why = self.stop.why or self.limits.reason_not_to_start()
         before = read_card(self.limits.backend)
         if why or before is None:
             raise SessionStopped(f"{why or 'the card cannot be read'} (before {step.id})")
-        print(f"{step.id}: started {datetime.now():%H:%M}, about {step.seconds / 60:.0f} min", flush=True)
-        started, status, why, answer, ending = time.monotonic(), DONE, "", None, None
+        print(f"{step.id}: started {datetime.now():%H:%M}, run {number} of {RUNS}, about {step.seconds / 60:.0f} min", flush=True)
+        started, answer, ending = time.monotonic(), None, None
+        status, why = (DONE, "") if number == RUNS else (MEASURING, f"{number} of {RUNS} runs done")
+        self.at_the_end = None
         try:
-            answer = self._measure(step)
-            judged({"kind": step.kind, "model": step.model, "about": step.about, "answer": answer, "session": self.name,
+            answer = self._measure(step, number)
+            judged({"kind": step.kind, "model": step.model, "about": step.about, "runs": [{"answer": answer}], "session": self.name,
                     "conditions": step.conditions}, self.records)
         except SessionStopped as error:
             status, why, ending = STOPPED, str(error), error
@@ -222,15 +243,19 @@ class Session:
             status, why, ending = FAILED, f"{type(error).__name__}: {error}", error
         left = card_not_released(self.limits.backend, before.used_mb)
         after = read_card(self.limits.backend)
-        self.note(step, status, why, started=f"{datetime.now():%Y-%m-%d %H:%M}", seconds=round(time.monotonic() - started, 1), answer=answer,
-                  card={"before": before.describe(), "after": after.describe() if after else None, "released": not left})
+        end = self.at_the_end or after
+        run = {"started": f"{datetime.now():%Y-%m-%d %H:%M}", "seconds": round(time.monotonic() - started, 1), "answer": answer,
+               "temperature_c": {"start": before.temperature_c, "end": end.temperature_c if end else None},
+               "card": {"before": before.describe(), "after": after.describe() if after else None, "released": not left}}
+        earlier = self.records[step.id]["runs"] if number > 1 else []
+        self.note(step, status, why, runs=[*earlier, run])
         if left:
             raise NotReleased(f"after {step.id} {left}") from ending
         if ending:
             raise ending
 
-    def _measure(self, step: Step) -> dict:
-        name = step.id.replace(":", "_").replace("/", "_")
+    def _measure(self, step: Step, number: int) -> dict:
+        name = f"{step.id.replace(':', '_').replace('/', '_')}.{number}"
         state, logs = self.states.make(), self.folder / LOGS
         (state / OWN_STORE).mkdir()
         logs.mkdir(exist_ok=True)
@@ -253,6 +278,7 @@ class Session:
         except (OSError, ValueError, LookupError) as error:
             raise StepFailed(f"no answer that can be read ({type(error).__name__}: {error})") from error
         finally:
+            self.at_the_end = read_card(self.limits.backend)
             self._end(children)
             self.states.remove(state.name)
 
@@ -360,25 +386,43 @@ def folder_problem(folder: Path, live) -> str:
     return f"{folder} belongs to the live service, name another --folder" if any(place in (asked, *asked.parents) for place in own) else ""
 
 
+def seconds_left(steps: list[Step], records: dict) -> float:
+    to_run = unfinished(records, steps)
+    return sum(RUNS * (step.seconds + COOLING_GUESS_SECONDS) for step in steps if step.id in to_run)
+
+
 def print_plan(steps: list[Step], records: dict, limits: Limits) -> None:
-    total, to_run = 0.0, unfinished(records, steps)
+    to_run = unfinished(records, steps)
     for number, step in enumerate(steps, 1):
         if step.skip:
             print(f"{number:>3}. {step.id}: left out, {step.skip}")
-            continue
-        if step.id not in to_run and was_done(records, step):
+        elif step.id in to_run:
+            print(f"{number:>3}. {step.id}: about {max(RUNS * step.seconds / 60, 1):.0f} min")
+        elif was_done(records, step):
             print(f"{number:>3}. {step.id}: done before")
-            continue
-        if has_failed_for_good(records, step):
+        else:
             print(f"{number:>3}. {step.id}: failed {MOST_FAILURES} times and is not tried again")
-            continue
-        total += step.seconds
-        print(f"{number:>3}. {step.id}: about {max(step.seconds / 60, 1):.0f} min")
+    total = seconds_left(steps, records)
+    print(f"each step runs {RUNS} times, with the steps that are compared in turns, there and back")
     print(f"together about {total / 60:.0f} min, so until about {datetime.now() + timedelta(seconds=total):%H:%M}. "
           "These are guesses from the file sizes and assumed speeds, nothing was measured.")
-    print(f"before each step: at least {limits.least_free_mb} MiB free, at most {limits.hottest_c} C, "
+    print(f"before each run: at least {limits.least_free_mb} MiB free, at most {limits.start_c} C (and {limits.hottest_c} C during it), "
           f"{limits.keep_disk_free_mb} MiB free on the disks, nobody on {limits.live_url}"
           + (f", before {limits.until:%H:%M}" if limits.until else ""))
+
+
+def is_too_long(seconds: float, until: datetime | None) -> bool:
+    return seconds > LONG_SESSION_SECONDS or bool(until) and datetime.now() + timedelta(seconds=seconds) > until
+
+
+def print_way_out(arguments: argparse.Namespace, total: float, records: dict) -> None:
+    fewer = shortened(arguments)
+    short = seconds_left(Plan(fewer).steps(), records)
+    if arguments.short or short >= total:
+        print("that is too long: name fewer --models or --steps; what is done is kept, so the rest can run another night")
+        return
+    print(f"that is too long: --short takes about {short / 60:.0f} min with fewer sizes (expert sizes {', '.join(map(str, fewer.expert_sizes))}; "
+          f"context lengths {', '.join(map(str, fewer.context_lengths))}) and as many runs")
 
 
 def parser() -> argparse.ArgumentParser:
@@ -387,10 +431,12 @@ def parser() -> argparse.ArgumentParser:
     made.add_argument("--models", type=names, required=True, help="installed models, small to big, such as small:4b,middle:14b,big:35b")
     made.add_argument("--folder", required=True, help="where the results, the logs and the session's own state go")
     made.add_argument("--dry-run", action="store_true", help="list every step with an estimate of its time and start nothing")
+    made.add_argument("--short", action="store_true", help="every second of --expert-sizes and --context-lengths, with as many runs")
     made.add_argument("--steps", type=kinds, default=list(KINDS), help=f"which of {','.join(KINDS)} (default: all)")
     made.add_argument("--pairs", type=pairs, default={}, help="<big>=<small> model pairs (default: the smallest installed of the family)")
     made.add_argument("--until", type=time_of_day, help="stop at this time of day, such as 06:30")
     made.add_argument("--hottest", type=int, default=80, help="the warmest the card may be, in C")
+    made.add_argument("--start-at", type=int, default=START_C, help="a run waits until the card is this cool, in C")
     made.add_argument("--least-free-mb", type=int, help=f"card memory that must be free before a step (default: {FREE_SHARE:.0%} of the card)")
     made.add_argument("--num-ctx", type=int, default=24576, help="context size of every step but the longest context")
     made.add_argument("--context-lengths", type=whole_numbers, default=[2000, 4000, 8000, 16000, 32000, 64000, 128000])
@@ -410,6 +456,8 @@ def main() -> int:
     arguments = parser().parse_args()
     for name in ("live_config", "support", "system_prompt", "tools", "edit_tools", "folder"):
         setattr(arguments, name, os.path.abspath(getattr(arguments, name)))
+    if arguments.short:
+        arguments = shortened(arguments)
     try:
         plan = Plan(arguments)
         steps = plan.steps()
@@ -426,9 +474,12 @@ def main() -> int:
         return NOT_STARTED
     least_free = int(card.total_mb * FREE_SHARE) if arguments.least_free_mb is None else arguments.least_free_mb
     folder = Path(arguments.folder)
-    limits = Limits(plan.backend.memory_backend, live_url, arguments.hottest, least_free, arguments.until, (folder, SYSTEM_DISK), plan.keep_free_mb)
+    limits = Limits(plan.backend.memory_backend, live_url, arguments.hottest, least_free, arguments.until, (folder, SYSTEM_DISK), plan.keep_free_mb,
+                    arguments.start_at)
     if arguments.dry_run:
         print_plan(steps, records, limits)
+        if is_too_long(total := seconds_left(steps, records), arguments.until):
+            print_way_out(arguments, total, records)
         return ALL_DONE
     folder.mkdir(parents=True, exist_ok=True)
     with os.fdopen(os.open(folder / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, LOCK_MODE), "r+") as lock:

@@ -3,8 +3,9 @@ import hashlib
 import json
 import subprocess
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -25,6 +26,7 @@ from coding_tasks import TASKS
 from long_context import CHARACTERS_PER_TOKEN
 from session_report import CONTEXT, EXPERTS, GUESS, PAIR, PROMPT, SIZES, TUNE
 
+RUNS = 3
 REPOSITORY = Path(__file__).resolve().parents[1]
 BENCH = Path(__file__).resolve().parent / "bench.py"
 KEPT_FROM_LIVE = ("runner_binary", "library_path", "gpu_backend", "runtimes", "named_runtimes", "vulkan_for_old_cards", "kv_cache_type",
@@ -68,6 +70,22 @@ class Step:
     def asked(self) -> str:
         facts = [self.config, self.command("", Path()) if self.command else [], self.about, self.files]
         return hashlib.sha256(json.dumps(facts, sort_keys=True, default=str).encode()).hexdigest()
+
+    @property
+    def compared_among(self) -> tuple:
+        return (SIZES,) if self.kind == SIZES else (self.id.partition(":")[0], self.model)
+
+
+def in_rounds(steps: list[Step]) -> Iterator[tuple[Step, int]]:
+    for _, found in groupby(steps, key=lambda step: step.compared_among):
+        there = list(found)
+        for number in range(1, RUNS + 1):
+            yield from ((step, number) for step in (there if number % 2 else reversed(there)))
+
+
+def shortened(arguments: argparse.Namespace) -> argparse.Namespace:
+    fewer = {name: getattr(arguments, name)[1::2] or getattr(arguments, name) for name in ("expert_sizes", "context_lengths")}
+    return argparse.Namespace(**{**vars(arguments), **fewer})
 
 
 def bench_answer(output: Path) -> dict:

@@ -24,7 +24,7 @@ REPOSITORY = Path(__file__).resolve().parents[1]
 RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
 SMALL, BIG, EXPERTS = "small:1b", "big:14b", "mix:30b"
 TOTAL_MB, IDLE_MB = 12288, 300
-WAIT_SECONDS = 90
+WAIT_SECONDS = 240
 SCORING = """from dataclasses import dataclass
 @dataclass
 class Outcome:
@@ -46,7 +46,7 @@ class Case:
 CHAT_CASES = [Case("is it fine?", "fine"), Case("say no", "no")]
 """
 
-pytestmark = pytest.mark.time_limit(300)
+pytestmark = pytest.mark.time_limit(500)
 
 
 DISK_THAT_FILLS_UP = """import collections, os, pathlib, shutil
@@ -59,6 +59,17 @@ def disk_usage(path):
     return collections.namedtuple("usage", "total used free")(10**15, 0, int(free_mb) * 1024 * 1024)
 shutil.disk_usage = disk_usage
 """
+
+
+SETTLES_AT_ONCE = """import time
+wait = time.sleep
+time.sleep = lambda seconds: wait(0.1 if seconds == 2 else seconds)
+"""
+
+
+def answer_of(record: dict) -> dict:
+    assert len(record["runs"]) == 3
+    return record["runs"][1]["answer"]
 
 
 def script(path: Path, *arguments: str) -> None:
@@ -91,7 +102,8 @@ class Bench:
         (tmp_path / "support" / "e2e_battery.py").write_text(BATTERY)
         (tmp_path / "prompt.md").write_text("You are Arty.")
         self.started = []
-        self.python_path = ""
+        self.start_code = ""
+        self.at_start_of_python(SETTLES_AT_ONCE)
 
     def settings(self, **changed) -> None:
         self.live_config.write_text(json.dumps({
@@ -114,7 +126,8 @@ class Bench:
     def at_start_of_python(self, code: str) -> None:
         folder = self.tmp_path / "at-start"
         folder.mkdir(exist_ok=True)
-        (folder / "sitecustomize.py").write_text(code)
+        self.start_code += "" if code in self.start_code else code
+        (folder / "sitecustomize.py").write_text(self.start_code)
         self.python_path = f"{folder}:{REPOSITORY}"
 
     def plan(self, *options: str, models: str = SMALL):
@@ -162,6 +175,12 @@ class Bench:
             assert time.monotonic() < ends
             time.sleep(0.05)
         return self.launches()[-1]
+
+    def wait_for_status(self, step: str, status: str) -> None:
+        ends = time.monotonic() + WAIT_SECONDS
+        while not (self.folder / "results.json").exists() or self.records().get(step, {}).get("status") != status:
+            assert time.monotonic() < ends
+            time.sleep(0.05)
 
     def own_processes(self) -> list[str]:
         mark, found = f"{stand_in_card.FOLDER}={self.card_folder}".encode(), []
@@ -234,11 +253,14 @@ def test_a_whole_session_measures_each_step_alone_and_leaves_everything_as_it_wa
     assert records[f"context:{BIG}"]["verdict"]["passes"] is True
     assert records[f"context:{BIG}"]["verdict"]["setting"]["model_settings"][BIG]["ctx"] > 2048
     guess = records[f"guess:{BIG}"]
-    assert set(guess["answer"]["types"]) == {"ngram-simple", "ngram-mod"} and {"thinking", "code edit"} <= set(guess["answer"]["kinds"])
+    answer = answer_of(guess)
+    assert set(answer["types"]) == {"ngram-simple", "ngram-mod"} and {"thinking", "code edit"} <= set(answer["kinds"])
     assert guess["verdict"]["passes"] and guess["verdict"]["setting"]["speculative"][BIG]["spec_type"].startswith("ngram-")
     assert records[f"pair:{BIG}"]["verdict"]["setting"] == {"speculative": {BIG: {"draft": SMALL, "spec_type": "draft-simple"}}}
-    assert records[f"sizes:{BIG}"]["answer"]["chat"]["summary"] == {"passed": 1, "cases": 2}
-    assert all(record["card"]["released"] and record["card"]["after"]["used_mb"] == IDLE_MB for record in records.values() if "card" in record)
+    assert answer_of(records[f"sizes:{BIG}"])["chat"]["summary"] == {"passed": 1, "cases": 2}
+    runs = [run for record in records.values() for run in record.get("runs", [])]
+    assert len(runs) == 12 and all(run["card"]["released"] and run["card"]["after"]["used_mb"] == IDLE_MB for run in runs)
+    assert all(run["temperature_c"] == {"start": 50, "end": 50} for run in runs)
     assert all(launch["others"] == [] for launch in bench.launches())
     page = (bench.folder / "table.md").read_text()
     assert "What each size can do" in page and f"| {BIG} |" in page and page in said
@@ -279,7 +301,7 @@ def test_sizes_are_compared_only_with_the_step_without_the_cache_of_their_own_se
     assert after[first] == before[first] and after[first]["verdict"]["passes"] is True
     assert after[off]["session"] == after[second]["session"] != after[first]["session"]
     assert after[second]["verdict"]["passes"] is True
-    assert after[f"{off} @ {before[off]['session']}"]["answer"] == before[off]["answer"]
+    assert after[f"{off} @ {before[off]['session']}"]["runs"] == before[off]["runs"]
 
 
 def test_a_size_whose_comparison_failed_is_measured_again_beside_it(bench, monkeypatch):
@@ -326,6 +348,56 @@ def test_a_runtime_put_behind_the_same_link_makes_the_step_run_again(bench):
     assert bench.plan("--steps", "sizes").steps()[0].asked != before.asked
 
 
+def test_the_runs_of_steps_that_are_compared_go_there_and_back(bench):
+    code, said = bench.run("--steps", "sizes", models=f"{SMALL},{BIG}")
+    started = [line.split(": ")[0].removeprefix("sizes:") for line in said.splitlines() if ": started " in line]
+    assert code == 0 and started == [SMALL, BIG, BIG, SMALL, SMALL, BIG], said
+    page = (bench.folder / "table.md").read_text()
+    assert "| 3 | 50 to 50, 50 to 50, 50 to 50 |" in page and "20 (20 to 20)" in page
+
+
+def test_a_run_waits_until_the_card_has_cooled(bench):
+    bench.card(temperature=61)
+    process = bench.start("--steps", "sizes", "--start-at", "55")
+    time.sleep(4)
+    assert bench.launches() == [] and process.poll() is None
+    bench.card(temperature=55)
+    code, said = bench.finish(process)
+    assert code == 0 and "waits for the card to cool from 61 C to 55 C" in said, said
+
+
+def test_a_wait_for_a_cooler_card_can_be_stopped(bench):
+    bench.card(temperature=61)
+    process = bench.start("--steps", "sizes", "--start-at", "55")
+    time.sleep(4)
+    process.send_signal(signal.SIGINT)
+    code, said = bench.finish(process)
+    assert code == 3 and "stopped by hand (SIGINT)" in said and bench.launches() == []
+
+
+def test_a_card_that_does_not_cool_ends_the_session(bench, monkeypatch, capsys):
+    for name, value in bench.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(session, "MOST_COOLING_SECONDS", 0)
+    monkeypatch.setattr(session.signal, "signal", lambda number, handler: None)
+    bench.card(temperature=61)
+    bench.folder.mkdir()
+    limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000, start_c=60)
+    assert session.Session(bench.folder, [session.Step("sizes:x", "sizes", "x")], {}, limits, 60).run() == session.STOPPED_EARLY
+    assert "still at 61 C" in capsys.readouterr().err
+
+
+def test_a_long_session_offers_a_short_form_with_fewer_sizes_and_as_many_runs(bench):
+    bench.settings(vram_budget_mb=320)
+    options = ("--dry-run", "--steps", "experts,context", "--expert-sizes", "8,16,24", "--context-lengths", "500,1000,2000", "--num-ctx", "2048")
+    code, said = bench.run(*options, models=EXPERTS)
+    assert code == 0 and "each step runs 3 times" in said and "--short" not in said, said
+    code, said = bench.run(*options, "--until", f"{datetime.now() + timedelta(minutes=5):%H:%M}", models=EXPERTS)
+    assert "too long" in said and "--short takes about" in said and "expert sizes 16" in said and "context lengths 1000" in said, said
+    code, short = bench.run(*options, "--short", models=EXPERTS)
+    assert f"{EXPERTS}:16: about" in short and f"{EXPERTS}:8:" not in short and "each step runs 3 times" in short
+
+
 def test_the_saved_prompt_step_times_reading_memory_and_disk(bench):
     (bench.tmp_path / "prompt.md").write_text(SETUP)
     bench.runtime(keeps_slots=True)
@@ -334,10 +406,10 @@ def test_the_saved_prompt_step_times_reading_memory_and_disk(bench):
     code, said = bench.run("--steps", "prompt")
     found = bench.records()[f"prompt:{SMALL}"]
     assert code == 0 and found["status"] == "done", said
-    answer = found["answer"]
+    answer = answer_of(found)
     assert answer["problem"] == "" and answer["tokens"] > 1024 and answer["restore_seconds"] >= 0 and answer["read_seconds"] > 0
     assert set(answer["first_word_seconds"]) == {"read", "memory", "disk"} and "from disk (restore" in found["verdict"]["why"]
-    with_tools = bench.records()[f"prompt:{SMALL}:tools"]["answer"]
+    with_tools = answer_of(bench.records()[f"prompt:{SMALL}:tools"])
     assert with_tools["tool_count"] == 40 and with_tools["tokens"] > answer["tokens"] and with_tools["problem"] == ""
     assert bench.is_as_it_was()
 
@@ -357,8 +429,7 @@ def test_without_room_on_disk_for_a_saved_prompt_the_step_is_left_out(bench):
 def test_a_session_stopped_halfway_goes_on_with_what_is_not_done(bench):
     first = bench.start("--steps", "context,sizes")
     bench.wait_for_launch()
-    while not (bench.folder / "results.json").exists():
-        time.sleep(0.05)
+    bench.wait_for_status(f"context:{SMALL}", "done")
     bench.runtime(waits=60)
     bench.wait_for_launch(len(bench.launches()) + 1)
     first.send_signal(signal.SIGINT)
@@ -445,7 +516,7 @@ def test_card_memory_that_stays_taken_ends_the_session_loudly(bench):
     bench.card(used=4000)
     code, said = bench.finish(process)
     assert code == 4 and "LOOK AT THE CARD" in said and "4000 MiB of the card are in use, 300 MiB were before the step" in said
-    assert f"sizes:{BIG}" not in bench.records() and bench.records()[f"sizes:{SMALL}"]["card"]["released"] is False
+    assert f"sizes:{BIG}" not in bench.records() and bench.records()[f"sizes:{SMALL}"]["runs"][-1]["card"]["released"] is False
     assert bench.is_as_it_was()
 
 
@@ -520,7 +591,7 @@ def test_nothing_is_left_when_a_process_is_killed(bench, killed, ignores_stop):
         assert bench.own_processes() == []
         return
     assert code == 1 and bench.records()[f"sizes:{SMALL}"]["status"] == "failed", said
-    assert bench.records()[f"sizes:{SMALL}"]["card"]["released"] and bench.is_as_it_was()
+    assert bench.records()[f"sizes:{SMALL}"]["runs"][-1]["card"]["released"] and bench.is_as_it_was()
 
 
 def test_a_killed_runtime_is_loaded_again_by_the_engine_and_nothing_is_left(bench):
@@ -532,7 +603,7 @@ def test_a_killed_runtime_is_loaded_again_by_the_engine_and_nothing_is_left(benc
     os.kill(first, signal.SIGKILL)
     code, said = bench.finish(process)
     assert code == 0 and len({launch["pid"] for launch in bench.launches()}) > 1, said
-    assert bench.records()[f"sizes:{SMALL}"]["card"]["released"] and bench.is_as_it_was()
+    assert bench.records()[f"sizes:{SMALL}"]["runs"][-1]["card"]["released"] and bench.is_as_it_was()
 
 
 def test_a_child_that_ignores_the_stop_is_gone_after_ctrl_c(bench):

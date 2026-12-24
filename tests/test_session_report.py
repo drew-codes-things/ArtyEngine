@@ -6,8 +6,16 @@ report = session.sys.modules["session_report"]
 MODEL = "big:14b"
 
 
+def run(answer, start=50, end=60):
+    return {"answer": answer, "seconds": 5, "temperature_c": {"start": start, "end": end}}
+
+
+def with_runs(kind, answers, **about):
+    return {**record(kind, None, **about), "runs": [run(answer, 50 + number, 60 + number) for number, answer in enumerate(answers)]}
+
+
 def record(kind, answer, **about):
-    return {"kind": kind, "model": MODEL, "status": "done", "why": "", "about": about, "answer": answer, "seconds": 5,
+    return {"kind": kind, "model": MODEL, "status": "done", "why": "", "about": about, "runs": [run(answer)] * 3,
             "session": "2026-12-24 22:00:00 aa", "conditions": {"context": 4096, "model file": ["big.gguf", 10, 20], "runtime build": "b1"}}
 
 
@@ -22,6 +30,65 @@ def test_an_expert_cache_passes_only_by_the_margin_of_the_tuning(reply, passes):
     found = report.judged(size, records)
     assert found["passes"] is passes
     assert found["setting"] == ({"model_settings": {MODEL: {"expert_cache_mb": 1024}}} if passes else None)
+
+
+@pytest.mark.parametrize("off, size, passes", [
+    ([10, 10, 10], [10.8, 10.8, 10.8], True), ([10, 10, 10], [20, 5, 20], False), ([7, 10, 10], [11, 11, 11], False),
+    ([10, 10.1, 9.9], [12, 12.1, 11.9], True), ([10, 10, 10], [5, 20, 20], False)])
+def test_faster_means_over_the_margin_and_over_the_spread_of_both(off, size, passes):
+    records = {"off": with_runs("experts", [speed(1000, reply) for reply in off], settings={}, compared_with="off")}
+    found = report.judged(with_runs("experts", [speed(1000, reply) for reply in size], settings={"x": 1}, compared_with="off"), records)
+    assert found["passes"] is passes
+
+
+def test_the_middle_value_and_the_spread_are_named():
+    found = report.judged(with_runs("experts", [speed(1000, reply) for reply in (10, 50, 25)], settings={}, compared_with="off"), {})
+    assert "11 s (6 s to 26 s in 3 runs)" in found["why"]
+
+
+def test_the_table_names_the_runs_and_the_temperatures():
+    answers = [{"speed": {**speed(1000, reply), "first_token_long_cold_seconds": 1, "vram_mb": 5}, "chat": {"summary": {"passed": passed}},
+                "code": {"passed": passed, "cases": 7}} for reply, passed in ((20.0, 3), (30.0, 5), (22.0, 4))]
+    page = report.table({"sizes:x": with_runs("sizes", answers, size_mb=1)})
+    assert "| 3 | 50 to 60, 51 to 61, 52 to 62 |" in page
+    assert "| passed 4 (3 to 5) | 4 (3 to 5) of 7 | 1000 (1000 to 1000) | 22 (20 to 30) |" in page
+
+
+@pytest.mark.parametrize("disks, passes", [((2.0, 2.0, 2.0), True), ((2.0, 0.5, 4.4), False)])
+def test_a_saved_prompt_has_to_beat_the_spread(disks, passes):
+    answers = [{"problem": "", "read_seconds": 4.5, "restore_seconds": 0.5, "first_word_seconds": {"read": 4.9, "memory": 0.1, "disk": disk}}
+               for disk in disks]
+    assert report.judged(with_runs("prompt", answers), {})["passes"] is passes
+
+
+def guess(gain, helps=True):
+    return {"interrupted": "", "types": {"ngram-mod": {"helps": helps, "why": "measured", "kinds": {"code edit": {"gain": gain}}, "rests_while_thinking": False}}}
+
+
+@pytest.mark.parametrize("answers, passes", [
+    ([guess(0.3), guess(0.31), guess(0.29)], True), ([guess(0.3), guess(0.31), guess(0.02, False)], False),
+    ([guess(0.12), guess(0.9), guess(0.5)], False)])
+def test_a_guess_has_to_help_every_time_and_beat_the_spread(answers, passes):
+    assert report.judged(with_runs("guess", answers), {})["passes"] is passes
+
+
+def tuned(winner, first, best):
+    return {"interrupted": "", "recorded": True, "why": "tuned", "winner": winner,
+            "tries": [{"settings": {}, "request_seconds": first}, {"settings": winner, "request_seconds": best}]}
+
+
+@pytest.mark.parametrize("answers, passes", [
+    ([tuned({"batch": 2048}, 10, 8)] * 3, True), ([tuned({"batch": 2048}, 10, 8)] * 2 + [tuned({"batch": 1024}, 10, 8)], False),
+    ([tuned({"batch": 2048}, 10, best) for best in (8, 9, 5)], False), ([tuned({}, 10, 10)] * 3, False)])
+def test_a_tuning_has_to_choose_the_same_every_time_and_beat_the_spread(answers, passes):
+    assert report.judged(with_runs("tune", answers), {})["passes"] is passes
+
+
+def test_the_context_in_the_middle_counts():
+    answers = [{"lengths": [{"length": tokens, "prompt_tokens": tokens, "prompt_tokens_by_setting": {"text": tokens}}] if tokens else [{}],
+                "longest_useful_prompt": {"tokens": tokens, "reason": "none passed"}, "num_ctx": 100_000, "error": ""} for tokens in (16000, None, 4000)]
+    found = report.judged(with_runs("context", answers, context_now=4096), {})
+    assert found["passes"] and "useful up to 4000 tokens (0 to 16000 tokens in 3 runs)" in found["why"]
 
 
 def test_a_size_without_its_comparison_is_not_judged():
