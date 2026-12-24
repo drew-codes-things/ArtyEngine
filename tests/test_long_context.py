@@ -46,7 +46,10 @@ def test_the_text_has_the_asked_size_and_the_facts_lie_at_their_depths(length):
 @pytest.mark.parametrize("kind, expected, answer, right", [
     ("one fact", "4827", "4827", True),
     ("one fact", "4827", "It keeps 4,827 crates.", True),
+    ("one fact", "4827", "It keeps 4.827 crates.", True),
     ("one fact", "4827", "4827 or 5931", False),
+    ("one fact", "4827", "4827 or 593", False),
+    ("one fact", "4827", "4.827 or 5", False),
     ("one fact", "4827", "14827", False),
     ("one fact", "4827", "UNKNOWN", False),
     ("one fact", "4827", "", False),
@@ -54,6 +57,7 @@ def test_the_text_has_the_asked_size_and_the_facts_lie_at_their_depths(length):
     ("no fact", "UNKNOWN", "Unknown.", True),
     ("no fact", "UNKNOWN", "4827", False),
     ("no fact", "UNKNOWN", "UNKNOWN, or 4827", False),
+    ("no fact", "UNKNOWN", "UNKNOWN 12", False),
     ("no fact", "UNKNOWN", "", False),
 ])
 def test_an_answer_is_right_only_when_it_names_the_fact_and_no_other(kind, expected, answer, right):

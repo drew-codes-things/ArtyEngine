@@ -110,7 +110,7 @@ def characters(messages: list[dict], tools: list) -> int:
 
 
 def is_right(question: Question, answer: str) -> bool:
-    numbers = set(re.findall(r"\d{4,}", re.sub(r"(?<=\d)[,\s](?=\d{3}\b)", "", answer)))
+    numbers = set(re.findall(r"\d+", re.sub(r"(?<=\d)[.,\s](?=\d{3}\b)", "", answer)))
     says_unknown = UNKNOWN.lower() in answer.lower()
     if question.kind == NO_FACT:
         return says_unknown and not numbers
