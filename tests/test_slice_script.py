@@ -234,6 +234,13 @@ def wait_until_happened(recorder, name, seconds=30):
         time.sleep(0.05)
 
 
+def wait_until_unlocked(folder, seconds=30):
+    ends = time.monotonic() + seconds
+    while (folder / "gpu-lock").exists():
+        assert time.monotonic() < ends, (folder / "gpu-lock").read_text()
+        time.sleep(0.05)
+
+
 @pytest.fixture
 def started_slice(slice_world):
     recorder, environment, folder = slice_world
@@ -261,6 +268,8 @@ def test_a_signal_to_the_slice_alone_loads_the_live_model_once_and_after_the_ste
     code = process.wait(SCRIPT_TIMEOUT_SECONDS)
     wait_until_happened(recorder, "/done")
     time.sleep(1)
+    if sent == signal.SIGKILL:
+        wait_until_unlocked(folder)
     assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
     assert code == (-signal.SIGKILL if sent == signal.SIGKILL else 3)
     assert not (folder / "gpu-lock").exists()
@@ -282,19 +291,22 @@ def test_a_second_stop_while_the_step_ends_changes_nothing(started_slice):
     wait_until_happened(recorder, "/done")
     names = happened(recorder)
     assert names.count("live model loaded") == names.count("/done") == 1 and names.index("live model loaded") > names.index("/busy")
-    assert not (folder / "gpu-lock").exists()
+    wait_until_unlocked(folder)
 
 
 def children_of(pid):
     return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
 
 
+def guard_of(process):
+    return next(child for child in children_of(process.pid) if "slice.sh" in Path(f"/proc/{child}/cmdline").read_text())
+
+
 def test_a_killed_guard_leaves_the_loading_to_the_slice(started_slice):
     recorder, folder, start = started_slice
     process = start(STEP)
     wait_until_happened(recorder, "/step-started")
-    guard = next(child for child in children_of(process.pid) if "slice.sh" in Path(f"/proc/{child}/cmdline").read_text())
-    os.kill(guard, signal.SIGKILL)
+    os.kill(guard_of(process), signal.SIGKILL)
     process.send_signal(signal.SIGTERM)
     assert process.wait(SCRIPT_TIMEOUT_SECONDS) == 3
     assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
@@ -323,3 +335,16 @@ def test_the_exit_code_and_the_input_of_the_command_are_passed_on(slice_world):
     finished = subprocess.run(["bash", str(SLICE_SCRIPT), "sh", "-c", "read word; echo got $word; exit 7"], env=environment, input="this\n",
                               capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_SECONDS)
     assert finished.returncode == 7 and "got this" in finished.stdout and "released at" in finished.stdout
+
+
+def test_a_killed_slice_whose_output_nobody_reads_still_loads_the_live_model(started_slice):
+    recorder, folder, start = started_slice
+    reading, writing = os.pipe()
+    process = start(STEP, writing)
+    os.close(writing)
+    wait_until_happened(recorder, "/step-started")
+    os.close(reading)
+    process.kill()
+    wait_until_happened(recorder, "/done")
+    wait_until_unlocked(folder)
+    assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
