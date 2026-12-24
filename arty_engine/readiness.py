@@ -5,19 +5,16 @@ import http.client
 import os
 import re
 import shlex
-import subprocess
-import threading
 from dataclasses import dataclass
 from pathlib import Path
 
 from .backend import CPU, CUDA, ROCM, VULKAN, Backend, resolve_backend
 from .config import CONFIG_ENV, DEFAULT_LISTEN, Config, listen_address
-from .processgroup import ProcessGroup
 from .runtime import SERVER, locate_binary
+from .runtimequestion import ask_runtime
 from .scrub import scrub
 from .server import SETTINGS_ERRORS, address_error, read_settings, reason_of
 from .store import ModelStore, roots_in_older_layout
-from .wsl import runtime_environment
 
 OK, MISSING, NOTE = "ok", "missing", "note"
 BUILD_FOR = {CPU: "linux-x64", CUDA: "linux-cuda-12.8-x64", ROCM: "linux-rocm-10.0-x64", VULKAN: "linux-vulkan-x64"}
@@ -25,7 +22,6 @@ CUDA_LIBRARY = "cudart"
 PROBE_TIMEOUT_SECONDS = 2
 VERSION_QUESTION = "--version"
 VERSION_TIMEOUT_SECONDS = 10
-LAST_WORDS_SECONDS = 1
 VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
 MOST_QUOTED_CHARS = 200
 MOST_READ_BYTES = 65_536
@@ -56,54 +52,17 @@ def quoted_line(line: str) -> str:
     return "".join(character if character.isprintable() else " " for character in scrub(line)).strip()[:MOST_QUOTED_CHARS]
 
 
-def start_reading(process: ProcessGroup, answer: bytearray) -> threading.Thread:
-    own_end = os.dup(process.stdout.fileno())
-
-    def read() -> None:
-        try:
-            while len(answer) < MOST_READ_BYTES and (piece := os.read(own_end, MOST_READ_BYTES - len(answer))):
-                answer.extend(piece)
-        finally:
-            os.close(own_end)
-        if len(answer) == MOST_READ_BYTES:
-            process.kill()
-
-    reader = threading.Thread(target=read, name="version-answer", daemon=True)
-    reader.start()
-    return reader
-
-
-def read_answer(process: ProcessGroup) -> tuple[bytes, bool]:
-    answer, is_late = bytearray(), False
-    reader = start_reading(process, answer)
-    try:
-        process.wait(VERSION_TIMEOUT_SECONDS)
-    except subprocess.TimeoutExpired:
-        is_late = True
-        process.kill()
-        process.wait()
-    reader.join(LAST_WORDS_SECONDS)
-    return bytes(answer), is_late
-
-
 def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
     folders = [*backend.library_path, str(binary.resolve().parent)]
-    try:
-        with ProcessGroup([str(binary), VERSION_QUESTION], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                          env=runtime_environment(folders, backend.name), start_new_session=True) as process:
-            output, is_late = read_answer(process)
-    except OSError as error:
-        return "", error.strerror or str(error)
-    if len(output) == MOST_READ_BYTES:
-        return "", f"it wrote {MOST_READ_BYTES} bytes and more, which no runtime does"
-    if is_late:
-        return "", f"there was no answer within {VERSION_TIMEOUT_SECONDS} seconds"
-    lines = [line for line in output.decode(errors="replace").splitlines() if line.strip()]
+    answer = ask_runtime(binary, VERSION_QUESTION, folders, backend.name, VERSION_TIMEOUT_SECONDS, MOST_READ_BYTES)
+    if answer.problem:
+        return "", answer.problem
+    lines = [line for line in answer.text.splitlines() if line.strip()]
     version = next((line for line in lines if VERSION_LINE.search(line[:MOST_SEARCHED_CHARS])), "")
-    if version and process.returncode == 0:
+    if version and answer.code == 0:
         return quoted_line(version), ""
     said = f"said: {quoted_line(lines[-1])}" if lines else "said nothing"
-    return "", f"it ended with code {process.returncode} and {said}" if process.returncode else f"it {said}"
+    return "", f"it ended with code {answer.code} and {said}" if answer.code else f"it {said}"
 
 
 def runtime_finding(config: Config, backend: Backend) -> Finding:

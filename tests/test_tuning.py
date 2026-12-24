@@ -5,6 +5,7 @@ import socket
 import threading
 import time
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -204,6 +205,12 @@ def test_the_warm_up_and_the_measured_prompts_are_fixed_and_differ(tmp_path):
     assert all(body["cache_prompt"] is False and body["temperature"] == 0 for body in launcher.asked)
 
 
+def lists_no_options(server: Path) -> None:
+    server.parent.mkdir(parents=True, exist_ok=True)
+    server.write_text("#!/bin/sh\necho 'usage: server'\n")
+    server.chmod(0o755)
+
+
 def in_turn(launcher, speeds):
     return lambda arguments: speeds[(len(launcher.asked) - 1) % len(speeds)]
 
@@ -233,6 +240,7 @@ def test_the_default_stays_unless_a_value_is_faster_by_the_margin(tmp_path, repl
 
 def test_the_result_file_says_what_was_tried_and_why_the_winner_won(tmp_path):
     pool, _ = make_pool(tmp_path, TimedRuntime(reads_fast_with_big_batches))
+    lists_no_options(Path(pool.config.runner_binary))
     result = tuned(pool)
     written = json.loads((tmp_path / "state" / "tuning" / "mix_latest.json").read_text())
     assert result == {**written, "result_file": str(tmp_path / "state" / "tuning" / "mix_latest.json")}

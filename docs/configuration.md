@@ -45,7 +45,7 @@
 | `thinking_leakers` | `[]` | Thinking models that write reasoning into their answer even when told not to; their streamed replies are held back until a leak is ruled out ([how](api.md#thinking-that-leaks-into-the-answer)) |
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
-| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, [which card to use](#choosing-a-card-for-each-model), and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `loads_with` ([which models share](#which-models-may-be-loaded-together)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, `guess_ahead` ([guessing ahead](#guessing-ahead)), rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
+| `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, [which card to use](#choosing-a-card-for-each-model), and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `loads_with` ([which models share](#which-models-may-be-loaded-together)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, `guess_ahead` ([guessing ahead](#guessing-ahead)), `expert_cache_mb` ([often used experts on the card](#often-used-experts-on-the-card); in MiB, off by default, speed not measured by us yet), rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
 | `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
@@ -467,8 +467,9 @@ current settings come first, then each setting in this order, on top of the best
 | `threads` | Half and all of the performance cores | The model is known to use the processor ([when](#models-on-the-processor)) |
 | `cache_type`: `kv_cache_type` | `f16`; smaller types than the default cost quality, so they are not tried | Always |
 | `guessing_ahead`: `spec_type` | `ngram-mod` | A model without a projector that uses a card, unless [`guess_ahead`](#guessing-ahead) is `on` or `off`, a valid measurement has decided it, or the model has several automatic slots. A draft model is never picked for you |
+| `expert_cache`: `expert_cache_mb` | The card memory left beside the best so far, in steps of 64 MiB; unless the split is set by hand also with all expert layers in RAM | The runtime has [an option for it](#often-used-experts-on-the-card) and the model does not fit on the cards |
 
-The engine has no expert cache setting, so none is tried; the result says so under `skipped`.
+Where the runtime has no such option, `expert_cache` is not tried and the result says so under `skipped`.
 
 Speeds are weighed as one request: the seconds a prompt of 1,000 tokens with a reply of 250 would take. A value replaces
 the best so far only when that is at least 5% less. How much guessing ahead helps depends on the text, so its gain in
@@ -500,7 +501,7 @@ names `kv_cache_type`, so take that line out to have it tuned.
 
 The context size is chosen as before. When less memory is free than during the tuning, more expert layers stay in RAM, or
 the settings that take memory are left out of that launch. They are also left out when the model fits on the cards
-without them and would partly run from RAM with them. The engine log says why.
+without them and would partly run from RAM with them. A saved expert cache is left out first. The engine log says why.
 
 A load decides in this order: whether the model guesses ahead, then the [automatic slots](#slots-the-queue-and-priority),
 then the winner for exactly that guess and number of slots. The context of all slots together is counted in the memory a
@@ -514,6 +515,33 @@ stopped.
 
 `/api/status` lists the winners under `tuning`; `/api/ps` shows `tuned` for each loaded model: the `settings` in use
 and `why`.
+
+### Often used experts on the card
+
+A mixture of experts model that is larger than the card keeps experts in RAM, which is slower. A runtime that keeps copies
+of the most used ones on the card could win some of that back. `expert_cache_mb` in `model_settings` asks for it: the
+card memory for these copies, a whole number of MiB. **It is off by default**: only setting it, or a
+[tuning](#tuning-a-model-for-this-machine) that found it clearly faster, switches it on.
+
+The release `runtime-b12232-ptq` lists an option for this, `--moe-cache-mib`; other releases may not have it. **We have not
+measured its speed yet**, so let the tuning decide. The names the engine knows are in one table, `KNOWN_OPTIONS` in
+`arty_engine/expertcache.py`. A name belongs there only when a runtime's own help text shows it and its value is a number
+of MiB.
+
+When the setting is used, the engine asks the runtime for its `--help`, for at most 10 seconds and 1 MiB of text. Other
+models can load meanwhile. It asks again after the runtime has changed, and 10 minutes after a question that failed. The
+load is refused, before any model is unloaded, with the reason when:
+
+- the help does not list the option, or could not be read;
+- the model has no expert layers;
+- the card, with every loaded model gone, has too little room for the copies beside the part of the model that has to be
+  there. Without a layout set by hand that part is everything but the experts. When the free memory cannot be read, or the
+  model would use RPC workers, this is not checked.
+
+The copies count in the memory estimate and in the [automatic context size](#automatic-context-size). A load on the
+processor and one on an extra runtime leave the setting out, and an extra runtime counts no memory for it. When an extra
+runtime fails and the model goes back to the normal one, it loads without the copies if they cannot work there, and the
+engine log says so.
 
 ## A second runtime for some models
 
