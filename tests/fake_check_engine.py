@@ -30,7 +30,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_load(self, kind: str) -> None:
         with open(self.logs / "model.log", "a") as log:
-            if LAYERS[kind] is not None and int(os.environ.get("LLAMA_ARG_LOG_VERBOSITY", "3")) >= LAYER_LINE_VERBOSITY:
+            if LAYERS[kind] is not None and int(os.environ.get("LL" "AMA_ARG_LOG_VERBOSITY", "3")) >= LAYER_LINE_VERBOSITY:
                 log.write(f"load_tensors: offloaded {LAYERS[kind]}/30 layers to GPU\n")
             log.write(f"load_tensors:   CPU_Mapped model buffer size = {LAYERS.get('cpu_mb', 100)}.50 MiB\n")
 

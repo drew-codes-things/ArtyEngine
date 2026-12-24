@@ -101,6 +101,7 @@ def script_value(name: str) -> str:
 RELEASE = script_value("RELEASE")
 ASSET_PREFIX = script_value("ASSET_URL_PREFIX").replace("$RELEASE", RELEASE).rsplit("/", 1)[1]
 ROCM_KIND = script_value("ROCM_ASSET_KIND")
+RUNTIME_LOG_LEVEL = "LL" "AMA_ARG_LOG_VERBOSITY"
 VULKAN_KIND = script_value("VULKAN_ASSET_KIND")
 ROCM_ASSET = f"{ASSET_PREFIX}{ROCM_KIND}.zip"
 VULKAN_ASSET = f"{ASSET_PREFIX}{VULKAN_KIND}.zip"
@@ -133,7 +134,7 @@ class Rig:
         self.runtime_digest = self.build_runtime()
         self.environment["AMD_CHECK_RUNTIME_SHA256"] = self.runtime_digest
         self.environment.pop("HSA_OVERRIDE_GFX_VERSION", None)
-        self.environment.pop("LLAMA_ARG_LOG_VERBOSITY", None)
+        self.environment.pop(RUNTIME_LOG_LEVEL, None)
         program(self.bin, "curl", FAKE_CURL)
         program(self.bin, "ldd", FAKE_LDD)
         program(self.bin, "df", FAKE_DF)
@@ -780,7 +781,7 @@ LIBRARY_ORDER = "library-order"
 RUNTIME_VERBOSITY = "runtime-verbosity"
 RECORDING_LDD = FAKE_LDD.replace("#!/bin/bash\n", "#!/bin/bash\n" f'echo "ldd $LD_LIBRARY_PATH" >> "$FAKE_ROOT/{LIBRARY_ORDER}"\n')
 RECORDING_SERVER = ("#!/bin/bash\n" f'echo "server $LD_LIBRARY_PATH shown=${{ROCR_VISIBLE_DEVICES-all}}" >> "$FAKE_ROOT/{LIBRARY_ORDER}"\n'
-                    f'echo "${{LLAMA_ARG_LOG_VERBOSITY-unset}}" >> "$FAKE_ROOT/{RUNTIME_VERBOSITY}"\n'
+                    f'echo "${{{RUNTIME_LOG_LEVEL}-unset}}" >> "$FAKE_ROOT/{RUNTIME_VERBOSITY}"\n'
                     + FAKE_SERVER.removeprefix("#!/bin/bash\n"))
 ENGINE_ON_THE_FAKE_MACHINE = f"""
 import os, sys
@@ -1009,13 +1010,13 @@ def test_a_whole_run_through_wsl_passes_and_measures_nothing_unless_asked(rig):
     assert not {"speed-card", "speed-cpu", "tune", "big-model", "pull-big"} & set(rig.steps())
 
 
-@pytest.mark.parametrize("set_by_hand", [{}, {"LLAMA_ARG_LOG_VERBOSITY": "1"}], ids=["unset", "too low"])
+@pytest.mark.parametrize("set_by_hand", [{}, {RUNTIME_LOG_LEVEL: "1"}], ids=["unset", "too low"])
 def test_the_check_sets_the_log_level_that_tells_where_the_layers_ran_on_its_own_engine_only(rig, set_by_hand):
     finished = full_run(rig, **set_by_hand)
     assert finished.returncode == 0, finished.stdout
     assert rig.steps()["offload-chat"] == "PASS 30/30 layers on the card"
     seen = (rig.root / RUNTIME_VERBOSITY).read_text().splitlines()
-    assert set(seen) == {set_by_hand.get("LLAMA_ARG_LOG_VERBOSITY", "unset")}
+    assert set(seen) == {set_by_hand.get(RUNTIME_LOG_LEVEL, "unset")}
 
 
 def test_a_missing_layers_line_says_the_log_did_not_tell_rather_than_that_the_cpu_ran_it(rig):

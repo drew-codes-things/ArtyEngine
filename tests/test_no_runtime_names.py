@@ -5,7 +5,7 @@ from pathlib import Path
 REPOSITORY = Path(__file__).resolve().parents[1]
 UNWANTED_NAMES = re.compile(r"llama[._ -]?cpp|llama[-_]server|[o]llama|ggml[-]org", re.IGNORECASE)
 APPEND_ONLY_HISTORY = re.compile(r"(^|/)history(\.md|/)")
-RUNTIME_LITERALS = ("LL" + "AMA_CACHE", "gg" + "ml-rpc-server")
+RUNTIME_LITERALS = ("LL" + "AMA_CACHE", "LL" + "AMA_ARG", "gg" + "ml-rpc-server")
 
 
 def tracked_files() -> list[Path]:
@@ -41,7 +41,7 @@ def test_the_scan_would_catch_each_spelling():
 
 
 def test_the_runtime_s_own_variable_and_binary_names_are_built_not_written():
-    found = [f"{path.relative_to(REPOSITORY)}: {literal}" for path in tracked_files() if path.suffix in (".py", ".md", ".json", ".service")
+    found = [f"{path.relative_to(REPOSITORY)}: {literal}" for path in tracked_files() if path.suffix in (".py", ".md", ".json", ".service", ".sh")
              for literal in RUNTIME_LITERALS if literal in read_text_or_empty(path)]
     assert found == []
 
