@@ -6,7 +6,7 @@ import pytest
 
 from arty_engine import store, tuning
 from arty_engine.config import Config
-from arty_engine.gpu import GpuMemory
+from arty_engine.gpu import Card, GpuMemory
 from arty_engine.runner import SPLIT_MODE_VARIABLE, LoadError
 from arty_engine.server import ps_entry
 from arty_engine.splits import SplitRefusals, says_it_refuses
@@ -100,7 +100,8 @@ def test_a_runtime_updated_while_it_refuses_is_asked_again(tmp_path):
 
     class UpdatedRuntime(SplitRuntime):
         def __call__(self, arguments, **kwargs):
-            server.write_text("a newer runtime")
+            if not self.launched:
+                server.write_text("a newer runtime")
             return super().__call__(arguments, **kwargs)
     pool, _ = split_pool(tmp_path, UpdatedRuntime(), **BY_TENSOR)
     load_once(pool)
@@ -251,6 +252,28 @@ def test_the_layout_tuned_by_layers_after_a_named_refusal_is_kept(tmp_path):
     save_winner(pool, EXPERTS_IN_RAM)
     assert load_once(pool).plan.tuned.settings == EXPERTS_IN_RAM
     assert launcher.tried == [("layer", "q8_0")]
+    pool.shutdown()
+
+
+def test_fewer_slots_stay_on_layers_and_say_why(tmp_path):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: value_of(arguments, "-np") == "4"), parallel="auto",
+                                **BY_TENSOR)
+    pool._with_fitted_slots = lambda plan: replace(plan, fitted_slots=4)
+    runner = load_once(pool)
+    assert [(last_split(command), value_of(command, "-np")) for command in launcher.commands] == [
+        ("tensor", "4"), ("layer", "4"), ("layer", "2")]
+    assert "did not start with split_mode tensor" in ps_entry(runner)["split_note"] and runner.slots == 2
+    pool.shutdown()
+
+
+def test_one_chosen_card_of_two_is_the_only_one(tmp_path):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), extra_args={"mix": ["-sm", "tensor"]},
+                                model_settings={"mix": {"gpu": "GPU-aa"}})
+    free = GpuMemory(total_mb=12288, used_mb=12288 - CARD_THAT_HOLDS_IT)
+    pool.cards = lambda: [Card("GPU-aa", "Made Up 12G", free), Card("GPU-bb", "Made Up 12G", free)]
+    with pytest.raises(LoadError, match="exited with 1"):
+        load_once(pool)
+    assert [last_split(command) for command in launcher.commands] == ["tensor"]
     pool.shutdown()
 
 
