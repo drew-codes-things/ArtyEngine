@@ -41,6 +41,9 @@ ON_LINUX = pytest.mark.skipif(os.name == "nt", reason="uses the permission bits 
 WINDOWS_DRIVE = f"O:{extrapath.TRUSTED_INSTALLER}G:SYD:PAI(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
 
 
+SHARED = "; it is shared, so its owner has to take away the write access that others have to it"
+
+
 def program_in(folder: Path, name: str = "program", text: str = "") -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / name).write_text(text)
@@ -66,7 +69,7 @@ def test_a_folder_where_others_may_only_add_is_fine_above_the_program_but_not_be
     assert extrapath.program_problem(path) == ""
     (tmp_path / "one" / "two").chmod(0o1777)
     problem = extrapath.program_problem(path)
-    assert "others can write to its folder" in problem and "move the program" in problem and "chmod" not in problem
+    assert "others can write to its folder" in problem and problem.endswith(SHARED) and "chmod" not in problem
 
 
 @ON_LINUX
@@ -116,13 +119,13 @@ def test_a_folder_or_program_of_someone_else_is_refused(tmp_path, monkeypatch, g
 
 
 @ON_LINUX
-@pytest.mark.parametrize("owner, is_own", [(1000, True), (1001, False), (extrapath.ROOT_USER, False)])
-def test_a_command_is_only_shown_for_a_folder_of_one_s_own(tmp_path, monkeypatch, owner, is_own):
+@pytest.mark.parametrize("owner, otherwise", [(1000, ""), (1001, "so move the program to a folder of your own"), (extrapath.ROOT_USER, SHARED)])
+def test_a_command_is_only_shown_for_a_folder_of_one_s_own(tmp_path, monkeypatch, owner, otherwise):
     tmp_path.chmod(0o777)
     monkeypatch.setattr(extrapath.os, "getuid", lambda: 1000)
     give_to_someone_else(monkeypatch, tmp_path, owner)
     advice = extrapath.remedy(tmp_path)
-    assert advice == f"; to put it right: chmod go-w {tmp_path}" if is_own else advice.endswith("so move the program to a folder of your own")
+    assert advice == f"; to put it right: chmod go-w {tmp_path}" if not otherwise else advice.endswith(otherwise)
     assert "sudo" not in advice and "chown" not in advice
 
 

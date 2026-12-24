@@ -197,8 +197,9 @@ def remedy(path: Path) -> str:
     status, user = path.stat(), os.getuid()
     if status.st_uid == user and not status.st_mode & stat.S_ISVTX:
         return f"; to put it right: chmod go-w {shlex.quote(str(path))}"
-    reason = "it is shared" if status.st_uid in (ROOT_USER, user) else "it belongs to someone else"
-    return f"; {reason}, so move the program to a folder of your own"
+    if status.st_uid in (ROOT_USER, user):
+        return "; it is shared, so its owner has to take away the write access that others have to it"
+    return "; it belongs to someone else, so move the program to a folder of your own"
 
 
 def folder_problem(folder: Path) -> str:
