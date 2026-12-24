@@ -46,7 +46,7 @@
 | `extra_args` | `{}` | Per model: extra runtime arguments, as a list |
 | `rpc_workers` | `[]` | Other machines whose GPUs a model can be spread over: `"host:port"` or `{"address", "label", "memory_mb"}` ([rpc.md](rpc.md)) |
 | `model_settings` | `{}` | Per model: when to use the workers, how to place the layers, [which card to use](#choosing-a-card-for-each-model), and runtime settings such as `keep_alive` ([idle time](#the-main-model-and-idle-models)), `loads_with` ([which models share](#which-models-may-be-loaded-together)), `parallel`, `kv_cache_type`, `threads`, `prompt_threads`, `cache_reuse`, `guess_ahead` ([guessing ahead](#guessing-ahead)), `expert_cache_mb` ([often used experts on the card](#often-used-experts-on-the-card); in MiB, off by default, speed not measured by us yet), rope scaling and LoRA adapters ([rpc.md](rpc.md#placing-a-models-layers)). A model may be named any way it can be asked for (`qwen3`, `qwen3:latest` and `library/qwen3` are one model; naming it twice is refused), and a name that matches no installed model is warned about at start |
-| `runtime_url` | empty | A runtime zip at another address for `arty-engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
+| `runtime_url` | empty | A runtime zip at another address for `python3 -m arty_engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
 | `gpu_backend` | `auto` | `cuda`, `rocm`, `vulkan` or `cpu`; `auto` picks one at start ([how](#choosing-a-gpu-backend)) |
@@ -83,7 +83,7 @@ Naming fails closed. Words in the model's name, finetune, base name, repository 
 the base model (the family, size, quant, role words, numbers and build words such as `instruct`, `gguf` or `qat`)
 stay in the short name, at most three of them, and the model is listed with `restricted: true`. Words in
 `restricted_words` come first, also count when they are in the owner's name, and mark a model whose name or label holds
-them. Apps that read the flag keep such a model from ordinary accounts. `arty-engine rename <model> --restricted` or
+them. Apps that read the flag keep such a model from ordinary accounts. `python3 -m arty_engine rename <model> --restricted` or
 `--not-restricted` (or `restricted` in `/api/rename`) overrides what the names suggest.
 
 When the short name is taken, `-2`, `-3` and so on are added; an installed model is never overwritten. A pulled model
@@ -99,7 +99,7 @@ and out of any config that is shared.
 Settings in the config (`model_settings`, `speculative` and its `draft`, `extra_args`, `thinking_leakers`,
 `internal_models`) may name a model by any of its old names; the served name wins when both are named.
 
-`arty-engine rename <model> [<new name>] [--label <label>] [--restricted | --not-restricted] [--engine <url>]` (or
+`python3 -m arty_engine rename <model> [<new name>] [--label <label>] [--restricted | --not-restricted] [--engine <url>]` (or
 `POST /api/rename`, see [api.md](api.md#model-names)) renames a model in the engine's own store and sets or clears its
 label; the name it had keeps answering. A label is at most 200 characters, and line breaks and other control characters
 become spaces. A new name can't be a remote name, and only a rename run on the engine's own
@@ -227,7 +227,7 @@ The config holds the hash only, and an entry with the key itself stops the engin
 | `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test, a guess test or a tuning, list and change the [extra runtimes](#extra-runtimes), read the logs, unload a model by an empty prompt with `keep_alive: 0`, save, restore or erase a slot, choose one with `id_slot` and set the scales of `/lora-adapters`; without it those answer 403. It reaches every model, so it can't be combined with `models` |
 
 A missing or wrong key answers 401, something the key may not do 403, and a limit that is reached 429. The counts start
-again when the engine does. `arty-engine rename`, `formats`, `guess-test`, `tune`, `gpu-layout`, `extras use` and
+again when the engine does. `python3 -m arty_engine rename`, `formats`, `guess-test`, `tune`, `gpu-layout`, `extras use` and
 `extras normal` send the key in the environment variable `ARTY_ENGINE_KEY`; the scripts in `tools` and `bench` send none.
 The random key each model runtime gets is separate and works as before.
 
@@ -342,10 +342,10 @@ changes. A runtime that is replaced or moved never unloads a model that is runni
 Nothing is measured until the owner asks:
 
 ```bash
-python -m arty_engine guess-test <model>
+python3 -m arty_engine guess-test <model>
 curl -s localhost:11438/api/guess-test -d '{"model": "<model>"}'
-python -m arty_engine guess-test <model> --type ngram-mod --type draft-mtp
-python -m arty_engine guess-test <model> --thinking
+python3 -m arty_engine guess-test <model> --type ngram-mod --type draft-mtp
+python3 -m arty_engine guess-test <model> --thinking
 curl -s localhost:11438/api/guess-test -d '{"model": "<model>", "types": ["ngram-mod", "draft-mtp"]}'
 ```
 

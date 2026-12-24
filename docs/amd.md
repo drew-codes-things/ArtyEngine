@@ -14,7 +14,7 @@ fakes (fake `amd-smi`, `rocm-smi`, sysfs and device nodes), so treat it as a sta
 
 ## Runtime builds
 
-The download links of the two builds are in the [README](../README.md#amd-gpus); `arty-engine runtime install
+The download links of the two builds are in the [README](../README.md#amd-gpus); `python3 -m arty_engine runtime install
 --platform linux-rocm-10.0-x64 --dir <folder>` (or `linux-vulkan-x64`) unpacks one into a folder of its own and points
 its `server` link at `arty-runtime-server`, as for CUDA.
 

@@ -122,9 +122,10 @@ with `amd-smi`, `rocm-smi` or the amdgpu driver's own files on an AMD card ([one
 - **Linux with an NVIDIA GPU**, with `nvidia-smi` on the `PATH`. Built and tested on an RTX 3060 (12 GB) in a Debian 13
   container. One AMD card has been tested so far; see [AMD GPUs](#amd-gpus).
 - **Python 3.10 or newer.** No packages to install. The tests need `pytest`; packaging Windows runtime builds needs
-  `lief` (`pip install 'arty-engine[packaging]'`).
-- **The model runtime**, a prebuilt release for your GPU (see [Install](#install)). If the CUDA runtime libraries it
-  needs (`libcudart`, `libcublas`) are not on the system, put them in a folder and list it in `library_path`.
+  `lief` (`pip install lief`).
+- **The model runtime**, a prebuilt release for your GPU (see [Install](#install)). It needs the system's OpenMP library,
+  `libgomp.so.1`, which a small system may lack (on Debian and Ubuntu `sudo apt install libgomp1`). If the CUDA runtime
+  libraries it needs (`libcudart`, `libcublas`) are not on the system, put them in a folder and list it in `library_path`.
 
 ---
 
@@ -139,7 +140,7 @@ layout Arty uses. Any other folders work; set them in the config. The full walk-
 1. Copy this repository to `/srv/ai/arty-engine/src`.
 2. In that folder, install the model runtime from ArtyEngine's own releases (release `runtime-b12110`, tested with the
    CUDA 12.8 build; `linux-x64` is the one for the processor only):
-   `python3 -m arty_engine runtime install --platform linux-cuda-12.8-x64`. It checks the zip's SHA-256,
+   `sudo python3 -m arty_engine runtime install --platform linux-cuda-12.8-x64`. It checks the zip's SHA-256,
    unpacks it under `/srv/ai/arty-engine/runtime/` and points the `server` and `worker` links there
    ([docs/install.md](docs/install.md#the-model-runtime)).
 3. Copy `deploy/engine.json` to `/srv/ai/arty-engine/engine.json` and set at least `vram_budget_mb` to a little under
@@ -148,7 +149,7 @@ layout Arty uses. Any other folders work; set them in the config. The full walk-
 
 ```bash
 sudo systemctl enable --now arty-engine
-curl -s localhost:11438/api/version
+curl -s --retry 5 --retry-connrefused localhost:11438/api/version
 curl -s localhost:11438/api/tags
 ```
 
@@ -158,7 +159,7 @@ curl -s localhost:11438/api/tags
 The engine listens on `127.0.0.1:11438` and has no authentication of its own. Keep it on loopback, or put a reverse
 proxy with authentication in front of it; see [docs/security.md](docs/security.md).
 
-A second runtime goes beside the default one with `--release` (`python3 -m arty_engine runtime install --release
+A second runtime goes beside the default one with `--release` (`sudo python3 -m arty_engine runtime install --release
 runtime-b12232-ptq --platform linux-cuda-12.8-x64`, once that release is published); it never moves the `server` and
 `worker` links ([docs/install.md](docs/install.md#a-second-runtime-beside-the-default-one)).
 
@@ -223,7 +224,7 @@ against fakes, so treat it as a starting point; `tools/amd-check.sh` ([docs/amd-
 machine that has one. The setup, supported cards and container devices are in [docs/amd.md](docs/amd.md).
 
 **Which runtime build.** The ROCm and Vulkan builds of the same runtime release as the CUDA one (`runtime-b12110`),
-from ArtyEngine's own releases, each unpacked into a folder of its own (`arty-engine runtime install --platform
+from ArtyEngine's own releases, each unpacked into a folder of its own (`python3 -m arty_engine runtime install --platform
 linux-rocm-10.0-x64` or `linux-vulkan-x64`):
 
 - ROCm: https://github.com/drew-codes-things/ArtyEngine/releases/download/runtime-b12110/arty-runtime-linux-rocm-10.0-x64.zip

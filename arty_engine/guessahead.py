@@ -31,7 +31,7 @@ HAND_SET_FLAGS = ("--spec-", "--draft", "--model-draft", "-md")
 HAND_SET_VARIABLES = tuple(f"{LIBRARY_WORD.upper()}_ARG_{name}" for name in ("SPEC", "MODEL_DRAFT"))
 READS_PICTURES = "vision"
 FLAG_AND_VALUE = 2
-COMMAND = "arty-engine guess-test"
+COMMAND = "python3 -m arty_engine guess-test"
 LOOKUP_FILE = "guess_lookups.json"
 
 SET_OFF = "guess_ahead is off for this model"

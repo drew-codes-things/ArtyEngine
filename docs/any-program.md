@@ -13,13 +13,18 @@ installed or running.
 ## From nothing to a first answer
 
 This keeps everything in `~/arty-engine` and needs no root account. For a service under `/srv/ai/arty-engine`, follow
-[install.md](install.md) instead. Run every command from the folder that holds this repository.
+[install.md](install.md) instead. Run every command from the folder that holds this repository. The commands need
+Python 3.10 or newer and `curl`, and the model runtime needs the OpenMP library. On Debian and Ubuntu:
+
+```bash
+sudo apt install python3 curl libgomp1
+```
 
 **Step 1.** Install the model runtime for your machine: `linux-x64` (processor only), `linux-cuda-12.8-x64` (NVIDIA) or
 another one of [the platforms](install.md#the-model-runtime). On an AMD card these steps run the
 models on the processor. To use the card, also install `linux-vulkan-x64` into a folder of its own and name its `server`
 in `runtimes.vulkan`, or the ROCm build in `runtimes.rocm`; [amd.md](amd.md) has the settings, what else each build
-needs and which cards it is for. No real AMD card has been tried yet.
+needs and which cards it is for. One AMD card has been tried so far.
 
 ```bash
 python3 -m arty_engine runtime install --platform linux-x64 --dir ~/arty-engine/runtime
@@ -78,6 +83,15 @@ curl -s http://127.0.0.1:11438/v1/chat/completions \
 
 With `"stream": true` in the body (and `curl -N`) the answer comes piece by piece, as server-sent events that end
 with `data: [DONE]`.
+
+## Stopping and removing it
+
+Press Ctrl+C in the terminal the engine runs in. It unloads its models and ends. Everything it wrote is in one folder, the
+models too, so this removes all of it:
+
+```bash
+rm -r ~/arty-engine
+```
 
 ## What `check` tells you
 
