@@ -1,0 +1,362 @@
+import argparse
+import fcntl
+import json
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from datetime import datetime, timedelta
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from arty_engine.config import listen_address
+from arty_engine.runner import free_port
+from arty_engine.tuning import write_json
+from session_guard import Guard, Limits, card_not_released, kill_own_processes, own_environment, read_card
+from session_plan import OWN_STORE, REPOSITORY, Plan, Step, bench_answer
+from session_report import CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer, judged, table, with_verdicts
+
+LIVE_CONFIG = "/srv/ai/arty-engine/engine.json"
+FIXTURES = REPOSITORY / "tests" / "fixtures"
+FREE_SHARE = 0.85
+POLL_SECONDS = 0.2
+CHECK_SECONDS = 5
+READY_SECONDS = 60
+ENGINE_STOP_SECONDS = 30
+MOST_REASON_CHARACTERS = 300
+STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+ALL_DONE, SOME_FAILED, NOT_STARTED, STOPPED_EARLY, CARD_NOT_FREE = 0, 1, 2, 3, 4
+RESULTS, TABLE, LOCK, LOGS, STATE_PREFIX = "results.json", "table.md", "session.lock", "logs", "session-state-"
+
+
+class SessionStopped(Exception):
+    pass
+
+
+class StepFailed(Exception):
+    pass
+
+
+class NotReleased(Exception):
+    pass
+
+
+class StopSignal:
+    def __init__(self):
+        self.why = ""
+        self.before = {number: signal.signal(number, self._note) for number in STOP_SIGNALS}
+
+    def _note(self, number, frame) -> None:
+        self.why = self.why or f"stopped by hand ({signal.Signals(number).name})"
+
+    def give_back(self) -> None:
+        for number, handler in self.before.items():
+            signal.signal(number, handler)
+
+
+def last_line(path: Path) -> str:
+    lines = path.read_text(errors="replace").strip().splitlines() if path.exists() else []
+    return lines[-1][:MOST_REASON_CHARACTERS] if lines else "it said nothing"
+
+
+def read_records(folder: Path) -> dict:
+    try:
+        records = json.loads((folder / RESULTS).read_text())["steps"]
+        with_verdicts(records)
+        return records
+    except FileNotFoundError:
+        return {}
+    except (ValueError, LookupError, TypeError, AttributeError) as error:
+        raise ValueError(f"{folder / RESULTS} cannot be read ({error}); move it away or name another --folder") from error
+
+
+def was_done(records: dict, step: Step) -> bool:
+    known = records.get(step.id, {})
+    return known.get("status") == DONE and known.get("asked") == step.asked
+
+
+class Session:
+    def __init__(self, folder: Path, steps: list[Step], records: dict, limits: Limits, most_step_seconds: float):
+        self.folder = folder
+        self.steps = steps
+        self.limits = limits
+        self.most_step_seconds = most_step_seconds
+        self.token = secrets.token_hex(16)
+        self.records = records
+        self.stop = StopSignal()
+        self.next_check = 0.0
+
+    def note(self, step: Step, status: str, why: str = "", **more) -> None:
+        self.records[step.id] = {"kind": step.kind, "model": step.model, "status": status, "why": why, "asked": step.asked,
+                                 "about": step.about, **more}
+        shown = with_verdicts(self.records)
+        write_json(self.folder / RESULTS, {"steps": shown})
+        partial = self.folder / f"{TABLE}.partial"
+        partial.write_text(table(shown))
+        partial.replace(self.folder / TABLE)
+        reason = shown[step.id].get("verdict", {}).get("why") or why
+        print(f"{step.id}: {status}, {reason}", flush=True)
+
+    def run(self) -> int:
+        guard = Guard(self.token)
+        try:
+            for left_by_a_killed_session in self.folder.glob(f"{STATE_PREFIX}*"):
+                shutil.rmtree(left_by_a_killed_session)
+            for step in self.steps:
+                if was_done(self.records, step):
+                    print(f"{step.id}: done before", flush=True)
+                elif step.skip:
+                    self.note(step, SKIPPED, step.skip)
+                else:
+                    self._start(step)
+        except SessionStopped as error:
+            print(f"stopped: {error}. The same command goes on from here.", file=sys.stderr)
+            return STOPPED_EARLY
+        except NotReleased as error:
+            print(f"STOPPED, LOOK AT THE CARD: {error}", file=sys.stderr)
+            return CARD_NOT_FREE
+        finally:
+            guard.dismiss()
+            self.stop.give_back()
+        return SOME_FAILED if any(self.records[step.id]["status"] == FAILED for step in self.steps) else ALL_DONE
+
+    def _start(self, step: Step) -> None:
+        why = self.stop.why or self.limits.reason_not_to_start()
+        before = read_card(self.limits.backend)
+        if why or before is None:
+            raise SessionStopped(f"{why or 'the card cannot be read'} (before {step.id})")
+        print(f"{step.id}: started {datetime.now():%H:%M}, about {step.seconds / 60:.0f} min", flush=True)
+        started, status, why, answer, ending = time.monotonic(), DONE, "", None, None
+        try:
+            answer = self._measure(step)
+            judged({"kind": step.kind, "model": step.model, "about": step.about, "answer": answer}, self.records)
+        except SessionStopped as error:
+            status, why, ending = STOPPED, str(error), error
+        except (StepFailed, BrokenAnswer) as error:
+            status, why = FAILED, str(error)
+        except Exception as error:
+            status, why, ending = FAILED, f"{type(error).__name__}: {error}", error
+        left = card_not_released(self.limits.backend, before.used_mb)
+        after = read_card(self.limits.backend)
+        self.note(step, status, why, started=f"{datetime.now():%Y-%m-%d %H:%M}", seconds=round(time.monotonic() - started, 1), answer=answer,
+                  card={"before": before.describe(), "after": after.describe() if after else None, "released": not left})
+        if left:
+            raise NotReleased(f"after {step.id} {left}") from ending
+        if ending:
+            raise ending
+
+    def _measure(self, step: Step) -> dict:
+        name = step.id.replace(":", "_").replace("/", "_")
+        state, logs = Path(tempfile.mkdtemp(prefix=STATE_PREFIX, dir=self.folder)), self.folder / LOGS
+        (state / OWN_STORE).mkdir()
+        logs.mkdir(exist_ok=True)
+        engine_log, child_log, output = logs / f"{name}.engine.log", logs / f"{name}.log", state / "answer.json"
+        listen = f"127.0.0.1:{free_port()}"
+        settings = state / "engine.json"
+        write_json(settings, {**step.config, "listen": listen, "store": str(state / OWN_STORE), "state_dir": str(state / "engine")})
+        children = []
+        try:
+            engine = self._launch([sys.executable, "-m", "arty_engine", "--config", str(settings)], engine_log, engine_log)
+            children.append(engine)
+            self._wait_until_ready(engine, f"http://{listen}", engine_log)
+            is_bench = step.kind not in (GUESS, PAIR, TUNE)
+            child = self._launch(step.command(f"http://{listen}", output), child_log if is_bench else output, child_log)
+            children.append(child)
+            self._watch(child, engine)
+            if child.returncode and not (step.kind == TUNE and output.stat().st_size):
+                raise StepFailed(f"it ended with code {child.returncode}: {last_line(child_log)}")
+            return bench_part(step, bench_answer(output)) if is_bench else json.loads(output.read_text())
+        except (OSError, ValueError, LookupError) as error:
+            raise StepFailed(f"no answer that can be read ({type(error).__name__}: {error})") from error
+        finally:
+            self._end(children)
+            shutil.rmtree(state, ignore_errors=True)
+
+    def _launch(self, command: list[str], output: Path, errors: Path) -> subprocess.Popen:
+        with open(output, "wb") as out, open(errors, "ab" if errors == output else "wb") as err:
+            return subprocess.Popen(command, cwd=REPOSITORY, env=own_environment(self.token), stdin=subprocess.DEVNULL, stdout=out,
+                                    stderr=err, start_new_session=True)
+
+    def _wait_until_ready(self, engine: subprocess.Popen, url: str, log: Path) -> None:
+        ends = time.monotonic() + READY_SECONDS
+        while time.monotonic() < ends:
+            if self.stop.why:
+                raise SessionStopped(self.stop.why)
+            if engine.poll() is not None:
+                raise StepFailed(f"the engine of the session did not start: {last_line(log)}")
+            try:
+                with urllib.request.urlopen(f"{url}/health", timeout=2):
+                    return
+            except OSError:
+                time.sleep(POLL_SECONDS)
+        raise StepFailed(f"the engine of the session did not answer in {READY_SECONDS} s")
+
+    def _watch(self, child: subprocess.Popen, engine: subprocess.Popen) -> None:
+        ends = time.monotonic() + self.most_step_seconds
+        self.next_check = time.monotonic() + CHECK_SECONDS
+        while child.poll() is None:
+            if self.stop.why:
+                raise SessionStopped(self.stop.why)
+            if engine.poll() is not None:
+                raise StepFailed(f"the engine of the session ended with code {engine.returncode}")
+            if time.monotonic() >= ends:
+                raise StepFailed(f"it was not done in {self.most_step_seconds:.0f} s")
+            if time.monotonic() >= self.next_check:
+                if why := self.limits.reason_to_end():
+                    raise SessionStopped(f"{why} (during a step)")
+                self.next_check = time.monotonic() + CHECK_SECONDS
+            time.sleep(POLL_SECONDS)
+
+    def _end(self, children: list[subprocess.Popen]) -> None:
+        engine, *others = children or [None]
+        for child in others:
+            if child.poll() is None:
+                child.kill()
+        if engine and engine.poll() is None:
+            engine.terminate()
+            try:
+                engine.wait(ENGINE_STOP_SECONDS)
+            except subprocess.TimeoutExpired:
+                engine.kill()
+        left = kill_own_processes(self.token, tuple(children))
+        if left:
+            raise NotReleased(f"these processes of the session do not end: {', '.join(map(str, left))}")
+
+
+def bench_part(step: Step, answer: dict) -> dict:
+    if step.kind in (EXPERTS, CONTEXT, PROMPT):
+        return answer["speed" if step.kind == EXPERTS else step.kind]
+    return answer
+
+
+def time_of_day(text: str) -> datetime:
+    now = datetime.now()
+    asked = datetime.strptime(text, "%H:%M").time()
+    moment = datetime.combine(now.date(), asked)
+    return moment if moment > now else moment + timedelta(days=1)
+
+
+def names(text: str) -> list[str]:
+    return list(dict.fromkeys(name.strip() for name in text.split(",") if name.strip()))
+
+
+def kinds(text: str) -> list[str]:
+    asked = names(text)
+    unknown = [name for name in asked if name not in KINDS]
+    if unknown or not asked:
+        raise argparse.ArgumentTypeError(f"the steps are {', '.join(KINDS)}")
+    return [kind for kind in KINDS if kind in asked]
+
+
+def pairs(text: str) -> dict[str, str]:
+    split = [name.split("=") for name in names(text)]
+    if any(len(pair) != 2 or not all(pair) for pair in split):
+        raise argparse.ArgumentTypeError("a pair is <big model>=<small model>")
+    return dict(split)
+
+
+def whole_numbers(text: str) -> list[int]:
+    found = sorted({int(name) for name in names(text)})
+    if not found or found[0] < 1:
+        raise argparse.ArgumentTypeError("give whole numbers of 1 or more")
+    return found
+
+
+def live_address(listen: str) -> str:
+    host, port = listen_address(listen)
+    return f"http://{'127.0.0.1' if host in ('', '0.0.0.0', '::') else host}:{port}"
+
+
+def folder_problem(folder: Path, live) -> str:
+    asked, own = folder.resolve(), [Path(place).resolve() for place in (*live.roots, live.state_dir)]
+    return f"{folder} belongs to the live service, name another --folder" if any(place in (asked, *asked.parents) for place in own) else ""
+
+
+def print_plan(steps: list[Step], records: dict, limits: Limits) -> None:
+    total = 0.0
+    for number, step in enumerate(steps, 1):
+        if step.skip:
+            print(f"{number:>3}. {step.id}: left out, {step.skip}")
+            continue
+        if was_done(records, step):
+            print(f"{number:>3}. {step.id}: done before")
+            continue
+        total += step.seconds
+        print(f"{number:>3}. {step.id}: about {max(step.seconds / 60, 1):.0f} min")
+    print(f"together about {total / 60:.0f} min, so until about {datetime.now() + timedelta(seconds=total):%H:%M}. "
+          "These are guesses from the file sizes and assumed speeds, nothing was measured.")
+    print(f"before each step: at least {limits.least_free_mb} MiB free, at most {limits.hottest_c} C, nobody on {limits.live_url}"
+          + (f", before {limits.until:%H:%M}" if limits.until else ""))
+
+
+def parser() -> argparse.ArgumentParser:
+    made = argparse.ArgumentParser(description="Run the measurements that need the card one after another, on an engine of their own. "
+                                               "The same command goes on after a stop. It changes no setting of the live service.")
+    made.add_argument("--models", type=names, required=True, help="installed models, small to big, such as small:4b,middle:14b,big:35b")
+    made.add_argument("--folder", required=True, help="where the results, the logs and the session's own state go")
+    made.add_argument("--dry-run", action="store_true", help="list every step with an estimate of its time and start nothing")
+    made.add_argument("--steps", type=kinds, default=list(KINDS), help=f"which of {','.join(KINDS)} (default: all)")
+    made.add_argument("--pairs", type=pairs, default={}, help="<big>=<small> model pairs (default: the smallest installed of the family)")
+    made.add_argument("--until", type=time_of_day, help="stop at this time of day, such as 06:30")
+    made.add_argument("--hottest", type=int, default=80, help="the warmest the card may be, in C")
+    made.add_argument("--least-free-mb", type=int, help=f"card memory that must be free before a step (default: {FREE_SHARE:.0%} of the card)")
+    made.add_argument("--num-ctx", type=int, default=24576, help="context size of every step but the longest context")
+    made.add_argument("--context-lengths", type=whole_numbers, default=[2000, 4000, 8000, 16000, 32000, 64000, 128000])
+    made.add_argument("--context-seconds", type=float, default=1200, help="the most time for the longest context of one model")
+    made.add_argument("--expert-sizes", type=whole_numbers, default=[1024, 2048, 4096], help="MiB of card memory for often used experts")
+    made.add_argument("--tune-seconds", type=float, default=1200, help="the most time for one tuning")
+    made.add_argument("--most-step-seconds", type=float, default=7200, help="a step that takes longer is ended and counts as failed")
+    made.add_argument("--live-config", default=LIVE_CONFIG, help="settings file of the live service, which is only read")
+    made.add_argument("--support", default="/srv/ai/arty-engine/bench-support")
+    made.add_argument("--system-prompt", default="/srv/ai/brain/system-prompt.md")
+    made.add_argument("--tools", default=str(FIXTURES / "brain_tools.json"))
+    made.add_argument("--edit-tools", default=str(FIXTURES / "cli_edit_tools.json"))
+    return made
+
+
+def main() -> int:
+    arguments = parser().parse_args()
+    for name in ("live_config", "support", "system_prompt", "tools", "edit_tools", "folder"):
+        setattr(arguments, name, os.path.abspath(getattr(arguments, name)))
+    try:
+        plan = Plan(arguments)
+        steps = plan.steps()
+        live_url = live_address(plan.live.listen)
+        if problem := folder_problem(Path(arguments.folder), plan.live):
+            raise ValueError(problem)
+        records = read_records(Path(arguments.folder))
+    except (OSError, ValueError, LookupError) as error:
+        print(f"not started: {error}", file=sys.stderr)
+        return NOT_STARTED
+    card = read_card(plan.backend.memory_backend)
+    if card is None:
+        print(f"not started: the card of the backend {plan.backend.name} cannot be read", file=sys.stderr)
+        return NOT_STARTED
+    least_free = int(card.total_mb * FREE_SHARE) if arguments.least_free_mb is None else arguments.least_free_mb
+    limits = Limits(plan.backend.memory_backend, live_url, arguments.hottest, least_free, arguments.until)
+    folder = Path(arguments.folder)
+    if arguments.dry_run:
+        print_plan(steps, records, limits)
+        return ALL_DONE
+    folder.mkdir(parents=True, exist_ok=True)
+    with open(folder / LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            print(f"not started: another session works in {folder}", file=sys.stderr)
+            return NOT_STARTED
+        code = Session(folder, steps, records, limits, arguments.most_step_seconds).run()
+    if (folder / TABLE).exists():
+        print(f"\n{(folder / TABLE).read_text()}\nresults: {folder / RESULTS}")
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

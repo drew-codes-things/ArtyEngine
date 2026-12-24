@@ -1,10 +1,12 @@
 import json
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
 
 from bench import bench
+from engine_harness import RunningEngine
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -164,3 +166,18 @@ def test_a_thread_count_that_is_no_count_is_refused(tmp_path, monkeypatch, count
     monkeypatch.setattr(sys, "argv", bench_arguments(tmp_path, f"--thread-counts={counts}"))
     with pytest.raises(SystemExit):
         bench.main()
+
+
+def test_a_sandbox_that_cannot_even_be_prepared_is_a_problem_and_no_crash(tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setattr(bench, "CHECK_ROOT", str(tmp_path / "file" / "checks"))
+    assert bench.sandbox_problem().startswith("NotADirectoryError")
+
+
+def test_an_error_of_the_server_keeps_the_reason_it_gave(tmp_path):
+    engine = RunningEngine(tmp_path, {})
+    try:
+        with pytest.raises(urllib.error.HTTPError, match="HTTP Error 404.*model 'gone' not found"):
+            bench.call(engine.url, "/api/generate", {"model": "gone"})
+    finally:
+        engine.close()
