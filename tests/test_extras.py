@@ -1,6 +1,7 @@
 import json
 import logging
 import os
+import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -353,6 +354,13 @@ def test_the_list_the_question_and_the_choice_go_through_the_api(engine):
     assert error_of(lambda: change(engine, action="install", id="extra-9", agreed=True))[0] == 404
 
 
+def test_another_machine_may_look_but_not_change_anything(engine, monkeypatch):
+    monkeypatch.setattr("arty_engine.server.is_this_machine", lambda address: False)
+    for action in ("check", "install", "use", "normal"):
+        assert error_of(lambda: change(engine, action=action, id="extra-1", model=MODEL, agreed=True))[0] == 403
+    assert http_json(f"{engine.url}/api/extra-runtimes")["runtimes"][0]["installed"] is False
+
+
 def test_only_this_machine_may_change_anything(engine, monkeypatch):
     monkeypatch.setattr("arty_engine.server.came_through_a_proxy", lambda headers: True)
     assert error_of(lambda: change(engine, action="install", id="extra-1", agreed=True))[0] == 403
@@ -451,6 +459,30 @@ def test_a_runtime_stopped_with_the_engine_is_not_blamed(tmp_path):
     running = load(pool)
     pool.shutdown()
     assert pool.drop_if_dead(running) and went_back(pool) == {}
+
+
+def test_only_one_runtime_is_installed_at_a_time(tmp_path):
+    first_is_downloading, may_finish = threading.Event(), threading.Event()
+    served = Served(ARCHIVE)
+
+    def slow(url):
+        first_is_downloading.set()
+        assert may_finish.wait(30)
+        return served(url)
+    extras = extras_on(tmp_path, installable(1), installable(2), served=slow)
+    first = threading.Thread(target=extras.install, args=("extra-1", True))
+    first.start()
+    assert first_is_downloading.wait(30)
+    second = []
+    trying = threading.Thread(target=lambda: second.append(refused(lambda: extras.install("extra-2", True))))
+    trying.start()
+    trying.join(5)
+    may_finish.set()
+    first.join(30)
+    trying.join(30)
+    assert second and second[0].status == 409 and "another extra runtime is being installed" in str(second[0])
+    assert len(served.asked) == 1 and extras.is_installed(extras.catalogue["extra-1"])
+    assert extras.install("extra-2", True)["installed"]
 
 
 def test_a_disk_without_room_for_the_download_refuses_before_it_starts(tmp_path, monkeypatch):
