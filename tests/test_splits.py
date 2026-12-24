@@ -379,6 +379,15 @@ def test_a_broken_file_of_refused_splits_starts_over(tmp_path, content):
     assert SplitRefusals(path).holds("release", "tensor", ["q8_0", "q8_0"])
 
 
+def test_a_file_of_an_earlier_version_is_left_out_and_said_so_in_the_log(tmp_path, caplog):
+    path = tmp_path / "refused.json"
+    path.write_text('{"refused": [["release", "tensor", "q8_0", "q8_0"]]}')
+    with caplog.at_level("INFO", logger="arty-engine.splits"):
+        assert SplitRefusals(path).refused == set()
+    assert [(record.levelname, record.getMessage()) for record in caplog.records] == [
+        ("INFO", f"{path} is from an earlier version that could save a wrong reason; the splits are asked again")]
+
+
 def test_only_a_line_that_names_the_split_the_cache_and_a_refusal_counts():
     assert refused_part(f"loading\n{MADE_UP_REFUSAL.decode()}") == CACHE_TYPE
     assert refused_part("split mode tensor\nkv cache of 40 MiB\nnot enough memory\n") == ""
