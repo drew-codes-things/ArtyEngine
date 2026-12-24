@@ -35,8 +35,8 @@ ROCM_ARCHIVE_MB=260
 ROCM_UNPACKED_MB=1250
 VULKAN_ARCHIVE_MB=100
 VULKAN_UNPACKED_MB=100
-ROCM_PACKAGES_MB=${AMD_CHECK_ROCM_PACKAGES_MB:-3000}
-PACKAGES_UNPACKED_TIMES=2
+ROCM_PACKAGES_MB=${AMD_CHECK_ROCM_PACKAGES_MB:-1000}
+PACKAGES_UNPACKED_TIMES=4
 SCRATCH_MB=100
 STALLED_SECONDS=60
 DOWNLOAD_TRIES=3
@@ -177,7 +177,7 @@ estimate_downloads() {
     url=$(asset_url "$(runtime_kind)")
     runtime=(--asset "${url##*/}")
     if [ "$BACKEND" = rocm ] && $INSTALL_ROCM_WHEELS; then
-      packages="; AMD's ROCm packages come on top when the machine lacks them: several GB, not measured"
+      packages="; AMD's ROCm packages come on top when the machine lacks them: about 0.75 GB to download and 3.1 GB on disk, as measured for gfx1100"
     fi
   fi
   [ -z "$BIG_MODEL" ] || models+=("$BIG_MODEL")

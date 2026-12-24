@@ -9,7 +9,7 @@ in order; `<...>` is yours to fill in.
 - The offer's image: x86-64, ROCm 7.1 or newer with `rocminfo`, Python 3.10 or newer. The check stops before any download
   when `/opt/rocm/.info/version` (or `$ROCM_PATH`) names an older ROCm. `/dev/kfd`, `/dev/dri`, `lspci` and Vulkan are not
   needed.
-- The offer's disk: 17 GB free for the run below, with AMD's packages at an assumed 3 GB to download
+- The offer's disk: 12 GB free for the run below; AMD's packages were about 0.75 GB to download and 3.1 GB on disk
   ([sizes](#packages-sizes-and-minutes)). Add the size of a `--big-model`.
 - The offer's network speed: at 100 Mbit/s the downloads take many paid minutes.
 - Choose the three models and write out the commands of steps 2 and 3 with them.
@@ -94,12 +94,12 @@ money until you do.**
 |---|---|---|
 | System packages: `ca-certificates curl git procps python3 python3-venv` | small | small |
 | Model runtime, ROCm build | 0.26 GB | 1.5 GB with the archive kept beside it |
-| AMD's ROCm 10.0.0 packages for the card's gfx target | several GB, not measured; the check assumes 3 GB | not measured; the check assumes four times the download: kept, temporary and installed |
-| The three models | 2.83 GB with the models the check was sized for | the same |
+| AMD's ROCm 10.0.0 packages for the card's gfx target | about 0.75 GB (gfx1100); the check counts 1 GB | about 3.1 GB installed; the check counts 5 GB with the temporary files, and 1 GB more for the copy `--downloads` keeps |
+| The three models | about 2.83 GB for those in step 2 | the same |
 | `--big-model` | the size of that model | the same |
 
 Downloads take about 8 seconds per GB at 1 Gbit/s and 80 seconds at 100 Mbit/s, so the runtime and the three models are
-under a minute or about 4 minutes. AMD's packages come on top and are likely the longest part.
+under a minute or about 4 minutes. AMD's packages come on top: about 6 seconds or a minute at those speeds.
 
 The minutes of the steps themselves are not measured either. What is fixed are their limits:
 

@@ -26,9 +26,9 @@ reached from Linux inside Windows (WSL2). For a rented container see [tools/amd-
 - Free disk where the temporary folder goes: about 5 GB for the ROCm build and about 3.5 GB for the Vulkan build.
   That is the runtime (ROCm: 0.26 GB download kept beside 1.25 GB unpacked), the three models (2.83 GB) and the
   512 MB the check's engine keeps free for pulls (`pull_keep_free_mb`). When the machine has no ROCm 10.0 of its own,
-  AMD's packages come on top: their size was not measured, so the check assumes 3 GB to download and three times that on
-  the disk, or four times with `--downloads`. Set `AMD_CHECK_ROCM_PACKAGES_MB` to the download size in MB when you know
-  it better, and `TMPDIR` to a folder on a disk with room.
+  AMD's packages come on top: for gfx1100 they were about 0.75 GB to download and 3.1 GB on disk. The check counts 1 GB
+  to download and five times that on the disk, or six times with `--downloads`. Set `AMD_CHECK_ROCM_PACKAGES_MB` to the
+  download size in MB when your card's packages differ, and `TMPDIR` to a folder on a disk with room.
 - Internet access to GitHub (the runtime), Hugging Face (the models) and, for ROCm without a system install, AMD's
   package index.
 

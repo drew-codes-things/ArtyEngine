@@ -1239,6 +1239,17 @@ def test_the_unpacked_runtime_counts_as_a_pinned_release_so_it_can_be_tuned(rig)
     assert runs_a_pinned_release(config["runtimes"]["rocm"]["runner_binary"])
 
 
+def test_the_space_check_and_the_texts_follow_the_measured_size_of_amd_s_packages(rig):
+    amd_through_wsl(rig)
+    assert rig.run("--stop-after", "detect").returncode == 0
+    assert "counted at an assumed 1000 MB to download" in rig.steps()["space"]
+    assert "about 0.75 GB to download and 3.1 GB on disk" in rig.steps()["download-size"]
+    for name in ("docs/amd-check.md", "tools/amd-rented.md"):
+        text = " ".join((REPO / name).read_text().split())
+        assert "0.75 GB" in text and "3.1 GB" in text, name
+        assert not re.search(r"assum\w+ (?:at )?(?:an )?(?:assumed )?3 GB|several GB|17 GB", text), name
+
+
 def called_for_downloads(rig: Rig) -> list[str]:
     return [call for call in rig.curl_calls() if "/releases/download/" in call]
 
@@ -1246,21 +1257,21 @@ def called_for_downloads(rig: Rig) -> list[str]:
 @pytest.mark.parametrize("arguments", [(), ("--stop-after", "detect")], ids=["whole run", "detect"])
 def test_too_little_free_space_stops_before_any_download_and_names_the_folder(rig, arguments):
     amd_through_wsl(rig)
-    finished = rig.run(*arguments, FAKE_FREE_KB="10000000")
+    finished = rig.run(*arguments, FAKE_FREE_KB="9000000")
     assert finished.returncode == EXIT_FAILED, finished.stdout
     assert rig.steps()["space"].startswith(
-        f"FAIL not enough disk space: 10.2 GB free, 14.1 GB needed on the disk of {rig.root}/tmp; AMD's packages are counted")
+        f"FAIL not enough disk space: 9.2 GB free, 10.1 GB needed on the disk of {rig.root}/tmp; AMD's packages are counted")
     assert called_for_downloads(rig) == [] and rig.pip_calls() == [] and rig.leftover_work() == []
 
 
 def test_enough_free_space_goes_on(rig):
     amd_through_wsl(rig)
-    assert rig.run("--stop-after", "detect", FAKE_FREE_KB="14000000").returncode == 0
-    assert rig.steps()["space"].startswith("INFO 14.3 GB free, 14.1 GB needed")
+    assert rig.run("--stop-after", "detect", FAKE_FREE_KB="10000000").returncode == 0
+    assert rig.steps()["space"].startswith("INFO 10.2 GB free, 10.1 GB needed")
 
 
-@pytest.mark.parametrize("small, needed", [("downloads/models", "3.4"), ("downloads/pip-cache", "3.0"), ("tmp", "0.1"),
-                                           ("downloads", "17.0")])
+@pytest.mark.parametrize("small, needed", [("downloads/models", "3.4"), ("downloads/pip-cache", "1.0"), ("tmp", "0.1"),
+                                           ("downloads", "11.0")])
 def test_each_folder_is_held_against_the_disk_it_is_on(rig, small, needed):
     amd_through_wsl(rig)
     for folder in ("models", "pip-cache"):
@@ -1274,12 +1285,12 @@ def test_each_folder_is_held_against_the_disk_it_is_on(rig, small, needed):
 def test_what_an_earlier_run_downloaded_needs_no_space_again(rig):
     amd_through_wsl(rig)
     downloads = rig.root / "downloads"
-    for name, size in ((f"{ROCM_KIND}.zip", 260), ("models/blob", 2900), ("pip-cache/wheel", 3000), ("amd-check-unfinished.gone/x", 1)):
+    for name, size in ((f"{ROCM_KIND}.zip", 260), ("models/blob", 2900), ("pip-cache/wheel", 1000), ("amd-check-unfinished.gone/x", 1)):
         (downloads / name).parent.mkdir(parents=True, exist_ok=True)
         with open(downloads / name, "wb") as kept:
             kept.truncate(size * 1_000_000)
     assert rig.run("--stop-after", "detect", "--downloads", "downloads").returncode == 0
-    assert "10.9 GB needed" in rig.steps()["space"]
+    assert "6.9 GB needed" in rig.steps()["space"]
     assert not list(downloads.glob("amd-check-unfinished.*"))
 
 
