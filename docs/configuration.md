@@ -757,10 +757,11 @@ part the log names beside the split:
   with the same `extra_args` none.
 
 A refusal of a cache type or of the expert cache that names a kind of model is kept for models of that architecture only.
-A lack of memory is never kept, nor is a line that names another reason. When the log speaks of memory, a size or room
-beside the refusal, it is in doubt and not kept either: the split is tried again at the next load. An updated runtime is
-asked again, and so is everything an earlier version of the engine saved, as that could name the wrong part. To try a
-refused part again with the same runtime, remove the file with the engine stopped.
+A refusal is kept only when its line and the two lines before and after it hold nothing but words the engine knows from
+refusals. Any other word, such as one about memory, puts it in doubt, and it counts for this start only: the split is
+tried again at the next load. An updated runtime is asked again, and so is everything an earlier version of the engine
+saved, as that could name the wrong part. To try a refused part again with the same runtime, remove the file with the
+engine stopped.
 
 ## Remote models (outside OpenAI-compatible servers)
 

@@ -2484,7 +2484,7 @@ class RunnerPool:
             except LoadError as error:
                 self._stop(runner)
                 runtime_log = text_from(log_path, log_offset) if split_pair and isinstance(error, RunnerExited) else ""
-                part = refused_part(runtime_log)
+                part = refused_part(runtime_log, plan.model.architecture)
                 if part:
                     self._note_refusal(plan, split_pair, part, runtime_log)
                 if part == EXPERT_CACHE and self._uses_expert_cache(plan):

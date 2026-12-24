@@ -494,7 +494,7 @@ WHAT_A_LINE_MEANS = [
 
 @pytest.mark.parametrize("line, meaning", WHAT_A_LINE_MEANS)
 def test_what_a_line_of_a_runtime_means(line, meaning):
-    assert refused_part(line) == ("" if meaning in (LACK_OF_MEMORY, IN_DOUBT, SOMETHING_ELSE) else meaning)
+    assert refused_part(line, "mix") == ("" if meaning in (LACK_OF_MEMORY, IN_DOUBT, SOMETHING_ELSE) else meaning)
 
 
 REFUSALS = [(MADE_UP_REFUSAL.decode().strip(), CACHE_TYPE), ("moe cache is not supported with split mode tensor", EXPERT_CACHE),
@@ -516,6 +516,20 @@ def test_memory_spoken_of_elsewhere_in_the_log_leaves_the_refusal_clear(refusal,
     assert refused_part(around.format(refusal)) == part
 
 
+@pytest.mark.parametrize("words", ["12 megs short", "the card has nothing left", "try a smaller context", "3 of 4 tiles placed", "needs 2 GB more",
+                                   "\u043d\u0435 \u0445\u0432\u0430\u0442\u0430\u0435\u0442", "100 %", "99 != 98"])
+@pytest.mark.parametrize("refusal, part", REFUSALS)
+def test_words_nobody_listed_put_a_refusal_in_doubt(refusal, part, words):
+    assert refused_part(refusal) == part
+    for doubtful in (f"{refusal}: {words}", f"{refusal}\n{words}", f"{words}\nstopped\n{refusal}"):
+        assert refused_part(doubtful) == ""
+
+
+@pytest.mark.parametrize("before", ["0.00.123.456 E ", "E ", "0.00.123.456 "])
+def test_the_time_and_the_level_before_a_line_are_no_words_of_it(before):
+    assert refused_part(f"{before}{MADE_UP_REFUSAL.decode()}") == CACHE_TYPE
+
+
 @pytest.mark.parametrize("line, part, names_one", [
     ("SPLIT_MODE_TENSOR and KV cache quantization not implemented for architecture 'rwkv7'", CACHE_TYPE, True),
     ("split mode tensor: kv cache type q8_0 is not supported for arch rwkv7", CACHE_TYPE, True),
@@ -529,7 +543,7 @@ def test_memory_spoken_of_elsewhere_in_the_log_leaves_the_refusal_clear(refusal,
      EXPERT_CACHE, False),
 ])
 def test_a_refusal_that_names_a_kind_of_model_is_told_from_one_for_all(line, part, names_one):
-    assert refused_part(line) == part and names_one_kind_of_model(line, part, "rwkv7") == names_one
+    assert refused_part(line, "rwkv7") == part and names_one_kind_of_model(line, part, "rwkv7") == names_one
 
 
 def test_a_lack_of_memory_is_tried_again_after_a_restart(tmp_path):

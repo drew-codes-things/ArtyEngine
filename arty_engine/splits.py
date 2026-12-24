@@ -2,10 +2,9 @@ import json
 import logging
 import re
 import threading
-from collections.abc import Iterator
 from pathlib import Path
 
-from .model_settings import SPLIT_MODE
+from .model_settings import KV_CACHE_TYPES, SPLIT_MODE
 from .tuning import CACHE_TYPE, EXPERT_CACHE, write_json
 
 log = logging.getLogger("arty-engine.splits")
@@ -15,9 +14,17 @@ SAVED_WITHOUT_THE_PART = "refused"
 
 LINES_AROUND = 2
 PROGRESS_LINE = re.compile(r"^[ \t]*\.{3,}[ \t\r]*$", re.MULTILINE)
-SPEAKS_OF_ROOM = re.compile(r"(?<!init_)memory|mem\b|vram|\bram\b|alloc|reserv|buffer|\bsize[ds]?\b|bytes?\b|\d\s*[kmgt]i?b\b|out.?of"
-                            r"|(?<![a-z])oom(?![a-z])|\brooms?\b|\bspace\b|\bfit(?:s|ted|ting)?\b|\bcapacity\b|\bfull\b|enough|insufficient"
-                            r"|\bexceed|\btoo (?:large|big|small|little|much|many)\b", re.IGNORECASE)
+LOG_START = re.compile(r"^(?:\d+(?:\.\d+)+ )?(?:[DIWE] )?")
+WORD_OR_SIGN = re.compile(r"[\w'\u2019-]+|[^\s\w'\u2019:;,.\"()`-]")
+QUOTES_AND_DASHES = "'\u2019-"
+BETWEEN_PARTS_OF_A_WORD = re.compile(r"[_-]")
+WORDS_OF_A_REFUSAL = frozenset("""
+    a again allowed an and arch are architecture architectures available backend be both build by cache can't cannot combined compatible context
+    create does doesn't error exclusive exiting expert experts failed for from implemented in incompatible init is isn't k known kv layer load
+    loading main mixture mode model models modes moe mutually need needs not of often only option quantization quantized require requires row
+    runtime simultaneous split started stopped support supported tensor the this to together type types unknown unsupported use used v weight
+    weights with work yet init_memory moe-cache-mib
+    """.split()).union(KV_CACHE_TYPES)
 PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|mutually exclusive|\bunknown (?:split|cache|kv|moe|expert)"
                            r"|(?:\bnot|n['\u2019]t) (?:(?:yet )?(?:supported|implemented|compatible|allowed|known)|support)\b"
                            r"|(?:\bnot|n['\u2019]t) (?:work|available) with\b"
@@ -43,26 +50,35 @@ def part_refused_on(line: str) -> str:
     return "" if NAMES_A_CONDITION.search(line) else SPLIT_MODE
 
 
-def messages_in(runtime_log: str) -> Iterator[tuple[str, str]]:
+def is_known(word: str, architecture: str) -> bool:
+    return word in WORDS_OF_A_REFUSAL or word == architecture.lower() or all(
+        not part or part in WORDS_OF_A_REFUSAL for part in BETWEEN_PARTS_OF_A_WORD.split(word))
+
+
+def speaks_only_of_a_refusal(line: str, architecture: str) -> bool:
+    words = (word.strip(QUOTES_AND_DASHES).replace("\u2019", "'") for word in WORD_OR_SIGN.findall(line.lower()))
+    return all(is_known(word, architecture) for word in words)
+
+
+def clear_refusals(runtime_log: str, architecture: str = "") -> list[tuple[str, str]]:
+    found = []
     for stretch in PROGRESS_LINE.split(runtime_log):
-        lines = [line for line in stretch.splitlines() if line.strip()]
-        for position, line in enumerate(lines):
-            yield line, "\n".join(lines[max(position - LINES_AROUND, 0):position + LINES_AROUND + 1])
+        lines = [LOG_START.sub("", line) for line in stretch.splitlines() if line.strip()]
+        is_clear = [speaks_only_of_a_refusal(line, architecture) for line in lines]
+        found += [(part_refused_on(line), line) for position, line in enumerate(lines)
+                  if all(is_clear[max(position - LINES_AROUND, 0):position + LINES_AROUND + 1])]
+    return found
 
 
-def clear_refusals(runtime_log: str) -> list[tuple[str, str]]:
-    return [(part_refused_on(line), line) for line, message in messages_in(runtime_log) if not SPEAKS_OF_ROOM.search(message)]
-
-
-def refused_part(runtime_log: str) -> str:
-    refused = {part for part, _ in clear_refusals(runtime_log)}
+def refused_part(runtime_log: str, architecture: str = "") -> str:
+    refused = {part for part, _ in clear_refusals(runtime_log, architecture)}
     return next((part for part in (EXPERT_CACHE, CACHE_TYPE, SPLIT_MODE) if part in refused), "")
 
 
 def names_one_kind_of_model(runtime_log: str, part: str, architecture: str) -> bool:
     named = re.compile(rf"(?<![a-z0-9]){re.escape(architecture)}(?![a-z0-9])", re.IGNORECASE) if architecture else NAMES_A_KIND_OF_MODEL
     return all(NAMES_A_KIND_OF_MODEL.search(line) or named.search(line)
-               for refused, line in clear_refusals(runtime_log) if refused == part)
+               for refused, line in clear_refusals(runtime_log, architecture) if refused == part)
 
 
 class SplitRefusals:
