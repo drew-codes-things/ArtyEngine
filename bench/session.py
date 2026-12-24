@@ -21,7 +21,8 @@ from arty_engine.runner import free_port
 from arty_engine.tuning import write_json
 from session_guard import START_C, Guard, Limits, card_not_released, kill_own_processes, own_environment, read_card
 from session_plan import OWN_STORE, REPOSITORY, RUNS, Plan, Step, bench_answer, in_rounds, shortened
-from session_report import CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, MEASURING, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer, compared_step, judged, name_apart, table, with_verdicts
+from session_report import (CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, MEASURING, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer,
+                            compared_step, judged, name_apart, table, with_verdicts)
 
 LIVE_CONFIG = "/srv/ai/arty-engine/engine.json"
 FIXTURES = REPOSITORY / "tests" / "fixtures"
@@ -437,7 +438,7 @@ def parser() -> argparse.ArgumentParser:
     made.add_argument("--until", type=time_of_day, help="stop at this time of day, such as 06:30")
     made.add_argument("--hottest", type=int, default=80, help="the warmest the card may be, in C")
     made.add_argument("--start-at", type=int, default=START_C, help="a run waits until the card is this cool, in C")
-    made.add_argument("--least-free-mb", type=int, help=f"card memory that must be free before a step (default: {FREE_SHARE:.0%} of the card)")
+    made.add_argument("--least-free-mb", type=int, help=f"card memory that must be free before a step (default: {FREE_SHARE:.0%}% of the card)")
     made.add_argument("--num-ctx", type=int, default=24576, help="context size of every step but the longest context")
     made.add_argument("--context-lengths", type=whole_numbers, default=[2000, 4000, 8000, 16000, 32000, 64000, 128000])
     made.add_argument("--context-seconds", type=float, default=1200, help="the most time for the longest context of one model")

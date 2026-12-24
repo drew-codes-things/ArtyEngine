@@ -189,3 +189,9 @@ def test_a_pipe_or_a_line_break_does_not_break_the_table():
 def test_an_option_that_makes_no_sense_is_refused(option):
     with pytest.raises(SystemExit):
         session.parser().parse_args(["--models", "x", "--folder", "y", option])
+
+
+def test_the_help_can_be_shown(capsys):
+    with pytest.raises(SystemExit) as ended:
+        session.parser().parse_args(["--help"])
+    assert ended.value.code == 0 and "(default: 85% of the card)" in " ".join(capsys.readouterr().out.split())
