@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -145,6 +146,38 @@ def test_an_answer_that_never_ends_does_not_keep_the_other_loads_waiting(tmp_pat
     assert is_free and [loaded.plan.runtime_name for loaded in stand_in.pool.loaded()] == ["default"]
     assert is_gone(stand_in.start["port"]) and is_gone(stand_in.start["child_port"])
     stand_in.pool.load_lock.release()
+    stand_in.pool.shutdown()
+
+
+def test_a_program_that_took_the_port_never_gets_the_key(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    seen = []
+
+    class TakesAnyKey(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_GET(self):
+            seen.append(self.headers["Authorization"])
+            self.rfile.read(int(self.headers["Content-Length"] or 0))
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"choices": [1]}')
+        do_POST = do_GET
+    keys = []
+
+    def launch(arguments, **options):
+        keys.append(arguments[arguments.index("--api-key") + 1])
+        server = ThreadingHTTPServer(("127.0.0.1", int(arguments[arguments.index("--port") + 1])), TakesAnyKey)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return ProcessGroup([sys.executable, "-c", "import time; time.sleep(60)"], **options)
+    servers = []
+    stand_in.pool.extra_launcher = launch
+    assert stand_in.load().plan.runtime_name == "default" and "answers without its key" in stand_in.why_it_went_back
+    assert seen and keys and f"Bearer {keys[0]}" not in seen
+    servers[0].shutdown()
+    servers[0].server_close()
     stand_in.pool.shutdown()
 
 

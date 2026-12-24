@@ -570,7 +570,8 @@ follow the projects' own pages and were never tried with the real programs.
   folder; remove that folder to uninstall it.
 - **Starting.** Every start gets a free port, a new random key and only this machine's own address. A key or a settings file
   goes through a file only the engine's user can read, deleted when loading ends; `extra-1` and `extra-2` take the key only
-  as an argument, so other users of the machine can see it in the list of processes. The engine log hides it. The program
+  as an argument, so other users of the machine can see it in the list of processes. The engine log hides it. Before
+  the key is sent to the port, a chat with a made-up key must be refused there. The program
   counts as ready when `/v1/models` answers with the key, another address of the machine gets no connection, a request
   without the key is refused and one very short chat is answered. These checks have two minutes together, however slowly
   an answer comes in, and an answer over 16 MiB is refused. Stopping it ends every process it started.

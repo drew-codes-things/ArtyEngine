@@ -81,7 +81,8 @@ same limits on loopback callers and proxies apply as for the load test below.
 A program you installed yourself is only taken from `extra_runtime_paths` in engine.json, never from a request, and only
 when it belongs to the engine's user and nobody else can write to it or its folder or replace a folder above it; the
 interpreter it needs is [checked too](configuration.md#extra-runtimes). It gets a new random key at every
-start. Two of the programs take it only as an argument, where other users of the machine can read it. A program that can be
+start. Two of the programs take it only as an argument, where other users of the machine can read it. The key goes to the port only after a made-up
+key was refused there; a program of someone else that took the port and refuses it too is not told apart. A program that can be
 reached at another address or answers without its key is stopped once it is ready; until then it may have been open.
 On Windows the files with keys are as private as `state_dir` is, because the engine sets no access list there.
 

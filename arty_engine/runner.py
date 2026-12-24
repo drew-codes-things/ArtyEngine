@@ -375,7 +375,11 @@ class Runner:
     prompt_launch: str = ""
     prompt_work: PromptWork | None = None
     slots: int = 1
-    ready_route: str = HEALTH_ROUTE
+    is_extra: bool = False
+
+    @property
+    def ready_route(self) -> str:
+        return MODELS_ROUTE if self.is_extra else HEALTH_ROUTE
 
     @property
     def name(self) -> str:
@@ -998,7 +1002,7 @@ class RunnerPool:
         return load(replace(plan, runtime=self._installed_runtime(plan)) if plan.uses_named_runtime else plan)
 
     def _check_it_answers(self, runner: Runner) -> None:
-        body = {"model": runner.name, "messages": [{"role": "user", "content": "hello"}], "max_tokens": 1}
+        body = first_chat(runner)
         ends = time.monotonic() + FIRST_ANSWER_TIMEOUT_SECONDS
         with self.state:
             self.loading[id(runner)] = runner
@@ -2157,7 +2161,7 @@ class RunnerPool:
             process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
                             api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan),
-                            cards_at_launch=cards_at_launch, ready_route=MODELS_ROUTE if is_extra else HEALTH_ROUTE)
+                            cards_at_launch=cards_at_launch, is_extra=is_extra)
             with self.state:
                 self.loading[id(runner)] = runner
             try:
@@ -2276,6 +2280,7 @@ class RunnerPool:
         load_limit = time.monotonic() + self.config.load_timeout_seconds
         deadline = min(load_limit, runner.plan.ready_by or load_limit)
         next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
+        may_get_the_key = not runner.is_extra
         while time.monotonic() < deadline:
             self._check_abandoned(runner)
             if runner.process.poll() is not None:
@@ -2290,7 +2295,8 @@ class RunnerPool:
             if runner.plan.workers and time.monotonic() >= next_worker_check:
                 self._check_workers_while_loading(runner)
                 next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
-            if self.answers(runner):
+            may_get_the_key = may_get_the_key or refuses_a_made_up_key(runner)
+            if may_get_the_key and self.answers(runner):
                 return
             time.sleep(HEALTH_POLL_SECONDS)
         if deadline < load_limit:
@@ -2414,6 +2420,21 @@ def ask_for_a_first_answer(runner: Runner) -> None:
     else:
         path, body = "/completion", {"prompt": "hello", "n_predict": 1}
     ask_runner(runner, path, body, FIRST_ANSWER_TIMEOUT_SECONDS)
+
+
+def first_chat(runner: Runner) -> dict:
+    return {"model": runner.name, "messages": [{"role": "user", "content": "hello"}], "max_tokens": 1}
+
+
+def refuses_a_made_up_key(runner: Runner) -> bool:
+    asker = replace(runner, api_key=secrets.token_urlsafe(KEY_BYTES))
+    try:
+        ask_runner(asker, CHAT_ROUTE, first_chat(runner), HEALTH_TIMEOUT_SECONDS)
+    except urllib.error.HTTPError as error:
+        return error.code in KEY_REFUSED
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+    raise LoadError(f"what answers on the port of {runner.name} takes any key, so it answers without its key")
 
 
 def check_it_is_closed_to_others(runner: Runner, body: dict, ends: float) -> None:
