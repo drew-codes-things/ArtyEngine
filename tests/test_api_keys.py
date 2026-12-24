@@ -564,6 +564,17 @@ def test_a_held_model_that_is_unloaded_during_the_failed_load_stays_away(shared,
     assert shared.engine.pool.loaded() == [] and shared.launcher.launched[-1].returncode is not None
 
 
+def test_a_held_model_that_makes_way_for_its_new_files_during_the_failed_load_stays_away(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+
+    def fail_when(arguments):
+        shared.engine.pool.unload(CHAT, rest=False)
+        return True
+    shared.launcher.fail_when = fail_when
+    assert ask_for_context(shared, PLAIN, 2048)[0] == 500
+    assert shared.engine.pool.loaded() == [] and len(shared.launcher.launched) == 2
+
+
 @pytest.mark.parametrize("path,body", [("/completion", {"prompt": "hi"}), ("/infill", {}), ("/v1/completions", {"prompt": "hi"}),
                                        ("/v1/chat/completions", {"messages": MESSAGES}), ("/v1/messages", {}), ("/v1/responses", {})])
 def test_only_a_managing_key_chooses_the_slot_that_answers(tmp_path, path, body):

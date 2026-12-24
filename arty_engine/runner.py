@@ -567,6 +567,7 @@ class RunnerPool:
         self.load_needed = lambda: None
         self.crashes: Counter[str] = Counter()
         self.rested: set[str] = set()
+        self.retired: Runner | None = None
         self.evictions = 0
         self.closing = False
         self.disks = disks
@@ -947,7 +948,7 @@ class RunnerPool:
                 return runner, runner.load_seconds
 
     def _is_still_held(self, retired: Runner | None) -> bool:
-        if not retired or retired.unload_requested or retired.name in self.rested or self.closing:
+        if not retired or retired.unload_requested or self.closing:
             return False
         return max(retired.held_until.values(), default=0) > time.monotonic()
 
@@ -1857,6 +1858,8 @@ class RunnerPool:
             if rest:
                 self.rested.add(name)
             runner = self.runners.get(name)
+            if self.retired and self.retired.name == name:
+                self.retired.unload_requested = True
             for loading in self.loading.values():
                 if loading.name != name:
                     continue
@@ -1929,6 +1932,7 @@ class RunnerPool:
             if runner.process.poll() is not None and not runner.cancelled:
                 self.crashes[name] += 1
             runner.stopping = True
+            self.retired = runner
             if self.runners.get(name) is runner:
                 del self.runners[name]
         self._stop(runner)
