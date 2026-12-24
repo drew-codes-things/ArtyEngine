@@ -1065,9 +1065,10 @@ def make_handler(engine: Engine):
         def _compare_guessing(self, model, request: dict) -> dict:
             try:
                 types = guesstest.checked_types(request.get("types"))
+                times_thinking = guesstest.checked_thinking(request.get("thinking", False))
             except ValueError as error:
                 raise ApiError(400, str(error)) from error
-            return guesstest.measure(engine.pool, model, types)
+            return guesstest.measure(engine.pool, model, types, times_thinking)
 
         def tune(self):
             self._run_test("tuning", self._tune_model)

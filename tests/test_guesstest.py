@@ -159,6 +159,27 @@ def test_extra_memory_is_what_guessing_adds(tmp_path, monkeypatch):
     assert (result["extra_card_mb"], result["extra_ram_mb"]) == (200, 20)
 
 
+@pytest.mark.parametrize("asked, timed", [({}, False), ({"thinking": True}, True)])
+def test_thinking_is_timed_beside_a_lookup_only_when_asked_for(tmp_path, asked, timed):
+    running = RunningEngine(tmp_path, {}, runner_binary=str(runtime_binary(tmp_path)), auto_ctx=False)
+    try:
+        fake_the_machine(running.engine.pool)
+        running.engine.pool.launcher = GuessingLauncher(Answers())
+        found = http_json(f"{running.url}/api/guess-test", {"model": MODEL, **asked})
+        assert (guesstest.THINKING in found["kinds"]) is timed
+    finally:
+        running.close()
+
+
+def test_a_wish_for_thinking_that_is_no_switch_is_refused(tmp_path):
+    running = RunningEngine(tmp_path, {})
+    try:
+        status, answer = error_of(lambda: http_json(f"{running.url}/api/guess-test", {"model": MODEL, "thinking": "yes"}))
+        assert status == 400 and "thinking must be true or false" in answer["error"]
+    finally:
+        running.close()
+
+
 def test_only_one_test_runs_at_a_time(tmp_path):
     pool, launcher = make_pool(tmp_path)
     with pool.test_lock, pytest.raises(LoadTestRefused, match="already running"):

@@ -260,12 +260,18 @@ def checked_types(value) -> list | None:
     raise ValueError("types must be a list of the types to compare, by the names the runtime's help lists")
 
 
-def measure(pool: RunnerPool, model, types: list | None = None) -> dict:
+def checked_thinking(value) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("thinking must be true or false")
+    return value
+
+
+def measure(pool: RunnerPool, model, types: list | None = None, times_thinking: bool = False) -> dict:
     with pool._test_turn(GUESS_TEST, partial(pool.read_runtime_help, model)):
-        return _measure(pool, model, types)
+        return _measure(pool, model, types, times_thinking)
 
 
-def _measure(pool: RunnerPool, model, types: list | None) -> dict:
+def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool) -> dict:
     plan = pool.plan(model, None)
     pool._check_chosen_cards(plan)
     plan = pool._on_installed_runtime(plan)
@@ -280,7 +286,7 @@ def _measure(pool: RunnerPool, model, types: list | None) -> dict:
     plan = replace(plan, thread_choice=pool._thread_choice(plan))
     slots = slots_of(pool.config, plan)
     arm = partial(run_arm, pool, estimate=estimate, slots=slots,
-                  times_thinking=any(lookup.value.startswith(DRAFTER_PREFIX) for lookup in lookups))
+                  times_thinking=times_thinking or any(lookup.value.startswith(DRAFTER_PREFIX) for lookup in lookups))
     result = {"model": model.name, "runtime_arguments": list(lookups[0].arguments), "recorded": False, "interrupted": ""}
     without = replace(plan, speculative=SpeculativeSettings(), draft_path=None, guess=Guess())
     try:
@@ -332,8 +338,8 @@ def compared(arm, without: LaunchPlan, with_types: dict[str, LaunchPlan]) -> dic
     return {kind: failed.get(kind) or judged(rounds[kind]) for kind in with_types}
 
 
-def measured(base_url: str, model: str, types: list | None = None) -> dict:
-    asked = {"model": model, **({"types": types} if types else {})}
+def measured(base_url: str, model: str, types: list | None = None, times_thinking: bool = False) -> dict:
+    asked = {"model": model, **({"types": types} if types else {}), **({"thinking": True} if times_thinking else {})}
     request = urllib.request.Request(f"{base_url.rstrip('/')}/api/guess-test", data=json.dumps(asked).encode(),
                                      headers=client_headers(), method="POST")
     with urllib.request.urlopen(request, timeout=WHOLE_TEST_TIMEOUT_SECONDS) as response:
@@ -366,12 +372,14 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--type", action="append", dest="types", metavar="TYPE",
                         help="a type of guessing the runtime's help lists; give it again for more (default: the lookup in "
                              "the chat and every drafter this model can use)")
+    parser.add_argument("--thinking", action="store_true",
+                        help="time thinking as a kind of text of its own also when no drafter is compared")
     parser.add_argument("--json", action="store_true", help="print the engine's whole answer as JSON")
     parser.add_argument("--engine", default="", help="the engine's address (default: the listen address in the engine config)")
     arguments = parser.parse_args(argv)
     base_url = arguments.engine or f"http://{load_config().listen}"
     try:
-        answer = measured(base_url, arguments.model, arguments.types)
+        answer = measured(base_url, arguments.model, arguments.types, arguments.thinking)
     except urllib.error.HTTPError as error:
         print(f"not measured: {error_text(error)}", file=sys.stderr)
         return 1
