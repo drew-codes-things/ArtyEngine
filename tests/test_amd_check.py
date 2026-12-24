@@ -1250,6 +1250,14 @@ def test_the_space_check_and_the_texts_follow_the_measured_size_of_amd_s_package
         assert not re.search(r"assum\w+ (?:at )?(?:an )?(?:assumed )?3 GB|several GB|17 GB", text), name
 
 
+def test_the_rented_guide_names_the_models_and_what_the_real_run_found_about_the_machine():
+    guide = (REPO / "tools" / "amd-rented.md").read_text()
+    for part in ("hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0", "hf.co/nomic-ai/nomic-embed-text-v1.5-GGUF:F16",
+                 "hf.co/Qwen/Qwen3-VL-2B-Instruct-GGUF:Q4_K_M", "bash -s", "without a shell", "WebGL2"):
+        assert part in guide, part
+    assert "No such run has been done" not in guide
+
+
 def called_for_downloads(rig: Rig) -> list[str]:
     return [call for call in rig.curl_calls() if "/releases/download/" in call]
 

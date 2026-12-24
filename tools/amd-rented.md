@@ -1,8 +1,8 @@
 # Running the AMD check on a rented container
 
 For a Linux container on a Windows machine (WSL2) that lends out its AMD card and is paid by the second. The check and
-its steps are described in [docs/amd-check.md](../docs/amd-check.md). **No such run has been done yet.** Follow the list
-in order; `<...>` is yours to fill in.
+its steps are described in [docs/amd-check.md](../docs/amd-check.md). What one such run showed is in
+[docs/amd.md](../docs/amd.md). Follow the list in order; `<...>` is yours to fill in.
 
 ## 1. Before you pay
 
@@ -12,7 +12,8 @@ in order; `<...>` is yours to fill in.
 - The offer's disk: 12 GB free for the run below; AMD's packages were about 0.75 GB to download and 3.1 GB on disk
   ([sizes](#packages-sizes-and-minutes)). Add the size of a `--big-model`.
 - The offer's network speed: at 100 Mbit/s the downloads take many paid minutes.
-- Choose the three models and write out the commands of steps 2 and 3 with them.
+- The provider's machine page needs a browser with WebGL2.
+- The three models are named in step 2; write out the commands of steps 2 and 3 before you start.
 - Make sure the machine can get the branch. If it isn't on the main branch yet, `--branch <branch>` in step 2 picks it, and
   it must be pushed to the repository you clone from. Without a public branch, pack it on your own machine:
 
@@ -26,6 +27,14 @@ Start the rental and log in as root. If you packed a bundle, send it from your o
 
 ```bash
 scp -P <port> arty-engine.bundle root@<machine>:
+```
+
+A one-off command, as in `ssh -p <port> root@<machine> <command>`, runs on the rented machine without a shell, so `cd`,
+`export`, `&&` and redirects do not work in it. Log in and type the commands below, or send them as a script through
+`bash -s`:
+
+```bash
+ssh -p <port> root@<machine> bash -s < <script>
 ```
 
 Install the system packages and clone. With a bundle, write `arty-engine.bundle` in place of the repository address:
@@ -46,7 +55,7 @@ rocminfo | grep gfx
 Then let the check look, which downloads no runtime, package or model:
 
 ```bash
-export AMD_CHECK_CHAT_MODEL=hf.co/<owner>/<repo>:<quant> AMD_CHECK_EMBED_MODEL=hf.co/<owner>/<repo>:<quant> AMD_CHECK_VISION_MODEL=hf.co/<owner>/<repo>:<quant>
+export AMD_CHECK_CHAT_MODEL=hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0 AMD_CHECK_EMBED_MODEL=hf.co/nomic-ai/nomic-embed-text-v1.5-GGUF:F16 AMD_CHECK_VISION_MODEL=hf.co/Qwen/Qwen3-VL-2B-Instruct-GGUF:Q4_K_M
 tools/amd-check.sh --stop-after detect --downloads ../amd-downloads
 ```
 
