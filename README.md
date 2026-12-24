@@ -41,6 +41,7 @@ from Hugging Face and runs speculative decoding, behind one HTTP API.**
 | [docs/amd-check.md](docs/amd-check.md) | The check to run on a machine with an AMD card |
 | [docs/arty-integration.md](docs/arty-integration.md) | `arty-backend.sh`, `site.env`, the drop-ins Arty uses |
 | [docs/bench.md](docs/bench.md) | The bench helpers and `bench/bench.py` |
+| [docs/tested-on.md](docs/tested-on.md) | The longest useful prompt per model, from real runs |
 
 ---
 
