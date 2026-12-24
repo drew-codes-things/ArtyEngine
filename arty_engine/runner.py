@@ -31,7 +31,7 @@ from .durations import FOREVER, parse_keep_alive
 from .extras import KEY_ENDING, ExtraRuntimes, needed_environment
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
-from .guessahead import Guess, GuessAhead
+from .guessahead import Guess, GuessAhead, installed_server
 from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
 from .model_settings import (AUTO_PARALLEL, BY_LAYER, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, INSIDE_LAYERS, LIST_SEPARATOR,
@@ -1617,17 +1617,16 @@ class RunnerPool:
     def _split_pair(self, plan: LaunchPlan, mode: str) -> tuple[str, str, list[str]] | None:
         if mode not in INSIDE_LAYERS or self.extras.is_extra(plan.runtime_name) or plan.model.is_embedding:
             return None
+        installed = installed_server(plan.runtime)
+        if installed is None:
+            return None
+        binary, (size, modified_ns) = installed
         cache_types = cache_types_in(plan.extra_args, plan.run.get("kv_cache_type", self.config.kv_cache_type))
-        return loadmode.runtime_identity(plan.runtime_name, plan.runtime.runner_binary), mode, cache_types
+        return f"{binary.resolve()}|{size}|{modified_ns}", mode, cache_types
 
     def split_refusal(self, plan: LaunchPlan, mode: str = "") -> str:
         pair = self._split_pair(plan, mode or split_mode_of(plan))
         return split_refusal(*pair[1:]) if pair and self.refused_splits.holds(*pair) else ""
-
-    def _note_refused_split(self, plan: LaunchPlan, runtime_log: str) -> None:
-        pair = self._split_pair(plan, split_mode_of(plan))
-        if pair and says_it_refuses(runtime_log):
-            self.refused_splits.note(*pair)
 
     def _by_layers_if_refused(self, plan: LaunchPlan) -> LaunchPlan:
         refusal = self.split_refusal(replace(plan, tuned=TunedChoice()))
@@ -2214,6 +2213,7 @@ class RunnerPool:
         logs.mkdir(parents=True, exist_ok=True)
         log_path = self._log_path(plan.model.name)
         log_offset = size_of(log_path)
+        split_pair = self._split_pair(plan, split_mode_of(plan))
         environment = wsl.runtime_environment(library_folders(plan), self.backend.name)
         is_extra = self.extras.is_extra(plan.runtime_name)
         if is_extra:
@@ -2262,8 +2262,8 @@ class RunnerPool:
                 slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError as error:
                 self._stop(runner)
-                if isinstance(error, RunnerExited):
-                    self._note_refused_split(plan, text_from(log_path, log_offset))
+                if split_pair and isinstance(error, RunnerExited) and says_it_refuses(text_from(log_path, log_offset)):
+                    self.refused_splits.note(*split_pair)
                 raise
             except Exception as error:
                 self._stop(runner)

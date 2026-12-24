@@ -672,8 +672,9 @@ card and computer. Through WSL it is unknown.
 Which cache types a split refuses is not known beforehand, so the engine finds out when the runtime starts. When it exits
 with `row` or `tensor`, the model is loaded by layers instead, and the engine log and `split_note` in `/api/ps` say so. When
 the runtime's log names the split and the cache as the reason, that pair is kept in `state_dir/refused_splits.json` for
-that runtime release: later loads go straight to layers, tuning skips the cache type and `gpu-layout` suggests layers.
-To try such a pair again, remove the file with the engine stopped.
+that runtime program (its path, size and time): later loads go straight to layers, tuning skips the cache type and
+`gpu-layout` suggests layers. An updated runtime is asked again. To try such a pair again with the same one, remove the
+file with the engine stopped.
 
 ## Remote models (outside OpenAI-compatible servers)
 

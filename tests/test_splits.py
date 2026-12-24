@@ -1,22 +1,36 @@
 import io
+import os
 
 import pytest
 
 from arty_engine import store
 from arty_engine.config import Config
+from arty_engine.gpu import GpuMemory
 from arty_engine.runner import SPLIT_MODE_VARIABLE, LoadError
 from arty_engine.server import ps_entry
 from arty_engine.splits import SplitRefusals, says_it_refuses
-from test_tuning import (PINNED, TimedRuntime, load_once, make_pool, save_winner, tried_values, tuned, value_of, why_skipped)
+from test_tuning import (CARD_THAT_HOLDS_IT, PINNED, TimedRuntime, load_once, make_pool, save_winner, tried_values, tuned, value_of,
+                         why_skipped)
 
 MADE_UP_REFUSAL = b"error: this split mode is not available with a cache of this type\n"
 BY_TENSOR = {"model_settings": {"mix": {"split_mode": "tensor"}}}
+REFUSED_FILE = "state/refused_splits.json"
 CARDS = [{"id": "GPU-aa", "weight": 1}, {"id": "GPU-bb", "weight": 1}]
 
 
 @pytest.fixture(autouse=True)
 def folders_that_need_no_sync(monkeypatch):
     monkeypatch.setattr(store, "sync_folder", lambda folder: None)
+
+
+def split_pool(tmp_path, launcher=None, folder=PINNED, cards=2, **settings):
+    server = tmp_path / folder / "arty-runtime-server"
+    if not server.exists():
+        server.parent.mkdir(parents=True)
+        server.write_text("runtime")
+    pool, launcher = make_pool(tmp_path, launcher, folder=folder, **settings)
+    pool.memories = lambda: [GpuMemory(total_mb=12288, used_mb=12288 - CARD_THAT_HOLDS_IT)] * cards
+    return pool, launcher
 
 
 def last_split(arguments):
@@ -42,31 +56,60 @@ class SplitRuntime(TimedRuntime):
 
 
 def test_a_refused_split_falls_back_to_layers_and_is_remembered(tmp_path):
-    pool, launcher = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
     runner = load_once(pool)
     assert launcher.tried == [("tensor", "q8_0"), ("layer", "q8_0")] and runner.alive
     assert "split_mode tensor and cache type q8_0" in ps_entry(runner)["split_note"]
     pool.shutdown()
-    pool, launcher = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
     assert "split_mode tensor and cache type q8_0" in load_once(pool).plan.split_note
     assert launcher.tried == [("layer", "q8_0")]
     pool.shutdown()
 
 
 def test_another_cache_type_or_another_runtime_release_is_still_tried(tmp_path):
-    pool, _ = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    pool, _ = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
     load_once(pool)
     pool.shutdown()
-    pool, launcher = make_pool(tmp_path, SplitRuntime(), kv_cache_type="f16", **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), kv_cache_type="f16", **BY_TENSOR)
     assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "f16")]
     pool.shutdown()
-    pool, launcher = make_pool(tmp_path, SplitRuntime(refused=()), folder=f"{PINNED}-next", **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(refused=()), folder=f"{PINNED}-next", **BY_TENSOR)
+    assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "q8_0")]
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("content, modified_ns", [("a newer runtime", 1), ("runtime", 2)])
+def test_a_runtime_updated_in_place_is_asked_again(tmp_path, content, modified_ns):
+    pool, _ = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    server = tmp_path / PINNED / "arty-runtime-server"
+    os.utime(server, ns=(1, 1))
+    load_once(pool)
+    pool.shutdown()
+    server.write_text(content)
+    os.utime(server, ns=(modified_ns, modified_ns))
+    pool, launcher = split_pool(tmp_path, SplitRuntime(refused=()), **BY_TENSOR)
+    assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "q8_0")]
+    pool.shutdown()
+
+
+def test_a_runtime_updated_while_it_refuses_is_asked_again(tmp_path):
+    server = tmp_path / PINNED / "arty-runtime-server"
+
+    class UpdatedRuntime(SplitRuntime):
+        def __call__(self, arguments, **kwargs):
+            server.write_text("a newer runtime")
+            return super().__call__(arguments, **kwargs)
+    pool, _ = split_pool(tmp_path, UpdatedRuntime(), **BY_TENSOR)
+    load_once(pool)
+    pool.shutdown()
+    pool, launcher = split_pool(tmp_path, SplitRuntime(refused=()), **BY_TENSOR)
     assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "q8_0")]
     pool.shutdown()
 
 
 def test_a_failed_start_without_a_clear_refusal_falls_back_but_is_not_remembered(tmp_path):
-    pool, launcher = make_pool(tmp_path, SplitRuntime(says=b"out of memory\n"), **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(says=b"out of memory\n"), **BY_TENSOR)
     assert "did not start with split_mode tensor" in load_once(pool).plan.split_note
     assert launcher.tried == [("tensor", "q8_0"), ("layer", "q8_0")]
     assert not (tmp_path / "state" / "refused_splits.json").exists()
@@ -76,7 +119,7 @@ def test_a_failed_start_without_a_clear_refusal_falls_back_but_is_not_remembered
 @pytest.mark.parametrize("settings, starts", [(BY_TENSOR, ["tensor", "layer"]), ({}, [None]),
                                               ({"model_settings": {"mix": {"split_mode": "layer"}}}, ["layer"])])
 def test_a_model_that_never_starts_still_fails(tmp_path, settings, starts):
-    pool, launcher = make_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), **settings)
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), **settings)
     with pytest.raises(LoadError, match="exited with 1"):
         load_once(pool)
     assert [last_split(command) for command in launcher.commands] == starts
@@ -84,18 +127,18 @@ def test_a_model_that_never_starts_still_fails(tmp_path, settings, starts):
 
 
 def test_a_split_named_in_extra_args_or_the_environment_falls_back_too(tmp_path, monkeypatch):
-    pool, launcher = make_pool(tmp_path, SplitRuntime(), extra_args={"mix": ["--split-mode", "tensor", "-sm", "row"]})
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), extra_args={"mix": ["--split-mode", "tensor", "-sm", "row"]})
     assert "split_mode row" in load_once(pool).plan.split_note
     assert launcher.tried == [("row", "q8_0"), ("layer", "q8_0")]
     pool.shutdown()
     monkeypatch.setenv(SPLIT_MODE_VARIABLE, "tensor")
-    pool, launcher = make_pool(tmp_path, TimedRuntime(fails=lambda arguments: last_split(arguments) is None))
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: last_split(arguments) is None))
     assert load_once(pool).alive and [last_split(command) for command in launcher.commands] == [None, "layer"]
     pool.shutdown()
 
 
 def test_the_tuning_measures_by_layers_once_the_split_is_refused(tmp_path):
-    pool, launcher = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
     result = tuned(pool)
     assert result["recorded"] and result["tries"][0].get("failed") is None
     assert launcher.tried[0] == ("tensor", "q8_0") and {split for split, _ in launcher.tried[1:]} == {"layer"}
@@ -103,7 +146,7 @@ def test_the_tuning_measures_by_layers_once_the_split_is_refused(tmp_path):
 
 
 def test_the_tuning_skips_a_cache_type_the_split_is_known_to_refuse(tmp_path):
-    pool, launcher = make_pool(tmp_path, SplitRuntime(refused=("f16",)), **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(refused=("f16",)), **BY_TENSOR)
     first = tuned(pool)
     assert "f16" in str(tried_values(first, "cache_type")) and launcher.tried.count(("tensor", "f16")) == 1
     second = tuned(pool)
@@ -113,7 +156,7 @@ def test_the_tuning_skips_a_cache_type_the_split_is_known_to_refuse(tmp_path):
 
 
 def test_a_saved_tuning_with_a_refused_cache_type_is_used_without_it(tmp_path):
-    pool, launcher = make_pool(tmp_path, SplitRuntime(refused=("f16",)), **BY_TENSOR)
+    pool, launcher = split_pool(tmp_path, SplitRuntime(refused=("f16",)), **BY_TENSOR)
     tuned(pool)
     save_winner(pool, {"kv_cache_type": "f16", "batch": 2048, "ubatch": 2048})
     runner = load_once(pool)

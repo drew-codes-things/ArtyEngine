@@ -253,9 +253,12 @@ def test_an_unknown_link_keeps_the_split_by_layers_and_says_so(engine_for):
     assert set(answer["model_settings"]["qwen3:14b"]) == {"gpu"}
 
 
-def test_a_split_this_runtime_refused_is_not_suggested(engine_for):
+def test_a_split_this_runtime_refused_is_not_suggested(engine_for, tmp_path):
     running = split_over_twins(engine_for, {BIG: FAST, SMALL: FAST})
     pool = running.engine.pool
+    server = tmp_path / "arty-runtime-server"
+    server.write_text("runtime")
+    pool.config.runner_binary = str(server)
     plan = pool.plan(pool.store.get("qwen3:14b"), 4096)
     pool.refused_splits.note(*pool._split_pair(plan, "tensor"))
     entry = by_model(suggestion(running))["qwen3:14b"]
