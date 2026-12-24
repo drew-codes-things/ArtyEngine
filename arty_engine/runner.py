@@ -83,6 +83,7 @@ TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?
 COMPACT_SEPARATORS = 'separators=(",", ":")'
 RUNTIME_VARIABLE_PREFIX = f"{LIBRARY_WORD.upper()}_ARG_"
 CARD_VARIABLE_PREFIXES = ("CUDA_", "HIP_", "ROCR_", "HSA_")
+CHECK_HINT = "python3 -m arty_engine check, run on the engine's machine with its settings file, says what is missing"
 
 
 class LoadError(RuntimeError):
@@ -2169,7 +2170,13 @@ class RunnerPool:
             launcher = self.extra_launcher if is_extra else self.launcher
             if is_extra and (problem := self.extras.start_problem(plan.runtime_name)):
                 raise LoadError(f"{plan.runtime_name} cannot be started: {problem}")
-            process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
+            try:
+                process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
+            except OSError as error:
+                if is_extra:
+                    raise
+                log.error("the model runtime %s could not be started: %s", arguments[0], error.strerror)
+                raise LoadError(f"the model runtime could not be started ({error.strerror}); {CHECK_HINT}") from error
             runner = Runner(plan=plan, port=port, process=process, estimate_mb=estimate, process_memory=self.process_memory,
                             api_key=api_key, key_file=key_file, slots=slots_the_runtime_gets(self.config, plan),
                             cards_at_launch=cards_at_launch, is_extra=is_extra)
