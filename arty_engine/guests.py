@@ -1,9 +1,11 @@
+import io
 import json
 import logging
 import re
 import select
 import threading
 import time
+from collections import Counter
 from http.server import ThreadingHTTPServer
 
 from .carryon import carried_turn
@@ -18,7 +20,9 @@ GUEST_KEY = ApiKey("guests", "guests")
 NO_SUCH_MODEL = "there is no such model here"
 SERVER_NAME = "server"
 MOST_CONNECTIONS = 32
+SPARE_CONNECTIONS = 4
 READ_SECONDS = 15
+HEADER_SECONDS = 10
 BODY_SECONDS = 30
 WRITE_SECONDS = 30
 WRITE_SECONDS_ONCE_STOPPED = 1
@@ -35,28 +39,59 @@ class GuestServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = MOST_CONNECTIONS
 
-    def __init__(self, address, handler):
-        self.places = threading.BoundedSemaphore(MOST_CONNECTIONS)
+    def __init__(self, address, handler, most_per_caller: int):
+        self.most_per_caller = most_per_caller
+        self.lock = threading.Lock()
+        self.connected: Counter[str] = Counter()
         super().__init__(address, handler)
 
+    def takes_a_place(self, caller: str) -> bool:
+        with self.lock:
+            has_room = self.connected.total() < MOST_CONNECTIONS and self.connected[caller] < self.most_per_caller
+            self.connected[caller] += has_room
+            self.connected += Counter()
+            return has_room
+
+    def gives_its_place_back(self, caller: str) -> None:
+        with self.lock:
+            self.connected -= Counter([caller])
+
     def process_request(self, request, client_address):
-        if not self.places.acquire(blocking=False):
+        if not self.takes_a_place(client_address[0]):
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self.places.release()
+            self.gives_its_place_back(client_address[0])
             raise
 
     def process_request_thread(self, request, client_address):
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self.places.release()
+            self.gives_its_place_back(client_address[0])
 
     def handle_error(self, request, client_address):
         log.info("a guest's connection from %s broke off", client_address[0])
+
+
+class GuestReader(io.RawIOBase):
+    def __init__(self, connection, seconds: float):
+        self.connection = connection
+        self.allow(seconds)
+
+    def allow(self, seconds: float) -> None:
+        self.deadline = time.monotonic() + seconds
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        left = self.deadline - time.monotonic()
+        if left <= 0 or not select.select([self.connection], [], [], min(left, READ_SECONDS))[0]:
+            raise TimeoutError("the guest did not send its request in time")
+        return self.connection.recv_into(buffer)
 
 
 class GuestWriter:
@@ -99,6 +134,9 @@ def make_guest_handler(engine, handler):
         def setup(self):
             super().setup()
             self.began = time.monotonic()
+            self.rfile.close()
+            self.reader = GuestReader(self.connection, HEADER_SECONDS)
+            self.rfile = io.BufferedReader(self.reader)
             self.wfile = GuestWriter(self.connection, lambda: self.turn is not None and self.turn.stopped)
 
         def _refusal(self, listen: str = "") -> str:
@@ -131,14 +169,14 @@ def make_guest_handler(engine, handler):
             return clean_request(asked, door.limits["max_tokens"])
 
         def _read_in_time(self, length: int) -> bytes:
-            parts, deadline = [], time.monotonic() + BODY_SECONDS
-            while length:
-                part = self.rfile.read1(min(length, READ_BYTES)) if time.monotonic() < deadline else b""
-                if not part:
-                    raise ConnectionResetError("the guest did not send its whole request in time")
-                parts.append(part)
-                length -= len(part)
-            return b"".join(parts)
+            self.reader.allow(BODY_SECONDS)
+            try:
+                body = self.rfile.read(length)
+            except TimeoutError as error:
+                raise ConnectionResetError(str(error)) from error
+            if len(body) < length:
+                raise ConnectionResetError("the guest did not send its whole request")
+            return body
 
         def _open_models(self) -> dict[str, str]:
             installed = {model.name for model in engine.listed_models() if not model.is_embedding}
@@ -199,7 +237,7 @@ def open_door(engine, address: tuple[str, int], handler) -> GuestServer | None:
     door: GuestDoor = engine.guests
     try:
         door.key()
-        server = GuestServer(address, make_guest_handler(engine, handler))
+        server = GuestServer(address, make_guest_handler(engine, handler), door.limits["max_per_caller"] + SPARE_CONNECTIONS)
     except (NoKey, OSError, OverflowError) as error:
         door.close(str(error))
         log.error("the guests' door stays closed: %s", error)

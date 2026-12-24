@@ -13,7 +13,7 @@ from arty_engine import guests, server, turns
 from arty_engine.config import Config
 from arty_engine.guestdoor import GuestDoor
 from arty_engine.guestrequest import MOST_REPEATS, MOST_REPEATS_IN_ALL, MOST_SCHEMA_PARTS, Unwelcome, clean_request
-from arty_engine.guests import OTHER_WORDS, PLAIN_WORDS, GuestWriter
+from arty_engine.guests import MOST_CONNECTIONS, OTHER_WORDS, PLAIN_WORDS, SPARE_CONNECTIONS, GuestServer, GuestWriter
 from engine_harness import RunningEngine, http_json
 from stand_in_model import StandInModel
 from test_carryon import SCRIPTS, STORY, WEATHER, owner
@@ -256,6 +256,61 @@ def test_the_schemas_of_all_tools_are_counted_together():
 def test_a_number_of_no_usable_size_is_refused(name, value):
     with pytest.raises(Unwelcome, match=name):
         clean_request({"messages": HELLO, name: value}, 50)
+
+
+def knocking(door, text: str = "GET ") -> socket.socket:
+    connection = socket.create_connection(door.address, timeout=WAIT_SECONDS)
+    connection.sendall(text.encode())
+    return connection
+
+
+def dripped_until_closed(connection: socket.socket, drop: bytes) -> float:
+    began = time.monotonic()
+    connection.settimeout(0.05)
+    while time.monotonic() - began < WAIT_SECONDS:
+        try:
+            connection.sendall(drop)
+            if not connection.recv(4096):
+                break
+        except TimeoutError:
+            continue
+        except OSError:
+            break
+    connection.close()
+    return time.monotonic() - began
+
+
+def test_headers_sent_a_drop_at_a_time_are_not_waited_for(opened, monkeypatch):
+    monkeypatch.setattr(guests, "HEADER_SECONDS", 1)
+    assert 0.5 < dripped_until_closed(knocking(opened(), "GET / HTTP/1.1\r\nX: "), b"x") < 3
+
+
+def test_a_body_sent_a_drop_at_a_time_is_not_waited_for(opened, monkeypatch):
+    monkeypatch.setattr(guests, "BODY_SECONDS", 1)
+    door = opened()
+    connection = knocking(door, f"POST {CHAT} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {KEY}\r\nContent-Length: 90000\r\n\r\n")
+    assert 0.5 < dripped_until_closed(connection, b" ") < 3
+    until(lambda: door.status()["door"]["requests"] == 0, "the slow guest kept its place")
+
+
+def test_one_address_cannot_take_every_place_at_the_door(opened):
+    door = opened(limits={"max_per_caller": 2})
+    held = [knocking(door) for _ in range(2 + SPARE_CONNECTIONS)]
+    until(lambda: door.server.connected.total() == len(held), "the connections never got in")
+    refused = knocking(door)
+    assert refused.recv(1) == b""
+    assert door.server.takes_a_place("192.0.2.7")
+    for connection in [*held, refused]:
+        connection.close()
+    until(lambda: door.server.connected == {"192.0.2.7": 1}, "a place was not given back")
+    assert door.ask(MODELS)[0] == 200
+
+
+def test_the_connections_of_all_addresses_are_limited():
+    server = GuestServer(("127.0.0.1", 0), None, 2)
+    let_in = [server.takes_a_place(f"192.0.2.{number}") for number in range(MOST_CONNECTIONS + 1)]
+    server.server_close()
+    assert let_in == [True] * MOST_CONNECTIONS + [False]
 
 
 def test_length_and_size_are_limited(opened):

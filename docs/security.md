@@ -85,6 +85,9 @@ address out of guests' reach. The door speaks plain HTTP: put it on this machine
 something that adds TLS. Requests with the `Origin` of another web page, and on a loopback address those for another
 `Host`, are refused as on the engine's own address.
 
+A connection has 10 seconds for its headers and 30 for its body. The door holds 32 connections at once, and of one
+address `max_per_caller` and four more, so a stranger needs several addresses to keep others out.
+
 Everyone with the key is one group: the limit per caller goes by address, so callers behind one address share it. What
 guests write goes to the same runtime process as everything else, and guests can tell from the speed of answers
 whether the machine is in use.
