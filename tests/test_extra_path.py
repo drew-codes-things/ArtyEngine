@@ -64,7 +64,8 @@ def test_a_folder_where_others_may_only_add_is_fine_above_the_program_but_not_be
     (tmp_path / "one").chmod(0o1777)
     assert extrapath.program_problem(path) == ""
     (tmp_path / "one" / "two").chmod(0o1777)
-    assert "others can write to its folder" in extrapath.program_problem(path)
+    problem = extrapath.program_problem(path)
+    assert "others can write to its folder" in problem and "move the program" in problem and "chmod" not in problem
 
 
 @ON_LINUX
@@ -78,6 +79,36 @@ def test_every_folder_a_link_leads_through_is_checked(tmp_path, opened):
     assert extrapath.program_problem(tmp_path / "links" / "first") == ""
     (tmp_path / opened).chmod(0o777)
     assert str(tmp_path / opened) in extrapath.program_problem(tmp_path / "links" / "first")
+
+
+@ON_LINUX
+@pytest.mark.parametrize("opened", ["one's own", "one's own/two", "one's own/two/program"])
+def test_a_refusal_names_the_folder_and_the_command_that_puts_it_right(tmp_path, opened):
+    path = program_in(tmp_path / "one's own" / "two")
+    (tmp_path / opened).chmod(0o777)
+    problem = extrapath.program_problem(path)
+    assert str(tmp_path / opened) in problem.partition(";")[0]
+    subprocess.run(problem.partition("to put it right: ")[2], shell=True, check=True)
+    assert extrapath.program_problem(path) == ""
+
+
+def give_to_someone_else(monkeypatch, path: Path) -> None:
+    def changed(read):
+        def status_of(asked, **options):
+            found = read(asked, **options)
+            return os.stat_result((*found[:4], found.st_uid + 1, *found[5:])) if asked == path else found
+        return status_of
+    monkeypatch.setattr(Path, "stat", changed(Path.stat))
+    monkeypatch.setattr(Path, "lstat", changed(Path.lstat))
+
+
+@ON_LINUX
+@pytest.mark.parametrize("given", ["one", "one/two", "one/two/program"])
+def test_a_folder_or_program_of_someone_else_is_refused(tmp_path, monkeypatch, given):
+    path = program_in(tmp_path / "one" / "two")
+    assert extrapath.program_problem(path, must_be_own=False) == ""
+    give_to_someone_else(monkeypatch, tmp_path / given)
+    assert f"sudo chown {os.getuid()} {tmp_path / given}" in extrapath.program_problem(path, must_be_own=False)
 
 
 @ON_LINUX
@@ -115,7 +146,7 @@ def test_the_interpreter_of_a_script_is_checked(tmp_path, monkeypatch, through_e
     path = program_in(tmp_path / "bin", text="#!/usr/bin/env -S own-python -I\n" if through_env else f"#!{interpreter}\n")
     assert extrapath.program_problem(path) == ""
     interpreter.chmod(0o777)
-    assert extrapath.program_problem(path) == f"others can write to {interpreter}"
+    assert extrapath.program_problem(path) == f"others can write to {interpreter}; to put it right: chmod go-w {interpreter}"
 
 
 @ON_LINUX

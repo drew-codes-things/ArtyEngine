@@ -189,8 +189,20 @@ def followed(path: Path) -> tuple[Path, list[Path], list[Path]]:
     return current, list(dict.fromkeys(folders)), links
 
 
+def remedy(path: Path) -> str:
+    if os.name == "nt":
+        return ""
+    status, user = path.stat(), os.getuid()
+    as_root = "" if user in (ROOT_USER, status.st_uid) else "sudo "
+    if status.st_uid not in (ROOT_USER, user):
+        return f"; it belongs to someone else, to take it over: {as_root}chown {user} {shlex.quote(str(path))}"
+    if status.st_mode & stat.S_ISVTX:
+        return "; it is shared by design, so move the program to a folder of your own"
+    return f"; to put it right: {as_root}chmod go-w {shlex.quote(str(path))}"
+
+
 def folder_problem(folder: Path) -> str:
-    return f"others can write to its folder {folder}" if ownership(folder)[1] else ""
+    return f"others can write to its folder {folder}{remedy(folder)}" if ownership(folder)[1] else ""
 
 
 def way_problem(path: Path) -> str:
@@ -203,7 +215,7 @@ def way_problem(path: Path) -> str:
             return f"the link {link} on the way to it belongs to someone else"
     for folder in folders:
         if others_can_replace_in(folder):
-            return f"others can replace what is in {folder}, a folder on the way to it"
+            return f"others can replace what is in {folder}, a folder on the way to it{remedy(folder)}"
     return ""
 
 
@@ -238,7 +250,7 @@ def file_problem(path: Path, must_be_own: bool = False) -> str:
     is_own, others_can_write = ownership(real)
     if must_be_own and not is_own:
         return f"{path} does not belong to the user the engine runs as"
-    return f"others can write to {path}" if others_can_write else way_problem(path)
+    return f"others can write to {path}{remedy(real)}" if others_can_write else way_problem(path)
 
 
 def program_problem(path: Path, must_be_own: bool = True) -> str:
