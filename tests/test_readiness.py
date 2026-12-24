@@ -207,6 +207,16 @@ def test_the_check_notes_a_cuda_runtime_without_its_libraries(tmp_path, monkeypa
     assert [finding.state for finding in readiness.cuda_library_findings(backend)] == noted
 
 
+@pytest.mark.parametrize("card", ["cuda", "vulkan"])
+def test_the_check_says_when_a_card_has_the_processor_s_build(engine, card):
+    engine.install_stand_in()
+    engine.write_settings(gpu_backend=card)
+    finished = engine.check()
+    line = lines_of(finished)["runtime"]
+    assert line.startswith("note") and "is the linux-x64 build, for the processor only" in line and f"--platform linux-{card}" in line
+    assert "library_path" not in lines_of(finished) and "CUDA runtime" not in finished.stdout
+
+
 def test_the_check_says_what_is_wrong_with_the_settings(engine):
     engine.write_settings(stroe=1)
     finished = engine.check()

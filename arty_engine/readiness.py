@@ -85,12 +85,20 @@ def runtime_finding(config: Config, backend: Backend) -> Finding:
         return Finding(MISSING, "runtime", f"{binary} does not work as a model runtime, asked for its version: {problem}; add the folder "
                                            "of a library it misses to library_path, or install it again with "
                                            f"{install_command(backend)} --replace")
+    if backend.name != CPU and is_processor_build(binary):
+        return Finding(NOTE, "runtime", f"{binary} is the {BUILD_FOR[CPU]} build, for the processor only, so models do not use the card "
+                                        f"({backend.name}, {backend.reason}); {install_command(backend)} gets the build for it; "
+                                        f"it answers {version}")
     return Finding(OK, "runtime", f"{binary}, for {backend.name} ({backend.reason}); it answers {version}")
+
+
+def is_processor_build(binary: Path) -> bool:
+    return binary.resolve().parent.name.endswith(f"-{BUILD_FOR[CPU]}")
 
 
 def cuda_library_findings(backend: Backend) -> list[Finding]:
     binary = Path(locate_binary(backend.runner_binary, SERVER))
-    if backend.name != CUDA or not binary.is_file():
+    if backend.name != CUDA or not binary.is_file() or is_processor_build(binary):
         return []
     folders = [binary.resolve().parent, *map(Path, backend.library_path)]
     if any(has_cuda_library(folder) for folder in folders) or ctypes.util.find_library(CUDA_LIBRARY):
