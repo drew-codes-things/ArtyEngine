@@ -44,7 +44,7 @@ from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_libr
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
-from .splits import SplitRefusals, names_one_kind_of_model, refused_part
+from .splits import Refusal, SplitRefusals, refusal_in
 from .stopping import STOP_POLL_SECONDS, StopSignals, end_process
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .timedask import ask_within, seconds_left
@@ -1795,10 +1795,11 @@ class RunnerPool:
         pair = self._split_pair(plan, split_mode_of(plan)) if self._uses_expert_cache(plan) else None
         return expert_cache_refusal(pair[1]) if pair and self._is_refused(plan, pair, EXPERT_CACHE) else ""
 
-    def _note_refusal(self, plan: LaunchPlan, pair: tuple[str, str, list[str]], part: str, runtime_log: str) -> None:
+    def _note_refusal(self, plan: LaunchPlan, pair: tuple[str, str, list[str]], refusal: Refusal) -> None:
         runtime, mode, cache_types = pair
+        part = refusal.part
         details = cache_types if part == CACHE_TYPE else []
-        if part == SPLIT_MODE or names_one_kind_of_model(runtime_log, part, plan.model.architecture):
+        if part == SPLIT_MODE or refusal.names_one_kind_of_model:
             details = [*details, plan.model.architecture]
         self.refused_splits.note(runtime, mode, details, part)
         if part == EXPERT_CACHE and plan.extra_args and not self._uses_expert_cache(plan):
@@ -2484,10 +2485,10 @@ class RunnerPool:
             except LoadError as error:
                 self._stop(runner)
                 runtime_log = text_from(log_path, log_offset) if split_pair and isinstance(error, RunnerExited) else ""
-                part = refused_part(runtime_log, plan.model.architecture)
-                if part:
-                    self._note_refusal(plan, split_pair, part, runtime_log)
-                if part == EXPERT_CACHE and self._uses_expert_cache(plan):
+                refusal = refusal_in(runtime_log, plan.model.architecture)
+                if refusal:
+                    self._note_refusal(plan, split_pair, refusal)
+                if refusal and refusal.part == EXPERT_CACHE and self._uses_expert_cache(plan):
                     raise ExpertCacheRefused(str(error)) from error
                 raise
             except Exception as error:

@@ -3,6 +3,7 @@ import logging
 import re
 import threading
 from pathlib import Path
+from typing import NamedTuple
 
 from .model_settings import KV_CACHE_TYPES, SPLIT_MODE
 from .tuning import CACHE_TYPE, EXPERT_CACHE, write_json
@@ -77,15 +78,23 @@ def clear_refusals(runtime_log: str, architecture: str = "") -> list[tuple[str, 
     return found
 
 
-def refused_part(runtime_log: str, architecture: str = "") -> str:
-    refused = {part for part, _ in clear_refusals(runtime_log, architecture)}
-    return next((part for part in (EXPERT_CACHE, CACHE_TYPE, SPLIT_MODE) if part in refused), "")
+class Refusal(NamedTuple):
+    part: str
+    names_one_kind_of_model: bool
 
 
-def names_one_kind_of_model(runtime_log: str, part: str, architecture: str) -> bool:
-    named = re.compile(rf"(?<![a-z0-9]){re.escape(architecture)}(?![a-z0-9])", re.IGNORECASE) if architecture else NAMES_A_KIND_OF_MODEL
-    return all(NAMES_A_KIND_OF_MODEL.search(line) or named.search(line)
-               for refused, line in clear_refusals(runtime_log, architecture) if refused == part)
+def refusal_in(runtime_log: str, architecture: str = "") -> Refusal | None:
+    refusals = clear_refusals(runtime_log, architecture)
+    for part in (EXPERT_CACHE, CACHE_TYPE, SPLIT_MODE):
+        if lines := [line for refused, line in refusals if refused == part]:
+            return Refusal(part, all(names_a_kind_of_model(line, architecture) for line in lines))
+    return None
+
+
+def names_a_kind_of_model(line: str, architecture: str) -> bool:
+    if NAMES_A_KIND_OF_MODEL.search(line):
+        return True
+    return bool(architecture and re.search(rf"(?<![a-z0-9]){re.escape(architecture)}(?![a-z0-9])", line, re.IGNORECASE))
 
 
 class SplitRefusals:

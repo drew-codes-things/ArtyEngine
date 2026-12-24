@@ -4,13 +4,13 @@ from dataclasses import replace
 
 import pytest
 
-from arty_engine import store, tuning
+from arty_engine import splits, store, tuning
 from arty_engine.config import Config
 from arty_engine.gpu import Card, GpuMemory
 from arty_engine.model_settings import SPLIT_MODE
 from arty_engine.runner import SPLIT_MODE_VARIABLE, LoadError
 from arty_engine.server import ps_entry
-from arty_engine.splits import SplitRefusals, names_one_kind_of_model, refused_part
+from arty_engine.splits import SplitRefusals, refusal_in
 from arty_engine.tuning import CACHE_TYPE, EXPERT_CACHE
 from test_tuning import (CARD_THAT_HOLDS_IT, PINNED, TimedRuntime, load_once, make_pool, save_winner, tried_values, tuned, value_of,
                          why_skipped)
@@ -35,6 +35,11 @@ def split_pool(tmp_path, launcher=None, folder=PINNED, cards=2, **settings):
     pool, launcher = make_pool(tmp_path, launcher, folder=folder, **settings)
     pool.memories = lambda: [GpuMemory(total_mb=12288, used_mb=12288 - CARD_THAT_HOLDS_IT)] * cards
     return pool, launcher
+
+
+def refused_part(runtime_log, architecture=""):
+    refusal = refusal_in(runtime_log, architecture)
+    return refusal.part if refusal else ""
 
 
 def last_split(arguments):
@@ -572,7 +577,7 @@ def test_a_refusal_of_the_arguments_beside_buffers_is_not_asked_again_after_a_re
      EXPERT_CACHE, False),
 ])
 def test_a_refusal_that_names_a_kind_of_model_is_told_from_one_for_all(line, part, names_one):
-    assert refused_part(line, "rwkv7") == part and names_one_kind_of_model(line, part, "rwkv7") == names_one
+    assert refusal_in(line, "rwkv7") == (part, names_one)
 
 
 def test_a_lack_of_memory_is_tried_again_after_a_restart(tmp_path):
@@ -583,6 +588,15 @@ def test_a_lack_of_memory_is_tried_again_after_a_restart(tmp_path):
         pool, launcher = split_pool(tmp_path, SplitRuntime(refused=()), **BY_TENSOR)
         assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "q8_0")]
         pool.shutdown()
+
+
+def test_the_log_of_a_refused_start_is_looked_through_once(tmp_path, monkeypatch):
+    looked_through, look_through = [], splits.clear_refusals
+    monkeypatch.setattr(splits, "clear_refusals", lambda *arguments: looked_through.append(arguments) or look_through(*arguments))
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    load_once(pool)
+    assert launcher.tried == [("tensor", "q8_0"), ("layer", "q8_0")] and len(looked_through) == 1
+    pool.shutdown()
 
 
 def test_the_part_named_most_exactly_is_the_refused_one():
