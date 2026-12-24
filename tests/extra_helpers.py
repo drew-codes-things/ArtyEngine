@@ -1,9 +1,12 @@
 import hashlib
 import io
 import json
+import os
 import tarfile
 import zipfile
+from types import SimpleNamespace
 
+from arty_engine import extrapath
 from arty_engine.extracatalogue import read_entry
 from arty_engine.extrafacts import CardFacts, MachineFacts
 
@@ -35,12 +38,12 @@ def zipped(files: dict) -> bytes:
     return data.getvalue()
 
 
-def tarred(files: dict) -> bytes:
+def tarred(files: dict, mode: int = 0o644) -> bytes:
     data = io.BytesIO()
     with tarfile.open(fileobj=data, mode="w:gz") as bundle:
         for name, content in files.items():
             member = tarfile.TarInfo(name)
-            member.size = len(content)
+            member.size, member.mode = len(content), mode
             bundle.addfile(member, io.BytesIO(content))
     return data.getvalue()
 
@@ -55,6 +58,18 @@ def entry_of(number: int = 1, requirements=(), packages=(), launch=None, **chang
               "official_project": PROJECT, "version": "1.0", "summary": "an example", "requirements": list(requirements),
               "packages": list(packages), "launch": launch, **changes}
     return read_entry(json.loads(json.dumps(values)))
+
+
+def list_accounts(monkeypatch, tmp_path, user_id=None, group_id=None, group_name: str = "me", members=(), others=(),
+                  sources: str = "passwd: files systemd\ngroup: files\n") -> None:
+    user_id, group_id = user_id or os.getuid(), group_id or os.getgid()
+    users = [SimpleNamespace(pw_name="me", pw_uid=user_id, pw_gid=group_id),
+             *(SimpleNamespace(pw_name=name, pw_uid=user_id + 1, pw_gid=group_id) for name in others)]
+    groups = [SimpleNamespace(gr_name=group_name, gr_gid=group_id, gr_mem=list(members))]
+    (tmp_path / "sources").write_text(sources)
+    monkeypatch.setattr(extrapath, "ACCOUNT_SOURCES", tmp_path / "sources")
+    monkeypatch.setattr(extrapath, "pwd", SimpleNamespace(getpwall=lambda: users))
+    monkeypatch.setattr(extrapath, "grp", SimpleNamespace(getgrall=lambda: groups))
 
 
 class Served:

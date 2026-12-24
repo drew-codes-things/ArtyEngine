@@ -1,9 +1,16 @@
 import ctypes
 import os
 import re
+import shlex
 import shutil
 import stat
 from pathlib import Path
+
+try:
+    import grp
+    import pwd
+except ImportError:
+    grp = pwd = None
 
 ROOT_USER = 0
 WRITABLE_BY_OTHERS = stat.S_IWGRP | stat.S_IWOTH
@@ -26,6 +33,9 @@ SCRIPT_MARK = b"#!"
 LONGEST_FIRST_LINE = 4096
 FINDS_PROGRAMS = "env"
 ENVIRONMENT_FILE, BASE_FOLDER = "pyvenv.cfg", "home"
+ACCOUNT_SOURCES = Path("/etc/nsswitch.conf")
+FULLY_LISTED_SOURCES = {"files", "compat", "systemd"}
+ACCESS_LISTS = {"system.posix_acl_access", "system.nfs4_acl"}
 
 
 def can_write(rights: str) -> bool:
@@ -102,11 +112,44 @@ def windows_sddl(path: Path) -> str:
         kernel.LocalFree(descriptor)
 
 
+def every_account_is_listed() -> bool:
+    lines = (line.partition("#")[0].partition(":") for line in ACCOUNT_SOURCES.read_text(errors="replace").splitlines())
+    sources = {name.strip(): set(words.split()) for name, _, words in lines}
+    return all(sources.get(kind) and sources[kind] <= FULLY_LISTED_SOURCES for kind in ("passwd", "group"))
+
+
+def is_private_group(group_id: int, owner_id: int) -> bool:
+    try:
+        if not every_account_is_listed():
+            return False
+        users, groups = pwd.getpwall(), [group for group in grp.getgrall() if group.gr_gid == group_id]
+    except OSError:
+        return False
+    owner_names = {user.pw_name for user in users if user.pw_uid == owner_id}
+    members = {name for group in groups for name in group.gr_mem} | {user.pw_name for user in users if user.pw_gid == group_id}
+    is_named_after_owner = group_id == owner_id or any(group.gr_name in owner_names for group in groups)
+    return bool(owner_names and groups) and is_named_after_owner and members <= owner_names
+
+
+def has_no_access_list(path: Path) -> bool:
+    try:
+        return ACCESS_LISTS.isdisjoint(os.listxattr(path))
+    except (AttributeError, OSError):
+        return False
+
+
+def is_open_to_others(path: Path, status: os.stat_result) -> bool:
+    if status.st_mode & stat.S_IWOTH:
+        return True
+    is_open_to_group = bool(status.st_mode & stat.S_IWGRP)
+    return is_open_to_group and not (is_private_group(status.st_gid, status.st_uid) and has_no_access_list(path))
+
+
 def ownership(path: Path) -> tuple[bool, bool]:
     if os.name == "nt":
         return windows_access(windows_sddl(path), windows_user())
     status, user = path.stat(), os.getuid()
-    return status.st_uid == user, status.st_uid not in (ROOT_USER, user) or bool(status.st_mode & WRITABLE_BY_OTHERS)
+    return status.st_uid == user, status.st_uid not in (ROOT_USER, user) or is_open_to_others(path, status)
 
 
 def others_can_replace_in(folder: Path) -> bool:
@@ -114,7 +157,7 @@ def others_can_replace_in(folder: Path) -> bool:
         return windows_access(windows_sddl(folder), windows_user(), can_replace)[1]
     status = folder.stat()
     is_trusted = status.st_uid in (ROOT_USER, os.getuid())
-    return not is_trusted or bool(status.st_mode & WRITABLE_BY_OTHERS and not status.st_mode & stat.S_ISVTX)
+    return not is_trusted or (not status.st_mode & stat.S_ISVTX and is_open_to_others(folder, status))
 
 
 def is_link(path: Path) -> bool:

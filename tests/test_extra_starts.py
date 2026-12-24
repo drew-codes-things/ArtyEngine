@@ -4,6 +4,7 @@ import os
 import signal
 import subprocess
 import sys
+import tarfile
 import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,7 +25,7 @@ from arty_engine.runner import FOREVER, RunnerPool
 from arty_engine.scrub import HIDDEN
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
-from extra_helpers import LAUNCH, SERVER, Served, entry_of, machine, needs, package_of
+from extra_helpers import LAUNCH, SERVER, Served, entry_of, list_accounts, machine, needs, package_of, tarred
 from fake_runner import FakeLauncher
 from fake_store import build_store
 from stand_in_runtime import is_gone, is_listening
@@ -220,6 +221,41 @@ def test_the_python_of_a_script_and_its_folders_must_be_closed_to_others(tmp_pat
     assert extras.problem_with(entry) == ""
     (tmp_path / "own" / opened).chmod(0o777)
     assert "others can" in extras.problem_with(entry)
+
+
+def unpacked_in_a_new_folder(tmp_path) -> tuple[str, Path]:
+    program, archive = read_catalogue()["extra-2"].launch.binary, tmp_path / "extra.tar.gz"
+    archive.write_bytes(tarred({f"release/bin/{program}": b"#!/bin/sh\n"}, 0o755))
+    (tmp_path / "extra").mkdir()
+    with tarfile.open(archive) as bundle:
+        bundle.extractall(tmp_path / "extra", filter="data")
+    return "extra-2", tmp_path / "extra" / "release" / "bin" / program
+
+
+def cloned_with_an_environment(tmp_path) -> tuple[str, Path]:
+    origin, clone = tmp_path / "origin", tmp_path / "extra" / "clone"
+    script = Path(read_catalogue()["extra-3"].launch.script)
+    (origin / script).parent.mkdir(parents=True)
+    (origin / script).write_text("")
+    for command in (["init", "-q"], ["add", "."],
+                    ["-c", "user.name=me", "-c", "user.email=me@example.org", "-c", "commit.gpgsign=false", "commit", "-qm", "one"]):
+        subprocess.run(["git", "-C", str(origin), *command], check=True)
+    clone.parent.mkdir()
+    subprocess.run(["git", "clone", "-q", str(origin), str(clone)], check=True)
+    environment = (clone / PYTHON).parent.parent
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(environment)], check=True)
+    return "extra-3", clone / script
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="only Linux gives a user a private group")
+@pytest.mark.parametrize("umask", [0o002, 0o022, 0o077])
+@pytest.mark.parametrize("set_up", [unpacked_in_a_new_folder, cloned_with_an_environment])
+def test_an_own_install_is_taken_whatever_the_umask_of_the_login_is(tmp_path, monkeypatch, umask, set_up):
+    os.umask(umask)
+    list_accounts(monkeypatch, tmp_path)
+    runtime_id, path = set_up(tmp_path)
+    extras = extras_with(tmp_path, runtime_id, extra_runtime_paths={runtime_id: str(path)})
+    assert extras.problem_with(extras.catalogue[runtime_id]) == ""
 
 
 @pytest.mark.parametrize("opened", ["base/python", "base"])

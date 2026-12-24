@@ -557,7 +557,9 @@ follow the projects' own pages and were never tried with the real programs.
   to its folder, or to replace a folder above it, up to the root. The same holds for every program the start needs, which
   may also belong to root: the Python of `extra-3`, the one its `pyvenv.cfg` names, and the interpreter in the first line
   of a script. Links are followed, and every folder they lead through is checked. A folder such as `/tmp`, where others
-  can add files but not replace yours, is fine above the program, not as its own folder. Other files the program loads
+  can add files but not replace yours, is fine above the program, not as its own folder. On Linux your own private group
+  may write (the group with your name or id that nobody else is in, which many systems give every new file): the engine
+  accepts it only when it can list every account and no access list is set on the file. Other files the program loads
   by itself, such as its libraries, are not checked. The engine checks this when the list is read, at every pick and at
   every start; restart it after changing the path. A runtime installed from here is checked the same way.
 - **The model's file decides.** `GET /api/extra-runtimes?model=<model>` also greys out every runtime that can't read that

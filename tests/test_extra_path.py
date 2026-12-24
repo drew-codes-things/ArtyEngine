@@ -1,10 +1,13 @@
 import os
+import struct
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from arty_engine import extrapath
+from extra_helpers import list_accounts
 
 ME = "S-1-5-21-1-2-3-1001"
 ONLY_MINE = f"O:{ME}G:SYD:PAI(A;;FA;;;SY)(A;;FA;;;BA)(A;ID;FA;;;{ME})"
@@ -47,7 +50,8 @@ def program_in(folder: Path, name: str = "program", text: str = "") -> Path:
 @ON_LINUX
 @pytest.mark.parametrize("opened", ["one", "one/two", "one/two/three"])
 @pytest.mark.parametrize("mode", [0o777, 0o775])
-def test_every_folder_up_to_the_root_is_checked(tmp_path, opened, mode):
+def test_every_folder_up_to_the_root_is_checked(tmp_path, monkeypatch, opened, mode):
+    list_accounts(monkeypatch, tmp_path, members=["someone"])
     path = program_in(tmp_path / "one" / "two" / "three")
     assert extrapath.program_problem(path) == ""
     (tmp_path / opened).chmod(mode)
@@ -162,8 +166,42 @@ def test_a_real_windows_file_is_read(tmp_path):
 
 @pytest.mark.skipif(os.name == "nt", reason="uses the permission bits of Linux and macOS")
 @pytest.mark.parametrize("mode, others_can_write", [(0o755, False), (0o775, True), (0o757, True)])
-def test_the_permission_bits_decide_elsewhere(tmp_path, mode, others_can_write):
+def test_the_permission_bits_decide_elsewhere(tmp_path, monkeypatch, mode, others_can_write):
+    list_accounts(monkeypatch, tmp_path, members=["someone"])
     path = tmp_path / "program"
     path.write_text("")
     path.chmod(mode)
     assert extrapath.ownership(path) == (True, others_can_write)
+
+
+NOBODY = 0xFFFFFFFF
+LETS_USER_65534_WRITE = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in (
+    (0x01, 7, NOBODY), (0x02, 7, 65534), (0x04, 5, NOBODY), (0x10, 7, NOBODY), (0x20, 5, NOBODY)))
+
+
+@pytest.mark.parametrize("accounts, found", [
+    ({}, True), ({"members": ["me"]}, True), ({"group_name": "staff", "group_id": 1000}, True), ({"group_name": "staff"}, False),
+    ({"members": ["someone"]}, False), ({"others": ["someone"]}, False), ({"sources": "passwd: files\n"}, False),
+    ({"sources": "passwd: files sss\ngroup: files\n"}, False), ({"sources": "passwd: files\ngroup: files ldap\n"}, False),
+])
+def test_a_private_group_has_the_owner_s_name_or_id_and_surely_nobody_else(tmp_path, monkeypatch, accounts, found):
+    accounts = {"user_id": 1000, "group_id": 5000, **accounts}
+    list_accounts(monkeypatch, tmp_path, **accounts)
+    assert extrapath.is_private_group(accounts["group_id"], 1000) is found
+    assert not extrapath.is_private_group(accounts["group_id"], 1001) and not extrapath.is_private_group(7000, 1000)
+    (tmp_path / "sources").unlink()
+    assert not extrapath.is_private_group(accounts["group_id"], 1000)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="sets an access list of Linux")
+@pytest.mark.parametrize("opened", ["one", "one/two", "one/two/program"])
+def test_the_owner_s_private_group_may_write_but_not_everyone_or_a_user_on_an_access_list(tmp_path, monkeypatch, opened):
+    list_accounts(monkeypatch, tmp_path)
+    path = program_in(tmp_path / "one" / "two")
+    (tmp_path / opened).chmod(0o775)
+    assert extrapath.program_problem(path) == ""
+    (tmp_path / opened).chmod(0o777)
+    assert str(tmp_path / opened) in extrapath.program_problem(path)
+    (tmp_path / opened).chmod(0o755)
+    os.setxattr(tmp_path / opened, "system.posix_acl_access", LETS_USER_65534_WRITE)
+    assert str(tmp_path / opened) in extrapath.program_problem(path)
