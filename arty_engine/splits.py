@@ -8,7 +8,9 @@ from .tuning import write_json
 
 log = logging.getLogger("arty-engine.splits")
 
-REFUSING_LINE = re.compile(r"(?=.*split)(?=.*(?:cache|kv))(?=.*(?:\bnot\b|unsupported|incompatible|cannot))", re.IGNORECASE)
+LACK_OF_MEMORY = r"\bmemory\b|out.?of\w*memory|alloc|vram"
+REFUSING_LINE = re.compile(rf"(?!.*(?:{LACK_OF_MEMORY}))(?=.*split)(?=.*(?:cache|kv))(?=.*(?:\bnot\b|unsupported|incompatible|cannot))",
+                           re.IGNORECASE)
 
 
 def says_it_refuses(runtime_log: str) -> bool:

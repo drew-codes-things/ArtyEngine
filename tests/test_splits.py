@@ -15,6 +15,7 @@ from test_tuning import (CARD_THAT_HOLDS_IT, PINNED, TimedRuntime, load_once, ma
 
 MADE_UP_REFUSAL = b"error: this split mode is not available with a cache of this type\n"
 BY_TENSOR = {"model_settings": {"mix": {"split_mode": "tensor"}}}
+OUT_OF_MEMORY = b"error: cannot allocate the kv cache for split 1: out of memory\n"
 REFUSED_FILE = "state/refused_splits.json"
 CARDS = [{"id": "GPU-aa", "weight": 1}, {"id": "GPU-bb", "weight": 1}]
 
@@ -257,3 +258,13 @@ def test_a_broken_file_of_refused_splits_starts_over(tmp_path, content):
 def test_only_a_line_that_names_the_split_the_cache_and_a_refusal_counts():
     assert says_it_refuses(f"loading\n{MADE_UP_REFUSAL.decode()}")
     assert not says_it_refuses("split mode tensor\nkv cache of 40 MiB\nnot enough memory\n")
+
+
+@pytest.mark.parametrize("line", [OUT_OF_MEMORY.decode(), "split 1: could not allocate the kv cache", "kv cache of split 1 cannot get VRAM",
+                                  "split 1: kv cache not created: ErrorOutOfDeviceMemory"])
+def test_a_lack_of_memory_is_never_a_refusal(line):
+    assert not says_it_refuses(line)
+
+
+def test_a_function_name_with_memory_in_it_does_not_hide_a_refusal():
+    assert says_it_refuses("init_memory: split mode tensor and a quantized kv cache are not implemented together")
