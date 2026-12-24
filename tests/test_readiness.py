@@ -1,3 +1,5 @@
+import os
+import signal
 import socket
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -113,6 +115,20 @@ def test_the_check_stops_a_runtime_that_never_answers_with_everything_it_started
     while is_running(int(started.read_text())) and time.monotonic() < ends:
         time.sleep(0.05)
     assert not is_running(int(started.read_text()))
+
+
+@pytest.mark.parametrize("last_line, answer", [("echo version 7", ("version 7", "")), ("exec sleep 60", ("", "there was no answer within 1 seconds"))])
+def test_a_program_that_escaped_and_holds_the_output_does_not_hold_the_check(tmp_path, monkeypatch, last_line, answer):
+    server, escaped = tmp_path / "server", tmp_path / "escaped"
+    server.write_text(f"#!/bin/sh\nsetsid sh -c 'echo $$ > {escaped}; exec sleep 30' &\nwhile [ ! -s {escaped} ]; do sleep 0.01; done\n{last_line}\n")
+    server.chmod(0o755)
+    monkeypatch.setattr(readiness, "VERSION_TIMEOUT_SECONDS", 1)
+    started = time.monotonic()
+    try:
+        assert readiness.ask_version(server, Backend(name="cpu", reason="test", runner_binary=str(server), library_path=())) == answer
+        assert time.monotonic() - started < 10
+    finally:
+        os.kill(int(escaped.read_text()), signal.SIGKILL)
 
 
 def is_running(pid: int) -> bool:

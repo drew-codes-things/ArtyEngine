@@ -606,7 +606,7 @@ def fails_unexpectedly(*contexts: int):
     def fail_when(arguments):
         for context in contexts:
             if loads_with(context)(arguments):
-                raise OSError(f"no memory for {context}")
+                raise RuntimeError(f"no memory for {context}")
         return False
     return fail_when
 

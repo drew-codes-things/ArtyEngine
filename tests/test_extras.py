@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from arty_engine import extras as extras_module
-from arty_engine import extrascommand, runner, store
+from arty_engine import extrascommand, runner, store, wsl
 from arty_engine.config import Config
 from arty_engine.extrainstall import folder_of, install
 from arty_engine.extras import CHOICES_FILE, ExtraError, ExtraRuntimes
@@ -502,3 +502,8 @@ def test_a_disk_without_room_for_the_download_refuses_before_it_starts(tmp_path,
     extras = extras_on(tmp_path)
     monkeypatch.setattr(extras_module, "free_disk_mb", lambda folder: 0)
     assert refused(lambda: extras.install("extra-1", True)).status == 507 and extras.opener.asked == []
+
+
+def test_an_extra_runtime_hears_every_card_choice_of_the_owner():
+    chosen = dict.fromkeys(wsl.CARD_CHOICE_VARIABLES, "1")
+    assert extras_module.needed_environment({**chosen, "SECRET": "x"}) == chosen

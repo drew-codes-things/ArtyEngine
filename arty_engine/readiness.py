@@ -25,6 +25,7 @@ CUDA_LIBRARY = "cudart"
 PROBE_TIMEOUT_SECONDS = 2
 VERSION_QUESTION = "--version"
 VERSION_TIMEOUT_SECONDS = 10
+LAST_WORDS_SECONDS = 1
 VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
 MOST_QUOTED_CHARS = 200
 MOST_READ_BYTES = 65_536
@@ -55,36 +56,48 @@ def quoted_line(line: str) -> str:
     return "".join(character if character.isprintable() else " " for character in scrub(line)).strip()[:MOST_QUOTED_CHARS]
 
 
-def read_answer(process: ProcessGroup, has_expired: threading.Event) -> bytes:
-    def stop_late() -> None:
-        has_expired.set()
-        process.kill()
+def start_reading(process: ProcessGroup, answer: bytearray) -> threading.Thread:
+    own_end = os.dup(process.stdout.fileno())
 
-    timer = threading.Timer(VERSION_TIMEOUT_SECONDS, stop_late)
-    timer.start()
-    try:
-        output = process.stdout.read(MOST_READ_BYTES)
-        if len(output) == MOST_READ_BYTES:
+    def read() -> None:
+        try:
+            while len(answer) < MOST_READ_BYTES and (piece := os.read(own_end, MOST_READ_BYTES - len(answer))):
+                answer.extend(piece)
+        finally:
+            os.close(own_end)
+        if len(answer) == MOST_READ_BYTES:
             process.kill()
+
+    reader = threading.Thread(target=read, name="version-answer", daemon=True)
+    reader.start()
+    return reader
+
+
+def read_answer(process: ProcessGroup) -> tuple[bytes, bool]:
+    answer, is_late = bytearray(), False
+    reader = start_reading(process, answer)
+    try:
+        process.wait(VERSION_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired:
+        is_late = True
+        process.kill()
         process.wait()
-    finally:
-        timer.cancel()
-    return output
+    reader.join(LAST_WORDS_SECONDS)
+    return bytes(answer), is_late
 
 
 def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
     folders = [*backend.library_path, str(binary.resolve().parent)]
-    has_expired = threading.Event()
     try:
         with ProcessGroup([str(binary), VERSION_QUESTION], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                           env=runtime_environment(folders, backend.name), start_new_session=True) as process:
-            output = read_answer(process, has_expired)
+            output, is_late = read_answer(process)
     except OSError as error:
         return "", error.strerror or str(error)
-    if has_expired.is_set():
-        return "", f"there was no answer within {VERSION_TIMEOUT_SECONDS} seconds"
     if len(output) == MOST_READ_BYTES:
         return "", f"it wrote {MOST_READ_BYTES} bytes and more, which no runtime does"
+    if is_late:
+        return "", f"there was no answer within {VERSION_TIMEOUT_SECONDS} seconds"
     lines = [line for line in output.decode(errors="replace").splitlines() if line.strip()]
     version = next((line for line in lines if VERSION_LINE.search(line[:MOST_SEARCHED_CHARS])), "")
     if version and process.returncode == 0:
