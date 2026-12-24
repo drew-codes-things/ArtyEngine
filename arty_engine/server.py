@@ -32,6 +32,7 @@ from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
 from .gguf import GgufError
+from .guessahead import Guess
 from .hardware import FittedHardware, read_hardware
 from .keys import OWNER, KeyLimitReached, KeyRing, presented_key
 from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, NotForTheApi, RecentLog, RecentLogReader
@@ -559,16 +560,17 @@ class RunnerChat:
     base_url: str
     headers: dict | None = None
     turn: Turn | None = None
+    guess: Guess = Guess()
 
     @property
     def url(self) -> str:
         return f"{self.base_url}/v1/chat/completions"
 
     def post(self, body: dict) -> dict:
-        return post_json(self.url, body, headers=self.headers, turn=self.turn)
+        return post_json(self.url, {**body, **self.guess.fields_for(body)}, headers=self.headers, turn=self.turn)
 
     def stream(self, body: dict):
-        return stream_events(self.url, body, self.headers, self.turn)
+        return stream_events(self.url, {**body, **self.guess.fields_for(body)}, self.headers, self.turn)
 
 
 def runtime_release_name(binary: str) -> str:
@@ -1058,7 +1060,14 @@ def make_handler(engine: Engine):
             self._run_test("load test", lambda model, request: engine.pool.time_load_modes(model))
 
         def guess_test(self):
-            self._run_test("guess test", lambda model, request: guesstest.measure(engine.pool, model))
+            self._run_test("guess test", self._compare_guessing)
+
+        def _compare_guessing(self, model, request: dict) -> dict:
+            try:
+                types = guesstest.checked_types(request.get("types"))
+            except ValueError as error:
+                raise ApiError(400, str(error)) from error
+            return guesstest.measure(engine.pool, model, types)
 
         def tune(self):
             self._run_test("tuning", self._tune_model)
@@ -1328,7 +1337,7 @@ def make_handler(engine: Engine):
             def run(runner: Runner, load_seconds: float):
                 splitter = (translate.LeakSplitter(named_leaker=runner.plan.named_thinking_leaker)
                             if runner.plan.may_leak_thinking else None)
-                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn), load_seconds, splitter)
+                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn, runner.plan.guess), load_seconds, splitter)
                 engine.pool.prompts.note_setup(runner, marked, body, self._caller())
 
             engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder(), caller=self._caller())

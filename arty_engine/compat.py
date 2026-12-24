@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 from . import remote, streamcalls, toolcalls, translate
 from .keys import caller_of
 from .promptdisk import MARK_FIELD, MarkedPart, is_fixed_prompt_file, marked_part
-from .runner import UNRESTRICTED, RunnerGone, is_reranker
+from .runner import CHAT_ROUTE, UNRESTRICTED, RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
 from .store import TemplateDonors
 from .turns import PRIORITY_FIELD, Preempted, open_stoppable
@@ -539,11 +539,12 @@ class CompatRoutes:
 
     def _relay(self, model, request: dict, keep_alive, path: str, body: dict, turn=None, marked: MarkedPart | None = None) -> None:
         def run(runner, load_seconds):
+            sent = {**body, **runner.plan.guess.fields_for(body)} if path == CHAT_ROUTE else body
             if body.get("stream"):
-                self._relay_events(self._events_with_calls(runner, path, body, turn),
+                self._relay_events(self._events_with_calls(runner, path, sent, turn),
                                    stopped_event=stopped_completion(model.name, path))
             else:
-                self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, body, turn)))
+                self._send_json(200, self._engine_shaped(self._reply_with_calls(runner, path, sent, turn)))
             self.engine.pool.prompts.note_setup(runner, marked, body, self._caller())
         self._with_local(model, request, keep_alive, run, turn)
 

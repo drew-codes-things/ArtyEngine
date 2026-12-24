@@ -14,12 +14,16 @@ from .config import Runtime
 from .model_settings import GUESS_AHEAD
 from .runtime import SERVER, binary_in
 from .scrub import LIBRARY_WORD
+from .translate import THINKING_SWITCH
 
 log = logging.getLogger("arty-engine.guess-ahead")
 
 OFF, ON, AUTO = "off", "on", "auto"
 HELP_TIMEOUT_SECONDS = 30
-LOOKUP_PREFIX = "ngram-"
+LOOKUP_PREFIX, DRAFTER_PREFIX = "ngram-", "draft-"
+OWN_LAYERS_WORD = "mtp"
+NO_GUESSES = {"speculative.n_max": 0, "speculative.n_min": 0}
+RESTS_WHILE_THINKING = "rests_while_thinking"
 PREFERRED_LOOKUPS = ("ngram-mod", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-cache")
 OPTION_LINE = re.compile(r"^(?:-[\w-]+,\s+)*(--[\w-]+)\s+(\S+)")
 VALUE_SEPARATORS = re.compile(r"[,|\[\]{}<>()]+")
@@ -39,6 +43,8 @@ NOT_FOR_THE_PROCESSOR = "measured with the card, so it is not used for a load on
 NOT_FOR_PICTURES = "a model that reads pictures would be measured without them, so auto leaves it off"
 NO_RUNTIME = "the runtime is not installed where it is configured"
 NO_LOOKUP = "this runtime's help lists no lookup in the prompt, so nothing changes"
+NO_PREDICTION_LAYERS = "the model file carries no prediction layers"
+NO_DRAFT_MODEL = "it needs a second model, which speculative.draft names"
 HELP_UNREAD = "the runtime's help has not been read yet or could not be read; the next start of the model looks again"
 UNKNOWN_CARD = "the card or a file of the model cannot be told, so a measurement could not be voided when it changes"
 SET_ON = "switched on by the guess_ahead setting"
@@ -54,9 +60,13 @@ class Guess:
     why: str = ""
     arguments: tuple = ()
     is_settled: bool = False
+    rests_while_thinking: bool = False
 
     def describe(self) -> dict:
         return {"setting": self.setting, "on": bool(self.arguments), "why": self.why}
+
+    def fields_for(self, body: dict) -> dict:
+        return NO_GUESSES if self.rests_while_thinking and may_think(body) else {}
 
 
 @dataclass(frozen=True)
@@ -69,17 +79,45 @@ class Lookup:
         return (self.flag, self.value)
 
 
+@dataclass(frozen=True)
+class GuessTypes:
+    flag: str = ""
+    names: tuple = ()
+
+    @property
+    def lookup(self) -> Lookup | None:
+        lookups = [name for name in self.names if name.startswith(LOOKUP_PREFIX)]
+        preferred = next((name for name in PREFERRED_LOOKUPS if name in lookups), lookups[0] if lookups else "")
+        return Lookup(self.flag, preferred) if preferred else None
+
+
+def may_think(body: dict) -> bool:
+    switches = body.get("chat_template_kwargs")
+    return not isinstance(switches, dict) or switches.get(THINKING_SWITCH) is not False
+
+
+def uses_own_layers(name: str) -> bool:
+    return name.startswith(DRAFTER_PREFIX) and OWN_LAYERS_WORD in name
+
+
+def needs_draft_model(name: str) -> bool:
+    return name.startswith(DRAFTER_PREFIX) and not uses_own_layers(name)
+
+
 def lookup_in_help(help_text: str) -> Lookup | None:
+    return types_in_help(help_text).lookup
+
+
+def types_in_help(help_text: str) -> GuessTypes:
     for line in help_text.splitlines():
         matched = OPTION_LINE.match(line.strip())
         if not matched:
             continue
         flag, values = matched.groups()
-        offered = [value for value in VALUE_SEPARATORS.split(values) if value.startswith(LOOKUP_PREFIX)]
+        offered = [value for value in VALUE_SEPARATORS.split(values) if value.startswith((LOOKUP_PREFIX, DRAFTER_PREFIX))]
         if offered and VALUE_SEPARATORS.search(values):
-            preferred = next((value for value in PREFERRED_LOOKUPS if value in offered), offered[0])
-            return Lookup(flag, preferred)
-    return None
+            return GuessTypes(flag, tuple(dict.fromkeys(offered)))
+    return GuessTypes()
 
 
 def read_runtime_help(binary: str, library_path: list, backend: str = "") -> str:
@@ -129,11 +167,18 @@ def is_record(entry) -> bool:
 
 def is_read_help(entry) -> bool:
     return (isinstance(entry, dict) and isinstance(entry.get("stamp"), list) and are_arguments(entry.get("arguments"))
-            and len(entry["arguments"]) in (0, FLAG_AND_VALUE))
+            and len(entry["arguments"]) in (0, FLAG_AND_VALUE) and isinstance(entry.get("flag", ""), str)
+            and are_arguments(entry.get("types", [])))
 
 
 def are_arguments(value) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def type_obstacle(plan, name: str) -> str:
+    if uses_own_layers(name) and not plan.model.gguf.prediction_layers:
+        return NO_PREDICTION_LAYERS
+    return NO_DRAFT_MODEL if needs_draft_model(name) and plan.draft_path is None else ""
 
 
 class GuessRecords:
@@ -227,42 +272,69 @@ class GuessAhead:
         if changed:
             return Guess(AUTO, f"the measurement is void because the {' and the '.join(changed)} changed; "
                                f"run {COMMAND} {plan.model.name}")
-        return Guess(AUTO, record["why"], tuple(record["arguments"]) if record["helps"] else (), True)
+        return Guess(AUTO, record["why"], tuple(record["arguments"]) if record["helps"] else (), True,
+                     record.get(RESTS_WHILE_THINKING) is True)
 
-    def ruled_out(self, plan, setting: str, resolve=None) -> str:
+    def ruled_out(self, plan, setting: str, resolve=None, compares_draft_model: bool = False) -> str:
         if setting == OFF:
             return SET_OFF
         if plan.model.is_embedding:
             return NOT_FOR_EMBEDDINGS
-        if self.config.speculative_for(plan.model.name, resolve).enabled:
+        if self.config.speculative_for(plan.model.name, resolve).enabled and not compares_draft_model:
             return SPECULATIVE_WINS
         if set_by_hand(plan.extra_args):
             return ARGUMENTS_WIN
         return NOT_FOR_PICTURES if setting == AUTO and READS_PICTURES in plan.model.capabilities else ""
 
     def lookup_for(self, runtime: Runtime) -> tuple[Lookup | None, str]:
+        known, problem = self._read_help_of(runtime)
+        if problem:
+            return None, problem
+        return (Lookup(*known["arguments"]), "") if known["arguments"] else (None, NO_LOOKUP)
+
+    def types_for(self, runtime: Runtime) -> tuple[GuessTypes, str]:
+        known, problem = self._read_help_of(runtime)
+        if problem or "types" not in known:
+            return GuessTypes(), problem or HELP_UNREAD
+        return GuessTypes(known.get("flag", ""), tuple(known["types"])), ""
+
+    def _read_help_of(self, runtime: Runtime) -> tuple[dict, str]:
         found = installed_server(runtime)
         if found is None:
-            return None, NO_RUNTIME
+            return {}, NO_RUNTIME
         binary, stamped = found
         known = self.lookups.get(str(binary))
-        if known is None or known["stamp"] != stamped:
-            return None, HELP_UNREAD
-        return (Lookup(*known["arguments"]), "") if known["arguments"] else (None, NO_LOOKUP)
+        return (known, "") if known and known["stamp"] == stamped else ({}, HELP_UNREAD)
+
+    def types_to_compare(self, plan, wanted: list | None, resolve=None) -> tuple[list[Lookup], str]:
+        ruled_out = self.ruled_out(plan, AUTO, resolve, compares_draft_model=plan.draft_path is not None)
+        offered, unread = self.types_for(plan.runtime)
+        if ruled_out or unread:
+            return [], ruled_out or unread
+        for name in wanted or ():
+            if name not in offered.names:
+                return [], f"this runtime's help does not list {name}; it lists {', '.join(offered.names) or 'no type'}"
+            if obstacle := type_obstacle(plan, name):
+                return [], f"{name}: {obstacle}"
+        usual = [offered.lookup.value] if offered.lookup else []
+        drafters = [name for name in offered.names if name.startswith(DRAFTER_PREFIX) and not type_obstacle(plan, name)]
+        compared = list(dict.fromkeys(wanted or usual + drafters))
+        return [Lookup(offered.flag, name) for name in compared], "" if compared else NO_LOOKUP
 
     def learn_lookup(self, runtime: Runtime) -> None:
         with self.reading_help:
             found = installed_server(runtime)
-            if found is None or self.lookup_for(runtime)[1] != HELP_UNREAD:
+            if found is None or self.types_for(runtime)[1] != HELP_UNREAD:
                 return
             binary, stamped = found
             folders = [str(binary.resolve().parent), *runtime.library_path]
             try:
-                lookup = lookup_in_help(self.read_help(str(binary), folders))
+                offered = types_in_help(self.read_help(str(binary), folders))
             except (OSError, subprocess.SubprocessError) as error:
                 log.warning("could not read the help of %s: %s", binary, error)
                 return
-            self.lookups.note(str(binary), {"stamp": stamped, "arguments": list(lookup.arguments) if lookup else []})
+            self.lookups.note(str(binary), {"stamp": stamped, "arguments": list(offered.lookup.arguments) if offered.lookup else [],
+                                            "flag": offered.flag, "types": list(offered.names)})
 
     def note_measurement(self, name: str, entry: dict) -> None:
         self.records.note(name, entry)
