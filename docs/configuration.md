@@ -269,8 +269,20 @@ request is answered. Nothing is saved unless both hold:
 - the request marks its fixed part with `fixed_prompt` ([api.md](api.md#marking-the-fixed-prompt)).
 
 Only the marked text, and what the chat template puts before and between it, is read, saved and restored. It ends where
-the tokens are the same whatever follows. Tools are not part of the mark and are never saved, so with a template that
-writes the tools before the system message there is too little to save. Under 1,024 tokens nothing is saved.
+the tokens are the same whatever follows. Tools are saved only when the request marks them as fixed too (`"tools": true`).
+Without that, a template that writes the tools before the system message leaves too little to save. A template that writes
+them after the marked text ends the saved part before them, marked or not. Other tools, or the same ones in another order,
+are read afresh and saved as a state of their own. Under 1,024 tokens nothing is saved.
+
+A state without tools is common to every caller. One with tools belongs to the [API key](#api-keys) that marked them:
+
+- It is restored only by a load that a request with that key causes. The load that keeps the main model warm has no key,
+  so with `api_keys` set it restores only states without tools. Without `api_keys` every load restores either kind.
+- Another key that marks the same tools gets a state of its own, also a key with `manage` and the owner's key.
+- It is removed at the next start when the key is gone from the config or was made anew, when the key's `models` no longer
+  list the model, and when `api_keys` is switched on or off.
+- Marking needs no `manage`. Saving and restoring count towards neither `requests_per_minute` nor `max_concurrent`, and
+  the limits on files and size below are shared by all keys.
 
 Saving waits until the model has been idle for 60 s. The engine then has the runtime read the marked text alone into slot
 0 and save that slot. This takes the slot from the last chat, so that chat's next turn may be read again once. A request

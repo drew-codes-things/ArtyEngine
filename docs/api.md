@@ -139,13 +139,16 @@ switched that on for the model. It is an object with one of two counts:
 - `{"characters": 5200}`: the first 5,200 characters (Unicode code points) of the first message are fixed, and what
   follows in it is not.
 
+Add `"tools": true` when the request's `tools` are fixed too: the same ones in the same order each time. Without it they
+are never saved. It stands beside one of the two counts, not alone.
+
 ```json
 {"model": "qwen3:14b", "fixed_prompt": {"messages": 1},
  "messages": [{"role": "system", "content": "You are the house assistant. ..."}, {"role": "user", "content": "Hello"}]}
 ```
 
 Marked messages must be the `system` or `developer` messages the chat starts with, with a string as content. A mark on
-any other role, or one that covers more than there is, answers 400. The answer to a request does not depend on the mark,
+any other role, or one that covers more than there is, such as the tools of a request without any, answers 400. The answer to a request does not depend on the mark,
 and the mark is not passed on to the runtime or to a remote server. Other routes do not read it. What a caller promises
 with it is in [security.md](security.md#the-fixed-prompt-on-disk).
 
