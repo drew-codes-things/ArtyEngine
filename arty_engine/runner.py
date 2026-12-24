@@ -1023,7 +1023,7 @@ class RunnerPool:
         except (OSError, ValueError, RecursionError, http.client.HTTPException) as error:
             self._stop(runner)
             self._check_abandoned(runner)
-            raise LoadError(f"it started but did not answer: {hide(str(error), runner.api_key)}") from error
+            raise LoadError(f"it started but did not answer: {scrub(hide(str(error), runner.api_key))}") from error
         finally:
             with self.state:
                 self.loading.pop(id(runner), None)

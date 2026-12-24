@@ -12,7 +12,6 @@ from .extrafacts import MachineFacts, free_disk_mb, hardware_marks, read_facts
 from .extrainstall import MB, folder_of, install, terms
 from .extrapath import program_problem
 from .runtime import RuntimeInstallError, open_url
-from .scrub import scrub
 from .store import Model
 from .tuning import write_json
 
@@ -285,7 +284,6 @@ class ExtraRuntimes:
         return choice["runtime"]
 
     def go_back(self, model_name: str, runtime_id: str, why: str, resolve) -> None:
-        why = scrub(why)
         with self.lock:
             choice = configured_for(self.choices, model_name, resolve)
             if not choice or choice["went_back"] or choice["runtime"] != runtime_id:

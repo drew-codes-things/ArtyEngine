@@ -27,7 +27,7 @@ from arty_engine.extras import CHOICES_FILE, ExtraError, ExtraRuntimes
 from arty_engine.gpu import GpuMemory
 from arty_engine.processgroup import ProcessGroup
 from arty_engine.runner import FOREVER, RunnerPool
-from arty_engine.scrub import HIDDEN
+from arty_engine.scrub import HIDDEN, LIBRARY_WORD
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
 from extra_helpers import LAUNCH, SERVER, Served, entry_of, list_accounts, machine, needs, package_of, tarred
@@ -162,6 +162,27 @@ def test_an_answer_that_never_ends_does_not_keep_the_other_loads_waiting(tmp_pat
     assert is_free and [loaded.plan.runtime_name for loaded in stand_in.pool.loaded()] == ["default"]
     assert is_gone(stand_in.start["port"]) and is_gone(stand_in.start["child_port"])
     stand_in.pool.load_lock.release()
+    stand_in.pool.shutdown()
+
+
+def test_a_model_that_goes_back_names_the_real_folder(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    program = place_program(tmp_path / f"my {LIBRARY_WORD}.c{'p'}p", "extra-2")
+    stand_in.pool.extras.own_paths["extra-2"] = program
+    program.parent.chmod(0o777)
+    assert stand_in.load().plan.runtime_name == "default"
+    assert stand_in.why_it_went_back.endswith(f"to put it right: chmod go-w '{program.parent}'")
+    stand_in.pool.shutdown()
+
+
+def test_the_words_of_a_runtime_that_does_not_answer_are_made_neutral(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+
+    def refuse(*_):
+        raise OSError(f"{LIBRARY_WORD}_decode failed")
+    monkeypatch.setattr(runner, "check_it_is_closed_to_others", refuse)
+    assert stand_in.load().plan.runtime_name == "default"
+    assert stand_in.why_it_went_back == "it started but did not answer: runtime_decode failed"
     stand_in.pool.shutdown()
 
 
