@@ -6,7 +6,7 @@ import urllib.request
 
 import pytest
 
-from arty_engine import callers, cli, keys, server
+from arty_engine import callers, cli, compat, keys, server
 from arty_engine import runner as runner_module
 from arty_engine.config import Config
 from arty_engine.keys import KeyLimitReached, KeyRing, hash_of, parse_api_keys
@@ -575,6 +575,85 @@ def test_a_held_model_that_makes_way_for_its_new_files_during_the_failed_load_st
     assert shared.engine.pool.loaded() == [] and len(shared.launcher.launched) == 2
 
 
+def test_a_held_model_unloaded_while_it_still_answers_does_not_come_back(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    pool, shared.launcher.fail_when = shared.engine.pool, loads_with(2048)
+    answering = pool.borrow(CHAT)
+    asking = threading.Thread(target=ask_for_context, args=(shared, PLAIN, 2048))
+    asking.start()
+    deadline = time.monotonic() + 20
+    while not pool.is_awaited(CHAT) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    pool.unload(CHAT, rest=False)
+    pool.give_back(answering)
+    asking.join(20)
+    assert pool.loaded() == [] and len(shared.launcher.launched) == 2
+
+
+def fails_unexpectedly(*contexts: int):
+    def fail_when(arguments):
+        for context in contexts:
+            if loads_with(context)(arguments):
+                raise OSError(f"no memory for {context}")
+        return False
+    return fail_when
+
+
+def test_a_held_model_comes_back_after_a_failure_nobody_expected(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    shared.launcher.fail_when = fails_unexpectedly(2048)
+    status, answer = ask_for_context(shared, PLAIN, 2048)
+    assert status == 500 and "no memory for 2048" in answer["error"]
+    assert [runner.plan.ctx for runner in shared.engine.pool.loaded()] == [4096] and seconds_held(shared) == [3600]
+
+
+def test_a_failure_nobody_expected_on_the_way_back_leaves_the_first_error(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    shared.launcher.fail_when = fails_unexpectedly(2048, 4096)
+    status, answer = ask_for_context(shared, PLAIN, 2048)
+    assert status == 500 and "no memory for 2048" in answer["error"] and shared.engine.pool.loaded() == []
+
+
+def test_a_held_model_is_not_loaded_again_while_the_engine_stops(shared, caplog):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+
+    def fail_when(arguments):
+        shared.engine.pool.closing = True
+        return True
+    shared.launcher.fail_when = fail_when
+    assert ask_for_context(shared, PLAIN, 2048)[0] == 500
+    assert "loaded again as it was" not in caplog.text and shared.engine.pool.loaded() == []
+
+
+@pytest.mark.parametrize("change", [
+    lambda pool, runner, old: setattr(pool, "closing", True),
+    lambda pool, runner, old: setattr(runner, "abandoned", True),
+    lambda pool, runner, old: setattr(old, "unload_requested", True),
+    lambda pool, runner, old: old.held_until.update(other=time.monotonic()),
+], ids=["the engine stops", "it is called off", "it is unloaded", "the hold ends"])
+def test_a_held_model_nobody_wants_once_it_is_back_is_stopped(shared, monkeypatch, change):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    pool, shared.launcher.fail_when = shared.engine.pool, loads_with(2048)
+    old = pool.loaded()[0]
+    monkeypatch.setattr(pool, "_record_load", lambda runner, swap_seconds: change(pool, runner, old))
+    assert ask_for_context(shared, PLAIN, 2048)[0] == 500
+    assert pool.runners == {} and len(shared.launcher.launched) == 3
+    assert shared.launcher.launched[-1].returncode is not None
+
+
+def test_a_held_model_that_came_back_is_unloaded_at_the_end_of_its_hold(shared):
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    pool, shared.launcher.fail_when = shared.engine.pool, loads_with(2048)
+    end = time.monotonic() + 600
+    pool.loaded()[0].held_until["other"] = end
+    ask_for_context(shared, PLAIN, 2048)
+    back = pool.loaded()[0]
+    assert back.expires_at == pytest.approx(end, abs=1, rel=1e-12) and back.expires_wall == pytest.approx(time.time() + 600, abs=60, rel=1e-12)
+    back.expires_at = time.monotonic()
+    pool.reap_once()
+    assert pool.loaded() == []
+
+
 @pytest.mark.parametrize("path,body", [("/completion", {"prompt": "hi"}), ("/infill", {}), ("/v1/completions", {"prompt": "hi"}),
                                        ("/v1/chat/completions", {"messages": MESSAGES}), ("/v1/messages", {}), ("/v1/responses", {})])
 def test_only_a_managing_key_chooses_the_slot_that_answers(tmp_path, path, body):
@@ -622,6 +701,7 @@ WHOLE_ADAPTERS = [{"id": 0, "scale": 0.5, "path": "/srv/adapters/diary.gguf", "p
                              "default_generation_settings": {"n_ctx": 4096}}),
     ("/props", [OTHERS_TEXT], {}),
     ("/lora-adapters", WHOLE_ADAPTERS, [{"id": 0, "scale": 0.5}]),
+    ("/lora-adapters", {"prompt": OTHERS_TEXT}, []),
 ])
 def test_a_key_without_manage_reads_only_listed_fields_of_the_runtime(tmp_path, path, whole, listed):
     engine = RunningEngine(tmp_path, {path: {"json": whole}}, api_keys=KEYS, default_keep_alive="-1")
@@ -647,6 +727,12 @@ def test_a_key_without_manage_reads_only_listed_measurements(tmp_path):
         assert ask(engine, "/health", PLAIN) == (200, {"status": "ok"})
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("line", ["up:n_decode_total 7 dear diary", "# TYPE up:n_decode_total counter dear diary"])
+def test_a_measurement_with_more_behind_it_is_not_listed(line):
+    listed = line.removesuffix(" dear diary")
+    assert compat.public_metrics(f"{line}\n{listed}") == listed
 
 
 def test_a_key_without_manage_may_have_a_model_loaded_with_another_context(running):
