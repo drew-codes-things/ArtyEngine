@@ -10,6 +10,7 @@ WORK_DIR=${SLICE_WORK_DIR:-/srv/ai/arty-engine/src}
 MAIN_MODEL=${ARTY_MAIN_MODEL:-}
 BENCH_UNIT=arty-engine-test
 SLICE_ID="slice-$(date +%s)-$$"
+LOCK_REFUSED=3
 CONTROLLER_REFUSED=4
 NOT_CONFIGURED=5
 STOPPED_BEFORE_THE_START=143
@@ -29,9 +30,53 @@ exec {opener}<>"$pipes/slice" {slice_news}<"$pipes/slice" {slice_lives}>"$pipes/
 exec {opener}<>"$pipes/command" {command_news}<"$pipes/command" {command_lives}>"$pipes/command" {opener}>&-
 rm "$pipes/slice" "$pipes/command"
 rmdir "$pipes"
-if ! ( set -o noclobber; echo "arty-engine $(date +%s)" > $LOCK ) 2>/dev/null; then exit 3; fi
+start_of() {
+  local found fields
+  found=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
+  read -ra fields <<< "${found##*) }"
+  [[ ${fields[0]} != [ZX] ]] && echo "${fields[19]}"
+}
+living_owner() {
+  local owner
+  for owner in $(grep -oE '\b[0-9]+:[0-9]+\b' <<< "$1"); do
+    [ "$(start_of "${owner%:*}")" = "${owner#*:}" ] && echo "${owner%:*}" && return 0
+  done
+  return 1
+}
+take_lock() {
+  local held holder made
+  if held=$(cat "$LOCK" 2>/dev/null); then
+    if [[ ! $held =~ ^arty-engine\ .*\ [0-9]+:[0-9]+$ ]]; then
+      echo "not started: the lock $LOCK is held by \"$held\", which names no process; remove it only when nothing uses the card"
+      return 1
+    fi
+    if holder=$(living_owner "$held"); then
+      echo "not started: the lock $LOCK is held by process $holder ($held)"
+      return 1
+    fi
+    echo "the lock $LOCK was left by a slice that is gone ($held); taking it over"
+    rm -f "$LOCK"
+  fi
+  printf 'arty-engine %s %s %s' "$(date +%s)" "$SLICE_ID" "$$:$(start_of $$)" > "$LOCK.$$" && ln -T "$LOCK.$$" "$LOCK"
+  made=$?
+  rm -f "$LOCK.$$"
+  [ $made -eq 0 ] || echo "not started: the lock $LOCK cannot be made"
+  return $made
+}
+holds_lock() {
+  grep -qsF " $SLICE_ID " "$LOCK"
+}
+in_turn() {
+  ( flock 9 && "$@" ) 9< "$(dirname "$LOCK")"
+}
+name_owner() {
+  local start
+  start=$(start_of "$1") || return 0
+  ! holds_lock || printf ' %s' "$1:$start" >> "$LOCK"
+}
+in_turn take_lock >&2 || exit $LOCK_REFUSED
 drop_lock() {
-  grep -q '^arty-engine ' $LOCK && rm -f $LOCK
+  holds_lock && rm -f "$LOCK"
 }
 tell_controller() {
   [ "$CONTROLLER" = none ] && { echo skipped; return 0; }
@@ -81,6 +126,8 @@ guard() {
   set +m
   trap '' INT TERM HUP PIPE
   exec {slice_lives}>&- {command_lives}>&-
+  in_turn name_owner $BASHPID
+  holds_lock || exit 1
   local word value started="" ended=""
   while [ -z "$ended" ] && read -r -u $slice_news word value; do
     case $word in
@@ -131,6 +178,7 @@ if [ -z "$asked" ]; then
   set +m
   echo "started $command" >&$slice_lives
   [ -z "$asked" ] || note_signal "$asked"
+  in_turn name_owner $command
   exec {command_lives}>&-
   wait_through_signals $command
   ended_with=$status
