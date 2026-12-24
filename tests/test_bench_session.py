@@ -146,11 +146,13 @@ class Bench:
         return {**kept, "PATH": f"{self.tools}:{os.environ['PATH']}", stand_in_card.FOLDER: str(self.card_folder),
                 "PYTHONPATH": self.python_path}
 
-    def start(self, *options: str, models: str = SMALL) -> subprocess.Popen:
-        command = [sys.executable, str(REPOSITORY / "bench" / "session.py"), "--models", models, "--folder", str(self.folder), "--live-config",
+    def command(self, *options: str, models: str = SMALL) -> list[str]:
+        return [sys.executable, str(REPOSITORY / "bench" / "session.py"), "--models", models, "--folder", str(self.folder), "--live-config",
                    str(self.live_config), "--support", str(self.tmp_path / "support"), "--system-prompt", str(self.tmp_path / "prompt.md"),
                    "--num-ctx", "4096", "--context-lengths", "500", *options]
-        process = subprocess.Popen(command, env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+    def start(self, *options: str, models: str = SMALL) -> subprocess.Popen:
+        process = subprocess.Popen(self.command(*options, models=models), env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.started.append(process)
         return process
 
@@ -493,6 +495,48 @@ def test_a_live_service_that_cannot_be_asked_counts_as_in_use(bench):
     bench.live.engine.turns.status = lambda: "broken"
     code, said = bench.run("--steps", "sizes")
     assert code == 3 and "nobody can tell whether it is in use" in said and bench.launches() == []
+
+
+@pytest.mark.parametrize("kind", ["running", "waiting"])
+def test_a_request_to_the_live_service_counts_as_use_without_a_loaded_model(bench, kind):
+    queue = {"running": {"chat": 0}, "waiting": {"chat": 0}, **{kind: {"chat": 1, "voice": 1}}}
+    bench.live.engine.turns.status = lambda: queue
+    code, said = bench.run("--steps", "sizes")
+    assert code == 3 and "the live service is in use: 2 request(s)" in said and bench.launches() == [], said
+
+
+def test_the_live_extra_arguments_reach_the_runtime_and_a_change_forces_a_new_run(bench):
+    bench.settings(extra_args={SMALL: ["--made-up-option", "7"], BIG: ["--other"]})
+    step = bench.plan("--steps", "sizes").steps()[0]
+    assert step.config["extra_args"] == {SMALL: ["--made-up-option", "7"]}
+    assert bench.run("--steps", "sizes")[0] == 0
+    given = [launch["arguments"] for launch in bench.launches()]
+    assert given and all(arguments[arguments.index("--made-up-option") + 1] == "7" and "--other" not in arguments for arguments in given)
+    bench.settings(extra_args={SMALL: ["--made-up-option", "8"]})
+    assert session.unfinished(bench.records(), bench.plan("--steps", "sizes").steps()) == {step.id}
+
+
+def test_a_killed_slice_stops_the_session_and_the_live_model_comes_back_after_it(bench):
+    bench.runtime(waits=100)
+    port = bench.live.url.rpartition(":")[2]
+    slice_script = REPOSITORY / "tools" / "container" / "slice.sh"
+    script(bench.tools / "systemctl", "false")
+    environment = {**bench.environment, "SLICE_LOCK": str(bench.tmp_path / "gpu-lock"), "SLICE_ENGINE_PORT": port, "SLICE_CONTROLLER": "none",
+                   "SLICE_WORK_DIR": str(REPOSITORY), "ARTY_ENGINE_SITE": "", "ARTY_MAIN_MODEL": "qwen3:14b"}
+    process = subprocess.Popen(["bash", str(slice_script), *bench.command("--steps", "sizes")], env=environment, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL)
+    bench.started.append(process)
+    runtime = bench.wait_for_launch()["pid"]
+    process.kill()
+    ends = time.monotonic() + WAIT_SECONDS
+    while not bench.live.launcher.launched:
+        assert time.monotonic() < ends
+        time.sleep(0.02)
+    assert not Path(f"/proc/{runtime}").exists() and bench.records()[f"sizes:{SMALL}"]["status"] == "stopped"
+    while (bench.tmp_path / "gpu-lock").exists():
+        assert time.monotonic() < ends
+        time.sleep(0.05)
+    assert len(bench.live.launcher.launched) == 1 and bench.is_as_it_was()
 
 
 @pytest.mark.parametrize("change", ["heat", "use"])
