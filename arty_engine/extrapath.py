@@ -198,7 +198,7 @@ def remedy(path: Path) -> str:
     if status.st_uid == user and not status.st_mode & stat.S_ISVTX:
         return f"; to put it right: chmod go-w {shlex.quote(str(path))}"
     if status.st_uid in (ROOT_USER, user):
-        return "; it is shared, so its owner has to take away the write access that others have to it"
+        return "; it is shared, so move the program to a folder of your own"
     return "; it belongs to someone else, so move the program to a folder of your own"
 
 

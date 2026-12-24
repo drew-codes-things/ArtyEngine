@@ -41,7 +41,7 @@ ON_LINUX = pytest.mark.skipif(os.name == "nt", reason="uses the permission bits 
 WINDOWS_DRIVE = f"O:{extrapath.TRUSTED_INSTALLER}G:SYD:PAI(A;;LC;;;AU)(A;OICIIO;SDGXGWGR;;;AU)(A;OICI;FA;;;SY)(A;OICI;0x1200a9;;;BU)"
 
 
-SHARED = "; it is shared, so its owner has to take away the write access that others have to it"
+SHARED = "; it is shared, so move the program to a folder of your own"
 
 
 def program_in(folder: Path, name: str = "program", text: str = "") -> Path:
