@@ -12,7 +12,8 @@ sudo cp -r . /srv/ai/arty-engine/src
 
 ## The model runtime
 
-The engine starts a prebuilt model runtime for each model. ArtyEngine publishes it as zips on its own GitHub
+The engine starts a prebuilt model runtime for each model. It needs the system's OpenMP library (on Debian and Ubuntu
+`sudo apt install libgomp1`). ArtyEngine publishes it as zips on its own GitHub
 releases (release `runtime-b12110`, tested with the CUDA 12.8 build), one per platform, each holding
 `arty-runtime-server`, `arty-runtime-worker` (the RPC worker), their libraries, the runtime's `LICENSE` and
 [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES):
@@ -45,7 +46,7 @@ builds it ships only the libraries the two binaries load (and the backend module
 `libggml-cpu-*.so`), gives the runtime's own libraries `libarty-runtime*` names and rewrites the links to them with
 `patchelf` (`apt install patchelf`, or `--patchelf <path>`). For Windows builds it ships only the DLLs the two `.exe`
 files import (and the backend modules), renames the runtime's own DLLs to `arty-runtime*.dll` and rewrites the import
-tables with [lief](https://lief.re) (`pip install 'arty-engine[packaging]'`, needed only to package Windows builds). A
+tables with [lief](https://lief.re) (`pip install lief`, needed only to package Windows builds). A
 Windows archive without a LICENSE file gets the MIT text from THIRD_PARTY_NOTICES, and the OpenMP runtime ships with
 its own licence file.
 
@@ -95,7 +96,7 @@ Set at least `vram_budget_mb` to a little under your card's memory, and remove t
 sudo cp /srv/ai/arty-engine/src/deploy/arty-engine.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now arty-engine
-curl -s localhost:11438/api/version
+curl -s --retry 5 --retry-connrefused localhost:11438/api/version
 curl -s localhost:11438/api/tags
 ```
 

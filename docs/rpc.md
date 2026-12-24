@@ -1,7 +1,7 @@
 # Sharing another machine's GPU (RPC workers)
 
 A model too big for the engine's own card can be spread over the card of another machine on the network. That
-machine runs `arty-engine worker`, which serves its GPU (and, if asked, its CPU) to the runtime the engine starts. The
+machine runs `python3 -m arty_engine worker`, which serves its GPU (and, if asked, its CPU) to the runtime the engine starts. The
 engine lists its workers in `engine.json` and decides per model whether to use them.
 
 ## The engine side
@@ -98,7 +98,7 @@ message naming them.
 ## The worker side
 
 ```
-python3 -m arty_engine worker --allow 192.0.2.16 --devices CUDA0,CPU --cache-dir /var/cache/arty-engine-worker
+python3 -m arty_engine worker --allow 192.0.2.16 --devices CUDA0,CPU --cache-dir ~/.cache/arty-engine-worker
 ```
 
 or with a settings file, `--config worker.json`:
@@ -120,7 +120,7 @@ or with a settings file, `--config worker.json`:
 | `library_path` | | Folders added to the library path |
 
 The runtime worker has no authentication of its own: whoever can reach its port can run work on the GPU and read
-what is sent to it. With `allowed_clients` the runtime worker listens on 127.0.0.1 only and `arty-engine worker`
+what is sent to it. With `allowed_clients` the runtime worker listens on 127.0.0.1 only and `python3 -m arty_engine worker`
 stands in front of it, passing on connections from the allowed addresses and refusing the rest (at most 16 at once,
 with TCP keepalive that notices a dead peer within about a minute; if it ever stops taking connections the worker
 exits with code 3 so its service restarts it).

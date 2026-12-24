@@ -1633,6 +1633,7 @@ def serve(config: Config, settings_file: str = "") -> None:
         raise SystemExit(f"cannot listen on {config.listen}: {reason_of(error)}") from error
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, exit_on_terminate)
+    signal.signal(signal.SIGINT, exit_on_terminate)
     try:
         warn_when_no_models(engine.store, config)
         log_backend(backend, engine.pool.memory())
@@ -1674,9 +1675,8 @@ def exit_on_terminate(*_) -> None:
 
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, a local model server",
-                                     epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
-                                            "arty-engine formats --help, arty-engine tune --help, arty-engine gpu-layout --help, "
-                                             "arty-engine key --help, arty-engine extras --help, arty-engine check --help")
+                                     epilog="Other modes, each with a --help of its own: python3 -m arty_engine worker, runtime, "
+                                            "rename, formats, guess-test, tune, gpu-layout, key, extras or check")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")

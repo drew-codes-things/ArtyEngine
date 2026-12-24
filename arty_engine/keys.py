@@ -65,12 +65,12 @@ def parsed_key(name: str, settings) -> ApiKey:
     if not isinstance(settings, dict):
         raise ValueError(f"{label} must be an object")
     if any(word in settings for word in KEY_IN_CONFIG):
-        raise ValueError(f"{label} holds a key itself; the config only takes its hash (arty-engine key makes both)")
+        raise ValueError(f"{label} holds a key itself; the config only takes its hash (python3 -m arty_engine key makes both)")
     unknown = sorted(set(settings) - set(KEY_CHECKS) - {"hash"})
     if unknown:
         raise ValueError(f"{label}: unknown settings {', '.join(unknown)}")
     if not isinstance(settings.get("hash"), str) or not HASH_FORM.fullmatch(settings["hash"]):
-        raise ValueError(f"{label}.hash must be sha256: and 64 lowercase hex digits (arty-engine key makes it)")
+        raise ValueError(f"{label}.hash must be sha256: and 64 lowercase hex digits (python3 -m arty_engine key makes it)")
     for setting, check in KEY_CHECKS.items():
         if setting in settings:
             check(settings[setting], f"{label}.{setting}")

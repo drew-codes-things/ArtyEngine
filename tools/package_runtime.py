@@ -41,7 +41,7 @@ OPENMP_LICENCE_PATTERN = "LICENSE-*OpenMP*"
 NOTICES_MIT_TEXT = re.compile(r"^MIT License\n.*?^SOFTWARE\.\n", re.MULTILINE | re.DOTALL)
 ARCHIVE_ROOT_ENTRIES = (".", "./")
 EXTRA_LICENCE_PREFIX = "LICENSE-"
-PE_TOOL_HINT = "install it with: pip install 'arty-engine[packaging]' (or pip install lief)"
+PE_TOOL_HINT = "install it with: pip install lief"
 
 
 class PackagingError(RuntimeError):

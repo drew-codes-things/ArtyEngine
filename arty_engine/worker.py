@@ -312,7 +312,7 @@ def warn_when_open(config: WorkerConfig) -> None:
 def run(config: WorkerConfig, launcher=subprocess.Popen, ready=None) -> int:
     binary = locate_binary(config.worker_binary, WORKER)
     if not Path(binary).is_file():
-        raise RuntimeError(f"no runtime worker at {config.worker_binary}; install the runtime (arty-engine runtime install) "
+        raise RuntimeError(f"no runtime worker at {config.worker_binary}; install the runtime (python3 -m arty_engine runtime install) "
                            "or set worker_binary")
     refuse_unless_meant(config)
     warn_when_open(config)
@@ -394,8 +394,9 @@ def main(argv: list[str]) -> int:
         print(f"worker not started: {error}", file=sys.stderr)
         return 2
     signal.signal(signal.SIGTERM, exit_on_terminate)
+    signal.signal(signal.SIGINT, exit_on_terminate)
     try:
         return run(config)
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         log.error("%s", error)
         return 1

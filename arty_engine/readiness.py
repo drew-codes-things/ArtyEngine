@@ -21,6 +21,7 @@ BUILD_FOR = {CPU: "linux-x64", CUDA: "linux-cuda-12.8-x64", ROCM: "linux-rocm-10
 CUDA_LIBRARY = "cudart"
 PROBE_TIMEOUT_SECONDS = 2
 VERSION_QUESTION = "--version"
+DEBIAN_PACKAGES = {"libgomp.so.1": "libgomp1", "libvulkan.so.1": "libvulkan1"}
 VERSION_TIMEOUT_SECONDS = 10
 VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
 MOST_QUOTED_CHARS = 200
@@ -65,6 +66,14 @@ def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
     return "", f"it ended with code {answer.code} and {said}" if answer.code else f"it {said}"
 
 
+def runtime_repair(problem: str, backend: Backend) -> str:
+    package = next((package for library, package in DEBIAN_PACKAGES.items() if f"{library}: cannot open" in problem), "")
+    if package:
+        return f"install that library on this system, on Debian and Ubuntu with sudo apt install {package}"
+    return ("add the folder of a library it misses to library_path, or install it again with "
+            f"{install_command(backend)} --replace")
+
+
 def runtime_finding(config: Config, backend: Backend) -> Finding:
     configured = Path(backend.runner_binary)
     binary = Path(locate_binary(backend.runner_binary, SERVER))
@@ -76,9 +85,8 @@ def runtime_finding(config: Config, backend: Backend) -> Finding:
         return Finding(MISSING, "runtime", f"{binary} may not be run by this account; chmod a+x makes it a program")
     version, problem = ask_version(binary, backend)
     if problem:
-        return Finding(MISSING, "runtime", f"{binary} does not work as a model runtime, asked for its version: {problem}; add the folder "
-                                           "of a library it misses to library_path, or install it again with "
-                                           f"{install_command(backend)} --replace")
+        return Finding(MISSING, "runtime", f"{binary} does not work as a model runtime, asked for its version: {problem}; "
+                                           f"{runtime_repair(problem, backend)}")
     if backend.name != CPU and is_processor_build(binary):
         return Finding(NOTE, "runtime", f"{binary} is the {BUILD_FOR[CPU]} build, for the processor only, so models do not use the card "
                                         f"({backend.name}, {backend.reason}); {install_command(backend)} gets the build for it; "

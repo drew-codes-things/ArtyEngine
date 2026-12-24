@@ -76,6 +76,12 @@ def test_the_check_says_what_came_back_from_a_server_that_is_no_runtime(engine, 
     assert f"--platform linux-x64 --dir {engine.runtime_folder} --replace" in line and finished.stderr == ""
 
 
+def test_the_check_names_the_system_package_of_a_library_the_runtime_misses(engine):
+    put_a_server(engine, "#!/bin/sh\necho server: libgomp.so.1: cannot open shared object file: No such file or directory >&2\nexit 127\n")
+    line = lines_of(engine.check())["runtime"]
+    assert line.startswith("missing") and "sudo apt install libgomp1" in line and "--replace" not in line
+
+
 def test_the_check_gives_the_runtime_the_question_alone_and_the_folders_of_a_launch(engine):
     put_a_server(engine, '#!/bin/sh\necho "version 7 asked with $* in $LD_LIBRARY_PATH"\n')
     engine.write_settings(library_path=["/one", "/two"])
