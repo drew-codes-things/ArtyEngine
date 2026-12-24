@@ -2056,8 +2056,8 @@ class RunnerPool:
                         raise LoadAborted("the engine is stopping")
                     if time.monotonic() > deadline:
                         busy = ", ".join(runner.name for runner in unshared)
-                        raise LoadError(f"{name} may not be loaded beside {busy} ({LOADS_WITH}), which is still answering a "
-                                        "request; try again when it is done")
+                        raise NoRoom(f"{name} may not be loaded beside {busy} ({LOADS_WITH}), which is still answering a "
+                                     "request; try again when it is done")
                     self._mark_awaited(unshared, marked)
                     self.state.wait(timeout=1)
                     continue

@@ -254,6 +254,17 @@ def test_a_card_without_room_does_not_blame_the_runtime(tmp_path, monkeypatch):
     pool.shutdown()
 
 
+def test_a_busy_model_it_may_not_be_loaded_beside_does_not_blame_the_runtime(tmp_path, monkeypatch):
+    pool, launcher = pool_with(tmp_path, model_settings={MODEL: {"loads_with": []}})
+    pool.extras.use("extra-1", pool.store.get(MODEL))
+    pool.acquire(pool.store.get(OTHER), 4096)
+    monkeypatch.setattr(runner, "WAIT_FOR_IDLE_SECONDS", 0)
+    with pytest.raises(LoadError, match="may not be loaded beside"):
+        load(pool)
+    assert went_back(pool) == {} and len(launcher.launched) == 1
+    pool.shutdown()
+
+
 def test_a_file_the_system_cannot_run_goes_back_too(tmp_path):
     def cannot_run(arguments):
         if is_extra_launch(arguments):
