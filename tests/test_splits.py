@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from arty_engine import store
+from arty_engine import store, tuning
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.runner import SPLIT_MODE_VARIABLE, LoadError
@@ -158,14 +158,99 @@ def test_a_split_that_never_starts_costs_one_start_more_and_none_on_one_card(tmp
     pool.shutdown()
 
 
-@pytest.mark.parametrize("mode, starts", [("tensor", [("tensor", "2048"), ("tensor", "512"), ("layer", "512")]),
-                                          ("layer", [("layer", "2048"), ("layer", "512")])])
-def test_a_saved_tuning_adds_no_second_start_by_layers(tmp_path, mode, starts):
-    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), model_settings={"mix": {"split_mode": mode}})
-    save_winner(pool, {"batch": 2048, "ubatch": 2048})
+TUNED, UNTUNED = "2048", "512"
+BOTH = (TUNED, UNTUNED)
+
+
+@pytest.mark.parametrize("mode, cards, is_tuned, parallel, starts", [
+    ("tensor", 2, False, 1, [("tensor", UNTUNED, 1), ("layer", UNTUNED, 1)]),
+    ("tensor", 2, True, 1, [(split, size, 1) for split in ("tensor", "layer") for size in BOTH]),
+    ("tensor", 2, False, "auto", [("tensor", UNTUNED, 4), *[("layer", UNTUNED, slots) for slots in (4, 2, 1)]]),
+    ("tensor", 2, True, "auto", [*[("tensor", size, 4) for size in BOTH],
+                                 *[("layer", size, slots) for slots in (4, 2, 1) for size in BOTH]]),
+    ("tensor", 1, False, 1, [("tensor", UNTUNED, 1)]),
+    ("tensor", 1, True, 1, [("tensor", size, 1) for size in BOTH]),
+    ("tensor", 1, False, "auto", [("tensor", UNTUNED, slots) for slots in (4, 2, 1)]),
+    ("tensor", 1, True, "auto", [("tensor", size, slots) for slots in (4, 2, 1) for size in BOTH]),
+    ("layer", 2, True, 1, [("layer", size, 1) for size in BOTH]),
+    ("layer", 2, True, "auto", [("layer", size, slots) for slots in (4, 2, 1) for size in BOTH]),
+])
+def test_how_many_starts_a_model_that_never_starts_costs(tmp_path, mode, cards, is_tuned, parallel, starts):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), cards=cards, parallel=parallel,
+                                model_settings={"mix": {"split_mode": mode}})
+    pool._with_fitted_slots = lambda plan: replace(plan, fitted_slots=4)
+    if is_tuned:
+        save_winner_for_slots(pool, {"batch": 2048, "ubatch": 2048}, (4, 2, 1))
     with pytest.raises(LoadError, match="exited with 1"):
         load_once(pool)
-    assert [(last_split(command), value_of(command, "-ub")) for command in launcher.commands] == starts
+    assert [(last_split(command), value_of(command, "-ub"), int(value_of(command, "-np"))) for command in launcher.commands] == starts
+    pool.shutdown()
+
+
+def save_winner_for_slots(pool, settings, counts):
+    plan = pool.plan(pool.store.get("mix:latest"), None)
+    for count in counts:
+        pool.tuning.note_winner(pool._tuning_key(replace(plan, fitted_slots=count)),
+                                {"model": "mix:latest", "settings": settings, "why": "made up"})
+
+
+def fails_unless(split, ubatch):
+    return lambda arguments: (last_split(arguments), value_of(arguments, "-ub")) != (split, ubatch)
+
+
+SMALL_BATCH = {"batch": 1024, "ubatch": 256}
+ONE_OF_TWO_CARDS_TOO_SMALL_FOR_IT = 550
+EXPERTS_IN_RAM = {"gpu_layers": "all", "cpu_moe_layers": 8, "fit": False}
+
+
+def test_a_model_that_only_fits_when_tuned_loads_by_layers_with_its_tuning(tmp_path):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=fails_unless("layer", "256")), **BY_TENSOR)
+    save_winner(pool, SMALL_BATCH)
+    runner = load_once(pool)
+    assert [(last_split(command), value_of(command, "-ub")) for command in launcher.commands] == [
+        ("tensor", "256"), ("tensor", "512"), ("layer", "256")]
+    assert runner.plan.tuned.describe() == {"settings": SMALL_BATCH, "why": tuning.WINNER_USED}
+    assert "did not start with split_mode tensor" in runner.plan.split_note and "failed" not in pool.tuning.describe()[0]
+    pool.shutdown()
+
+
+def test_a_tuning_that_does_not_load_by_layers_either_is_left_out_and_said_so(tmp_path):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=fails_unless("layer", "512")), **BY_TENSOR)
+    save_winner(pool, SMALL_BATCH)
+    runner = load_once(pool)
+    assert [(last_split(command), value_of(command, "-ub")) for command in launcher.commands] == [
+        ("tensor", "256"), ("tensor", "512"), ("layer", "256"), ("layer", "512")]
+    assert runner.plan.tuned.describe() == {"settings": {}, "why": tuning.WINNER_DID_NOT_LOAD}
+    assert "exited" in pool.tuning.describe()[0]["failed"]
+    pool.shutdown()
+
+
+def crowded_split_pool(tmp_path, launcher):
+    pool, launcher = split_pool(tmp_path, launcher, **BY_TENSOR)
+    pool.memories = lambda: [GpuMemory(total_mb=12288, used_mb=12288 - ONE_OF_TWO_CARDS_TOO_SMALL_FOR_IT)] * 2
+    return pool, launcher
+
+
+@pytest.mark.parametrize("winner, kept, why", [({**EXPERTS_IN_RAM, **SMALL_BATCH}, SMALL_BATCH, tuning.WINNER_USED),
+                                               (EXPERTS_IN_RAM, {}, tuning.WINNER_FOR_ANOTHER_SPLIT)])
+def test_the_layout_tuned_for_a_split_that_failed_is_not_used_by_layers(tmp_path, winner, kept, why):
+    pool, launcher = crowded_split_pool(tmp_path, SplitRuntime(says=b"stopped\n"))
+    save_winner(pool, winner)
+    runner = load_once(pool)
+    assert [(last_split(command), value_of(command, "-ncmoe")) for command in launcher.commands] == [
+        ("tensor", "8"), ("tensor", None), ("layer", None)]
+    assert runner.plan.tuned.describe() == {"settings": kept, "why": why}
+    pool.shutdown()
+
+
+def test_the_layout_tuned_by_layers_after_a_named_refusal_is_kept(tmp_path):
+    pool, _ = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    load_once(pool)
+    pool.shutdown()
+    pool, launcher = crowded_split_pool(tmp_path, SplitRuntime())
+    save_winner(pool, EXPERTS_IN_RAM)
+    assert load_once(pool).plan.tuned.settings == EXPERTS_IN_RAM
+    assert launcher.tried == [("layer", "q8_0")]
     pool.shutdown()
 
 

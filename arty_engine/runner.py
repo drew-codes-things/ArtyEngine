@@ -1529,6 +1529,10 @@ class RunnerPool:
         settings = tuning.without_knobs(winner["settings"], self._set_by_hand(plan) | decided_elsewhere)
         if not settings:
             return TunedChoice(tuning.WINNER_SET_BY_HAND)
+        if self._left_a_split_that_failed(plan):
+            settings = tuning.without_knobs(settings, {SPLIT})
+            if not settings:
+                return TunedChoice(tuning.WINNER_FOR_ANOTHER_SPLIT)
         if refusal := self.split_refusal(replace(plan, tuned=TunedChoice(settings=settings))):
             settings = tuning.without_knobs(settings, {CACHE_TYPE})
             if not settings:
@@ -1641,6 +1645,9 @@ class RunnerPool:
             return by_layers
         return replace(plan, split_note=f"split by layers: the runtime did not start with {SPLIT_MODE} {mode}")
 
+    def _left_a_split_that_failed(self, plan: LaunchPlan) -> bool:
+        return bool(plan.split_note) and not self.split_refusal(replace(plan, split_note="", tuned=TunedChoice()))
+
     def _runs_on_one_card(self, plan: LaunchPlan) -> bool:
         cards = plan.card_shares or self._cards_the_runner_can_use(plan.settings) or []
         return len(cards) == 1 and not plan.workers
@@ -1656,9 +1663,7 @@ class RunnerPool:
             if by_layers is plan:
                 raise
             log.warning("%s did not load (%s); trying it %s", plan.model.name, error, by_layers.split_note)
-        tuned = self._tuned_choice(by_layers)
-        untuned = TunedChoice(tuning.WINNER_DID_NOT_LOAD) if tuned.settings else tuned
-        return self._launch_as_chosen(replace(by_layers, tuned=untuned), purpose)
+        return self._load_with_saved_tuning(by_layers, purpose)
 
     def _load_with_saved_tuning(self, plan: LaunchPlan, purpose: str) -> Runner:
         tuned = replace(plan, tuned=self._tuned_choice(plan))

@@ -670,12 +670,14 @@ The link is the highest PCIe generation and the present width the driver reports
 card and computer. Through WSL it is unknown.
 
 Which cache types a split refuses is not known beforehand, so the engine finds out when the runtime starts. When it exits
-with `row` or `tensor`, the model is loaded by layers instead, without its saved tuning, and the engine log and
-`split_note` in `/api/ps` say so. On one card this is done only for a refusal the runtime's log names. When the log names
-the split and the cache as the reason, and not a lack of memory, that pair is kept in `state_dir/refused_splits.json` for
-that runtime program (its path, size and time): later loads go straight to layers, tuning skips the cache type and
-`gpu-layout` suggests layers. An updated runtime is asked again. To try such a pair again with the same one, remove the
-file with the engine stopped.
+with `row` or `tensor`, the model is loaded by layers instead, and the engine log and `split_note` in `/api/ps` say so.
+Its saved tuning is used there too, but without `expert_split` when the log names no refusal, as that was measured for the
+other split; when it does not load with the tuning, it is loaded without. So a split that never starts costs one start more,
+or two with a saved tuning. Fewer automatic slots are then tried by layers only. On one card all this is done only for a
+refusal the runtime's log names. When the log names the split and the cache as the reason, and not a lack of memory, that
+pair is kept in `state_dir/refused_splits.json` for that runtime program (its path, size and time): later loads go straight
+to layers, tuning skips the cache type and `gpu-layout` suggests layers. An updated runtime is asked again. To try such a
+pair again with the same one, remove the file with the engine stopped.
 
 ## Remote models (outside OpenAI-compatible servers)
 
