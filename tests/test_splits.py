@@ -266,5 +266,22 @@ def test_a_lack_of_memory_is_never_a_refusal(line):
     assert not says_it_refuses(line)
 
 
+@pytest.mark.parametrize("line", ["split 1: not enough room for the kv cache", "the kv cache does not fit on the card of split 1",
+                                  "OOM: kv cache of split 1 not created", "split 1: alloc_oom, kv cache not created",
+                                  "split 1: the kv cache doesn't fit, so it is not created", "split 1: kv cache not created, too large",
+                                  "split 1: insufficient space, kv cache not created",
+                                  "kv cache is not supported on split 1: out of device memory"])
+def test_a_lack_of_room_in_other_words_is_no_refusal_either(line):
+    assert not says_it_refuses(line)
+
+
+@pytest.mark.parametrize("line", ["split mode tensor is not supported when the runtime has to allocate a quantized kv cache",
+                                  "the allocator does not support a quantized kv cache with split mode tensor",
+                                  "split mode tensor: reallocation of a quantized kv cache is not implemented",
+                                  "split mode tensor cannot hold a kv cache of this memory type"])
+def test_a_refusal_that_mentions_allocating_or_a_memory_type_counts(line):
+    assert says_it_refuses(line)
+
+
 def test_a_function_name_with_memory_in_it_does_not_hide_a_refusal():
     assert says_it_refuses("init_memory: split mode tensor and a quantized kv cache are not implemented together")
