@@ -240,7 +240,7 @@ def test_a_signal_before_the_engine_listens_ends_the_runtime_of_the_main_model(t
 
 class SlowToStop:
     def __init__(self, arguments, **_):
-        self.pid, self.returncode, self.asked = 1, None, threading.Event()
+        self.pid, self.returncode, self.asked, self.times_asked = 1, None, threading.Event(), 0
 
     def poll(self):
         return self.returncode
@@ -252,6 +252,7 @@ class SlowToStop:
         return self.returncode
 
     def terminate(self):
+        self.times_asked += 1
         self.asked.set()
 
     def kill(self):
@@ -286,6 +287,23 @@ def test_a_stop_also_ends_a_runtime_that_another_thread_is_ending(tmp_path, monk
     pool.shutdown()
     assert launched[0].returncode == -signal.SIGKILL
     ending.join(START_TIMEOUT_SECONDS)
+
+
+def test_a_runtime_that_its_loader_and_the_stop_both_end_is_asked_once(tmp_path, monkeypatch):
+    launched = []
+    pool, plan = pool_starting(tmp_path, lambda *arguments, **options: launched.append(SlowToStop(*arguments)) or launched[-1])
+    monkeypatch.setattr(runner, "start_scrubbed_log", lambda *_: None)
+    loading = in_a_thread(launch_until_aborted, pool, plan)
+    wait_until(lambda: launched and pool.loading)
+    stopping = in_a_thread(pool.shutdown)
+    assert launched[0].asked.wait(START_TIMEOUT_SECONDS)
+    time.sleep(1)
+    assert loading.is_alive() and stopping.is_alive() and launched[0].times_asked == 1
+    pool.stop_signals.is_urgent = True
+    for ending in (loading, stopping):
+        ending.join(START_TIMEOUT_SECONDS)
+        assert not ending.is_alive()
+    assert launched[0].times_asked == 1 and launched[0].returncode == -signal.SIGKILL
 
 
 def test_a_stop_waits_for_a_runtime_that_is_just_being_started(tmp_path, monkeypatch):

@@ -33,8 +33,9 @@ class StopSignals:
             raise SystemExit(0)
 
 
-def end_process(process: subprocess.Popen, grace_seconds: float, signals: StopSignals) -> None:
-    process.terminate()
+def end_process(process: subprocess.Popen, grace_seconds: float, signals: StopSignals, is_asked: bool = False) -> None:
+    if not is_asked:
+        process.terminate()
     ends = time.monotonic() + grace_seconds
     while not signals.is_urgent and time.monotonic() < ends:
         try:

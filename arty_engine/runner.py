@@ -381,6 +381,7 @@ class Runner:
     expires_at: float | None = None
     expires_wall: float | None = None
     stopping: bool = False
+    asked_to_end: bool = False
     unload_requested: bool = False
     cancel_at: float | None = None
     cancelled: bool = False
@@ -2624,7 +2625,9 @@ class RunnerPool:
     def _stop(self, runner: Runner) -> None:
         if runner.process.poll() is not None:
             return
-        end_process(runner.process, STOP_GRACE_SECONDS, self.stop_signals)
+        with self.state:
+            is_asked, runner.asked_to_end = runner.asked_to_end, True
+        end_process(runner.process, STOP_GRACE_SECONDS, self.stop_signals, is_asked)
         log.info("unloaded %s", runner.name)
 
     def reap_once(self) -> None:
