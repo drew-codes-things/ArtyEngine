@@ -1,5 +1,6 @@
 import argparse
 import ctypes.util
+import errno
 import http.client
 import os
 import shlex
@@ -7,15 +8,16 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .backend import CPU, CUDA, ROCM, VULKAN, Backend, resolve_backend
-from .config import CONFIG_ENV, Config, listen_address
+from .config import CONFIG_ENV, DEFAULT_LISTEN, Config, listen_address
 from .runtime import SERVER, locate_binary
-from .server import SETTINGS_ERRORS, read_settings
+from .server import SETTINGS_ERRORS, address_error, read_settings, reason_of
 from .store import ModelStore, roots_in_older_layout
 
 OK, MISSING, NOTE = "ok", "missing", "note"
 BUILD_FOR = {CPU: "linux-x64", CUDA: "linux-cuda-12.8-x64", ROCM: "linux-rocm-10.0-x64", VULKAN: "linux-vulkan-x64"}
 CUDA_LIBRARY = "cudart"
 PROBE_TIMEOUT_SECONDS = 2
+LOOPBACK = "127.0.0.1"
 SERVER_NAME = "arty-engine/"
 
 
@@ -87,10 +89,16 @@ def engine_finding(config: Config) -> Finding:
         host, port = listen_address(config.listen)
     except ValueError as error:
         return Finding(MISSING, "engine", str(error))
-    connection = http.client.HTTPConnection(host, port, timeout=PROBE_TIMEOUT_SECONDS)
+    refusal = address_error((host, port))
+    if refusal and getattr(refusal, "errno", None) != errno.EADDRINUSE:
+        return Finding(MISSING, "engine", f"cannot listen on {config.listen}: {reason_of(refusal)}; set listen to an address of this "
+                                          f"machine and a port this account may use, such as {DEFAULT_LISTEN}")
+    connection = http.client.HTTPConnection(host or LOOPBACK, port, timeout=PROBE_TIMEOUT_SECONDS)
     try:
         connection.connect()
     except OSError:
+        if refusal:
+            return other_program(config)
         return Finding(NOTE, "engine", f"not running at {config.listen}; start it with python3 -m arty_engine and the same --config")
     try:
         connection.request("GET", "/api/version")
@@ -101,7 +109,11 @@ def engine_finding(config: Config) -> Finding:
         connection.close()
     if is_engine:
         return Finding(OK, "engine", f"running at http://{config.listen}")
-    return Finding(MISSING, "engine", f"another program answers at {config.listen}; stop it or set listen to a free address")
+    return other_program(config)
+
+
+def other_program(config: Config) -> Finding:
+    return Finding(MISSING, "engine", f"another program has {config.listen}; stop it or set listen to a free address")
 
 
 def findings(path: str | None) -> list[Finding]:

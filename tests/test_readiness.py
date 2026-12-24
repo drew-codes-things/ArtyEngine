@@ -1,4 +1,6 @@
 import socket
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from threading import Thread
 
 import pytest
 
@@ -61,6 +63,46 @@ def test_the_check_says_when_listen_has_no_port(engine):
     engine.write_settings(listen="11438")
     line = lines_of(engine.check())["engine"]
     assert line.startswith("missing") and "an address and a port" in line
+
+
+@pytest.mark.parametrize(("listen", "expected"), [
+    ("127.0.0.1:port", "an address and a port"), ("127.0.0.1:99999", "an address and a port from 0 to 65535"),
+    ("192.0.2.1:11438", "Cannot assign requested address"), ("[::1]:11438", "cannot listen on [::1]:11438: "),
+    ("127.0.0.1:1", "Permission denied"), ("é" * 70 + ":11438", "cannot listen on ")])
+def test_the_check_says_when_no_start_can_use_the_address(engine, listen, expected):
+    engine.write_settings(listen=listen)
+    finished = engine.check()
+    line = lines_of(finished)["engine"]
+    assert finished.returncode == 1 and line.startswith("missing") and expected in line and "such as 127.0.0.1:11438" in line
+
+
+def test_the_check_leaves_the_address_free(engine):
+    first, second = engine.check(), engine.check()
+    assert lines_of(first)["engine"].startswith("note") and first.stdout == second.stdout
+    with socket.socket() as strict:
+        strict.bind(("127.0.0.1", int(engine.address.rsplit(":", 1)[1])))
+
+
+def test_the_check_finds_an_address_that_is_held_without_answering(engine):
+    with socket.socket() as holder:
+        holder.bind(("127.0.0.1", int(engine.address.rsplit(":", 1)[1])))
+        line = lines_of(engine.check())["engine"]
+    assert line.startswith("missing") and "another program" in line
+
+
+def test_the_check_reads_the_name_of_the_server_that_answers(engine):
+    with ThreadingHTTPServer(("127.0.0.1", int(engine.address.rsplit(":", 1)[1])), BaseHTTPRequestHandler) as other:
+        Thread(target=other.serve_forever, daemon=True).start()
+        line = lines_of(engine.check())["engine"]
+        other.shutdown()
+    assert line.startswith("missing") and "another program" in line
+
+
+def test_the_check_takes_a_listen_without_a_host_as_a_start_does(engine):
+    engine.write_settings(listen=f":{engine.address.rsplit(':', 1)[1]}")
+    assert lines_of(engine.check())["engine"].startswith("note")
+    engine.start()
+    assert lines_of(engine.check())["engine"].startswith("ok")
 
 
 def test_the_check_says_when_the_store_is_in_the_older_layout(engine):

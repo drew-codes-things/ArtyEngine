@@ -19,6 +19,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from dataclasses import dataclass
 from functools import cached_property, partial
 from pathlib import Path
+from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
 from . import advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate, wsl
@@ -141,6 +142,17 @@ class OpenAnswers:
     def wait_until_sent(self, seconds: float) -> None:
         with self.changed:
             self.changed.wait_for(lambda: self.count == 0, timeout=seconds)
+
+
+def address_error(address: tuple[str, int]) -> Exception | None:
+    server = EngineServer(address, BaseHTTPRequestHandler, bind_and_activate=False)
+    try:
+        TCPServer.server_bind(server)
+    except SETTINGS_ERRORS as error:
+        return error
+    finally:
+        server.server_close()
+    return None
 
 
 class Engine:
