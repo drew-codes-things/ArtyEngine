@@ -4,7 +4,7 @@ from dataclasses import replace
 
 import pytest
 
-from arty_engine import processor, server
+from arty_engine import processor, server, stopping
 from arty_engine import runner as runner_module
 from arty_engine.autoctx import PLACEMENT_GPU_AND_RAM
 from arty_engine.backend import Backend
@@ -224,7 +224,7 @@ def test_the_start_log_says_what_models_on_the_processor_get(tmp_path, monkeypat
             pass
 
     monkeypatch.setattr(server, "EngineServer", ServesNothing)
-    monkeypatch.setattr(server.signal, "signal", lambda *arguments: None)
+    monkeypatch.setattr(stopping.signal, "signal", lambda *arguments: None)
     monkeypatch.setattr(runner_module, "read_processor", hybrid)
     config = Config(listen="127.0.0.1:0", store=str(build_store(tmp_path / "own")), state_dir=str(tmp_path / "state"),
                     runner_binary=str(tmp_path / folder / "arty-runtime-server"), gpu_backend="cpu")
