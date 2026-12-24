@@ -1,4 +1,5 @@
 import os
+import re
 import signal
 import subprocess
 from pathlib import Path
@@ -6,10 +7,13 @@ from pathlib import Path
 import pytest
 
 WHEN_FREE_SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "container" / "when-free.sh"
+SLICE_ENGINE_SCRIPT = WHEN_FREE_SCRIPT.with_name("slice-engine.sh")
 SCRIPT_TIMEOUT_SECONDS = 60
+MOST_REFUSALS = 40
+WAITS = [1, 2, 4, 8, 16, 32] + [60] * 33
 REFUSED = 3
 HELD = "not started: the lock is held by process 12"
-COUNTS_ITS_STARTS = 'echo start >> starts; count=$(wc -l < starts); [ $count -lt 40 ] || exit 9\n'
+COUNTS_ITS_STARTS = 'echo start >> starts; count=$(wc -l < starts); [ $count -lt 100 ] || exit 9\n'
 
 
 @pytest.fixture
@@ -31,22 +35,28 @@ def when_free(tmp_path):
     return run
 
 
-def test_ten_equal_refusals_end_with_the_reason_after_longer_and_longer_waits(when_free):
+def test_the_waits_are_longer_than_one_slice_of_the_bench(when_free):
+    longest_slice = int(re.search(r"^timeout (\d+) ", SLICE_ENGINE_SCRIPT.read_text(), re.MULTILINE)[1])
+    _, waits = when_free(f"echo '{HELD}' >&2; exit {REFUSED}")
+    assert sum(waits) > longest_slice
+
+
+def test_many_equal_refusals_end_with_the_reason_after_longer_and_longer_waits(when_free):
     finished, waits = when_free(f"echo '{HELD}' >&2; exit {REFUSED}")
-    assert waits == [1, 2, 4, 8, 16, 32, 60, 60, 60]
-    assert finished.returncode == REFUSED and finished.stderr.splitlines() == [HELD] * 10 + [f"gave up after 10 equal refusals: {HELD}"]
+    assert waits == WAITS
+    assert finished.returncode == REFUSED and finished.stderr.splitlines() == [HELD] * MOST_REFUSALS + [f"gave up after {MOST_REFUSALS} equal refusals: {HELD}"]
 
 
 def test_another_refusal_starts_the_count_and_the_waits_again(when_free):
-    finished, waits = when_free(f"[ $count -gt 9 ] || {{ echo 'held by process 11' >&2; exit {REFUSED}; }}; echo '{HELD}' >&2; exit {REFUSED}")
-    assert waits == [1, 2, 4, 8, 16, 32, 60, 60, 60, 1, 2, 4, 8, 16, 32, 60, 60, 60]
-    assert finished.returncode == REFUSED and finished.stderr.endswith(f"gave up after 10 equal refusals: {HELD}\n")
+    finished, waits = when_free(f"[ $count -ge {MOST_REFUSALS} ] || {{ echo 'held by process 11' >&2; exit {REFUSED}; }}; echo '{HELD}' >&2; exit {REFUSED}")
+    assert waits == WAITS + WAITS
+    assert finished.returncode == REFUSED and finished.stderr.endswith(f"gave up after {MOST_REFUSALS} equal refusals: {HELD}\n")
 
 
 def test_a_refusal_without_a_word_is_counted_too(when_free):
     finished, waits = when_free(f"exit {REFUSED}")
-    assert len(waits) == 9 and finished.returncode == REFUSED
-    assert finished.stderr == "gave up after 10 equal refusals: no reason given\n"
+    assert waits == WAITS and finished.returncode == REFUSED
+    assert finished.stderr == f"gave up after {MOST_REFUSALS} equal refusals: no reason given\n"
 
 
 @pytest.mark.parametrize("code", [0, 7])

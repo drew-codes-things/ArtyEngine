@@ -1,7 +1,7 @@
 #!/bin/bash
 REFUSED=3
 LONGEST_WAIT_SECONDS=60
-MOST_EQUAL_REFUSALS=10
+MOST_EQUAL_REFUSALS=40
 said=$(mktemp) || exit 1
 trap 'rm -f "$said"' EXIT
 equal=0 last=""
