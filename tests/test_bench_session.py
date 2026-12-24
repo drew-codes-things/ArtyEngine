@@ -1,0 +1,427 @@
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+import stand_in_card
+from engine_harness import RunningEngine, http_json
+from arty_engine.gpu import MIB
+from bench import session
+from fake_store import QWEN3, add_model
+from test_compat import REPLIES
+from test_promptdisk import SETUP
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
+SMALL, BIG, EXPERTS = "small:1b", "big:14b", "mix:30b"
+TOTAL_MB, IDLE_MB = 12288, 300
+WAIT_SECONDS = 90
+SCORING = """from dataclasses import dataclass
+@dataclass
+class Outcome:
+    text: str
+    tools: tuple = ()
+    seconds: float = 0
+    error: str = ""
+def score(case, outcome):
+    return {"passed": case.wanted in outcome.text, "tools_used": outcome.tools}
+def summarise(results):
+    return {"passed": sum(result["passed"] for result in results), "cases": len(results)}
+"""
+BATTERY = """from dataclasses import dataclass
+@dataclass
+class Case:
+    message: str
+    wanted: str
+    tools: tuple = ()
+CHAT_CASES = [Case("is it fine?", "fine"), Case("say no", "no")]
+"""
+
+pytestmark = pytest.mark.time_limit(300)
+
+
+def script(path: Path, *arguments: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(f'#!/bin/sh\nexec {" ".join(arguments)} "$@"\n')
+    path.chmod(0o755)
+
+
+class Bench:
+    def __init__(self, tmp_path: Path):
+        self.tmp_path = tmp_path
+        self.card_folder, self.folder, self.tools = tmp_path / "card", tmp_path / "session", tmp_path / "bin"
+        (self.card_folder / stand_in_card.RUNNING).mkdir(parents=True)
+        self.card()
+        self.runtime()
+        script(self.tools / "nvidia-smi", sys.executable, stand_in_card.__file__, "smi")
+        script(self.tools / "systemd-run", "false")
+        script(tmp_path / RELEASE / "arty-runtime-server", sys.executable, stand_in_card.__file__, "serve")
+        self.store = tmp_path / "live-models"
+        add_model(self.store, "small", "1b", QWEN3, {"blk.0.w": (10, 10)})
+        add_model(self.store, "big", "14b", QWEN3, {"blk.0.w": (1000, 1000)})
+        add_model(self.store, "mix", "30b", {**QWEN3, "general.architecture": "mix", **{name.replace("qwen3.", "mix."): value
+                                                                                       for name, value in QWEN3.items() if "qwen3." in name}},
+                  {"blk.0.w": (10, 10), "blk.0.ffn_up_exps.weight": (10, 10)}, tensor_bytes={"blk.0.ffn_up_exps.weight": 64 * MIB})
+        self.live = RunningEngine(tmp_path, REPLIES, vram_budget_mb=100000)
+        self.live_config = tmp_path / "live.json"
+        self.settings()
+        (tmp_path / "support").mkdir()
+        (tmp_path / "support" / "eval_scoring.py").write_text(SCORING)
+        (tmp_path / "support" / "e2e_battery.py").write_text(BATTERY)
+        (tmp_path / "prompt.md").write_text("You are Arty.")
+        self.started = []
+        self.python_path = ""
+
+    def settings(self, **changed) -> None:
+        self.live_config.write_text(json.dumps({
+            "listen": self.live.url.removeprefix("http://"), "store": str(self.store), "state_dir": str(self.tmp_path / "live-state"),
+            "runner_binary": str(self.tmp_path / RELEASE / "arty-runtime-server"), "library_path": [], "gpu_backend": "cuda",
+            "load_overhead_mb": 100, "default_ctx": 2048, "speculative": {BIG: {"draft": SMALL}}, **changed}))
+
+    def card(self, used: int = IDLE_MB, temperature: int = 50) -> None:
+        self._write(stand_in_card.CARD, {"total": TOTAL_MB, "used": used, "temperature": temperature})
+
+    def runtime(self, **behaviour) -> None:
+        self._write(stand_in_card.RUNTIME, behaviour)
+
+    def _write(self, name: str, value: dict) -> None:
+        partial = self.card_folder / f"{name}.partial"
+        partial.write_text(json.dumps(value))
+        partial.replace(self.card_folder / name)
+
+    @property
+    def environment(self) -> dict:
+        kept = {name: value for name, value in os.environ.items() if name not in ("ARTY_ENGINE_KEY", "CUDA_VISIBLE_DEVICES")}
+        return {**kept, "PATH": f"{self.tools}:{os.environ['PATH']}", stand_in_card.FOLDER: str(self.card_folder),
+                "PYTHONPATH": self.python_path}
+
+    def start(self, *options: str, models: str = SMALL) -> subprocess.Popen:
+        command = [sys.executable, str(REPOSITORY / "bench" / "session.py"), "--models", models, "--folder", str(self.folder), "--live-config",
+                   str(self.live_config), "--support", str(self.tmp_path / "support"), "--system-prompt", str(self.tmp_path / "prompt.md"),
+                   "--num-ctx", "4096", "--context-lengths", "500", *options]
+        process = subprocess.Popen(command, env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.started.append(process)
+        return process
+
+    def run(self, *options: str, models: str = SMALL) -> tuple[int, str]:
+        process = self.start(*options, models=models)
+        return self.finish(process)
+
+    def finish(self, process: subprocess.Popen) -> tuple[int, str]:
+        said = process.communicate(timeout=WAIT_SECONDS)[0]
+        return process.returncode, said
+
+    def records(self) -> dict:
+        return json.loads((self.folder / "results.json").read_text())["steps"]
+
+    def launches(self) -> list[dict]:
+        path = self.card_folder / stand_in_card.LAUNCHES
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def wait_for_launch(self, count: int = 1) -> dict:
+        ends = time.monotonic() + WAIT_SECONDS
+        while len(self.launches()) < count:
+            assert time.monotonic() < ends
+            time.sleep(0.05)
+        return self.launches()[-1]
+
+    def own_processes(self) -> list[str]:
+        mark, found = f"{stand_in_card.FOLDER}={self.card_folder}".encode(), []
+        for folder in Path("/proc").glob("[0-9]*"):
+            try:
+                if mark in (folder / "environ").read_bytes().split(b"\0"):
+                    found.append((folder / "cmdline").read_text())
+            except OSError:
+                continue
+        return found
+
+    def is_as_it_was(self) -> bool:
+        ends = time.monotonic() + 20
+        while self.own_processes() and time.monotonic() < ends:
+            time.sleep(0.1)
+        return self.own_processes() == [] and not list(self.folder.glob("session-state-*"))
+
+    def close(self) -> None:
+        for process in self.started:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+        self.live.close()
+
+
+@pytest.fixture
+def bench(tmp_path):
+    made = Bench(tmp_path)
+    yield made
+    made.close()
+
+
+def test_the_dry_run_lists_every_step_with_a_time_and_starts_nothing(bench):
+    code, said = bench.run("--dry-run", "--until", "06:30", models=f"{SMALL},{BIG},gone:7b")
+    assert code == 0 and bench.launches() == [] and not bench.folder.exists()
+    for step in (f"context:{SMALL}", f"guess:{BIG}", f"pair:{BIG}", f"prompt:{SMALL}", f"sizes:{BIG}"):
+        assert any(f" {step}: about " in line and line.endswith("min") for line in said.splitlines()), step
+    assert f"experts:{SMALL}: left out, the model has no expert layers" in said
+    assert "sizes:gone:7b: left out, model 'gone:7b' not found" in said
+    assert "together about" in said and "before 06:30" in said
+
+
+def test_a_guess_step_that_would_take_over_an_hour_is_split_by_type(bench, monkeypatch):
+    for name, value in bench.environment.items():
+        monkeypatch.setenv(name, value)
+    arguments = session.parser().parse_args(["--models", BIG, "--folder", str(bench.folder), "--live-config", str(bench.live_config),
+                                             "--system-prompt", str(bench.tmp_path / "prompt.md"), "--steps", "guess"])
+    assert [step.id for step in session.Plan(arguments).steps()] == [f"guess:{BIG}"]
+    monkeypatch.setattr(sys.modules["session_plan"], "LONGEST_SHARED_GUESS_SECONDS", 1)
+    split = session.Plan(arguments).steps()
+    assert [step.id for step in split] == [f"guess:{BIG}:ngram-simple", f"guess:{BIG}:ngram-mod"]
+    assert [step.command("", Path())[-4] for step in split] == ["--type=ngram-simple", "--type=ngram-mod"]
+
+
+def test_a_pair_of_two_families_or_one_that_does_not_fit_is_left_out(bench):
+    assert "is of another family" in bench.run("--dry-run", "--steps", "pair", "--pairs", f"{BIG}={EXPERTS}", models=BIG)[1]
+    bench.settings(vram_budget_mb=300)
+    assert f"the pair with {SMALL} does not fit" in bench.run("--dry-run", "--steps", "pair", models=BIG)[1]
+
+
+def test_a_whole_session_measures_each_step_alone_and_leaves_everything_as_it_was(bench):
+    files = lambda: {path: hashlib.sha256(path.read_bytes()).hexdigest() for path in [*bench.store.rglob("*"), bench.live_config] if path.is_file()}
+    before = files()
+    code, said = bench.run("--steps", "context,guess,pair,sizes", models=f"{BIG},gone:7b")
+    records = bench.records()
+    assert code == 0, said
+    assert {step: record["status"] for step, record in records.items()} == {
+        f"context:{BIG}": "done", "context:gone:7b": "skipped", f"guess:{BIG}": "done", "guess:gone:7b": "skipped",
+        f"pair:{BIG}": "done", "pair:gone:7b": "skipped", f"sizes:{BIG}": "done", "sizes:gone:7b": "skipped"}
+    assert records[f"context:{BIG}"]["verdict"]["passes"] is True
+    assert records[f"context:{BIG}"]["verdict"]["setting"]["model_settings"][BIG]["ctx"] > 2048
+    guess = records[f"guess:{BIG}"]
+    assert set(guess["answer"]["types"]) == {"ngram-simple", "ngram-mod"} and {"thinking", "code edit"} <= set(guess["answer"]["kinds"])
+    assert guess["verdict"]["passes"] and guess["verdict"]["setting"]["speculative"][BIG]["spec_type"].startswith("ngram-")
+    assert records[f"pair:{BIG}"]["verdict"]["setting"] == {"speculative": {BIG: {"draft": SMALL, "spec_type": "draft-simple"}}}
+    assert records[f"sizes:{BIG}"]["answer"]["chat"]["summary"] == {"passed": 1, "cases": 2}
+    assert all(record["card"]["released"] and record["card"]["after"]["used_mb"] == IDLE_MB for record in records.values() if "card" in record)
+    assert all(launch["others"] == [] for launch in bench.launches())
+    page = (bench.folder / "table.md").read_text()
+    assert "What each size can do" in page and f"| {BIG} |" in page and page in said
+    assert files() == before and bench.live.launcher.launched == [] and not (bench.tmp_path / "live-state").exists()
+    assert bench.is_as_it_was()
+
+
+def test_the_expert_cache_is_compared_off_against_the_sizes(bench):
+    bench.settings(vram_budget_mb=320)
+    code, said = bench.run("--steps", "experts", "--expert-sizes", "8,16,500", "--tune-seconds", "60", "--num-ctx", "2048", models=EXPERTS)
+    assert code == 1
+    records = bench.records()
+    assert [step.rpartition(":")[2] for step in records] == ["off", "8", "16", "500", "tune"], said
+    assert records[f"experts:{EXPERTS}:off"]["verdict"]["passes"] is None
+    for size in (8, 16):
+        found = records[f"experts:{EXPERTS}:{size}"]
+        assert found["status"] == "done", said
+        assert found["verdict"]["passes"] is True
+        assert found["verdict"]["setting"]["model_settings"][EXPERTS]["expert_cache_mb"] == size
+    refused = records[f"experts:{EXPERTS}:500"]
+    assert refused["status"] == "failed" and "the cards have too little room for it" in refused["why"], said
+    given = [launch["arguments"][launch["arguments"].index("--moe-cache-mib") + 1] for launch in bench.launches()
+             if "--moe-cache-mib" in launch["arguments"]]
+    assert {"8", "16"} <= set(given) and "--moe-cache-mib" not in bench.launches()[0]["arguments"]
+    assert records[f"experts:{EXPERTS}:tune"]["status"] == "done", said
+
+
+def test_the_saved_prompt_step_times_reading_memory_and_disk(bench):
+    (bench.tmp_path / "prompt.md").write_text(SETUP)
+    bench.runtime(keeps_slots=True)
+    hurried = bench.tmp_path / "hurried"
+    hurried.mkdir()
+    (hurried / "sitecustomize.py").write_text("from arty_engine import promptdisk\npromptdisk.QUIET_SECONDS = 0.5\npromptdisk.TICK_SECONDS = 0.5\n")
+    bench.python_path = f"{hurried}:{REPOSITORY}"
+    code, said = bench.run("--steps", "prompt")
+    found = bench.records()[f"prompt:{SMALL}"]
+    assert code == 0 and found["status"] == "done", said
+    answer = found["answer"]
+    assert answer["problem"] == "" and answer["tokens"] > 1024 and answer["restore_seconds"] >= 0 and answer["read_seconds"] > 0
+    assert set(answer["first_word_seconds"]) == {"read", "memory", "disk"} and "from disk (restore" in found["verdict"]["why"]
+    assert bench.is_as_it_was()
+
+
+def test_a_session_stopped_halfway_goes_on_with_what_is_not_done(bench):
+    first = bench.start("--steps", "context,sizes")
+    bench.wait_for_launch()
+    while not (bench.folder / "results.json").exists():
+        time.sleep(0.05)
+    bench.runtime(waits=60)
+    bench.wait_for_launch(len(bench.launches()) + 1)
+    first.send_signal(signal.SIGINT)
+    code, said = bench.finish(first)
+    assert code == 3 and "stopped by hand (SIGINT)" in said and "goes on from here" in said
+    assert bench.records()[f"context:{SMALL}"]["status"] == "done" and bench.records()[f"sizes:{SMALL}"]["status"] == "stopped"
+    assert bench.is_as_it_was()
+    kept = bench.records()[f"context:{SMALL}"]
+    bench.runtime()
+    code, said = bench.run("--steps", "context,sizes")
+    assert code == 0 and f"context:{SMALL}: done before" in said
+    assert bench.records()[f"context:{SMALL}"] == kept and bench.records()[f"sizes:{SMALL}"]["status"] == "done"
+    code, said = bench.run("--steps", "context", "--num-ctx", "2048")
+    assert "done before" not in said
+
+
+@pytest.mark.parametrize("reason", ["too hot", "taken", "unreadable", "in use"])
+def test_no_step_starts_while_something_speaks_against_it(bench, reason):
+    if reason == "too hot":
+        bench.card(temperature=81)
+        wanted = "the card is at 81 C and the limit is 80 C"
+    elif reason == "taken":
+        bench.card(used=6000)
+        wanted = "the card has 6288 MiB free and a step needs 10444 MiB"
+    elif reason == "unreadable":
+        bench.card(temperature="[N/A]")
+        wanted = "the temperature of the card cannot be read"
+    else:
+        http_json(f"{bench.live.url}/api/generate", {"model": "qwen3:14b"})
+        wanted = "the live service has qwen3:14b loaded"
+    code, said = bench.run("--steps", "sizes")
+    assert code == 3 and wanted in said, said
+    assert bench.launches() == [] and bench.is_as_it_was()
+
+
+@pytest.mark.parametrize("minutes, code", [(-1, session.STOPPED_EARLY), (5, session.SOME_FAILED)])
+def test_no_step_starts_after_the_time_that_was_set(bench, monkeypatch, capsys, minutes, code):
+    for name, value in bench.environment.items():
+        monkeypatch.setenv(name, value)
+    bench.folder.mkdir()
+    limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000, datetime.now() + timedelta(minutes=minutes))
+    step = session.Step("sizes:x", "sizes", "x", command=lambda url, output: ["false"], config={"no such setting": 1})
+    handlers = [signal.getsignal(number) for number in session.STOP_SIGNALS]
+    monkeypatch.setattr(session.signal, "signal", lambda number, handler: None)
+    assert session.Session(bench.folder, [step], {}, limits, 60).run() == code
+    assert ("the time set with --until" in capsys.readouterr().err) is (minutes < 0)
+    assert [signal.getsignal(number) for number in session.STOP_SIGNALS] == handlers and bench.is_as_it_was()
+
+
+def test_a_time_of_day_that_has_passed_is_tomorrow():
+    earlier = datetime.now() - timedelta(minutes=2)
+    assert timedelta(hours=23) < session.time_of_day(f"{earlier:%H:%M}") - datetime.now() < timedelta(hours=24)
+
+
+def test_a_live_service_that_is_not_running_is_in_nobody_s_way(bench):
+    bench.settings(listen="127.0.0.1:9")
+    assert bench.run("--steps", "sizes")[0] == 0
+
+
+def test_a_live_service_that_cannot_be_asked_counts_as_in_use(bench):
+    bench.live.engine.turns.status = lambda: "broken"
+    code, said = bench.run("--steps", "sizes")
+    assert code == 3 and "nobody can tell whether it is in use" in said and bench.launches() == []
+
+
+@pytest.mark.parametrize("change", ["heat", "use"])
+def test_a_step_ends_when_the_card_gets_too_hot_or_the_live_service_is_used(bench, change):
+    bench.runtime(waits=100)
+    process = bench.start("--steps", "sizes")
+    bench.wait_for_launch()
+    if change == "heat":
+        bench.card(temperature=90)
+    else:
+        http_json(f"{bench.live.url}/api/generate", {"model": "qwen3:14b"})
+    code, said = bench.finish(process)
+    assert code == 3 and "(during a step)" in said and bench.records()[f"sizes:{SMALL}"]["status"] == "stopped"
+    assert bench.is_as_it_was()
+
+
+def test_card_memory_that_stays_taken_ends_the_session_loudly(bench):
+    bench.runtime(waits=1)
+    process = bench.start("--steps", "sizes", models=f"{SMALL},{BIG}")
+    bench.wait_for_launch()
+    bench.card(used=4000)
+    code, said = bench.finish(process)
+    assert code == 4 and "LOOK AT THE CARD" in said and "4000 MiB of the card are in use, 300 MiB were before the step" in said
+    assert f"sizes:{BIG}" not in bench.records() and bench.records()[f"sizes:{SMALL}"]["card"]["released"] is False
+    assert bench.is_as_it_was()
+
+
+@pytest.mark.parametrize("ignores_stop", [False, True])
+@pytest.mark.parametrize("killed", ["engine", "bench", "session"])
+def test_nothing_is_left_when_a_process_is_killed(bench, killed, ignores_stop):
+    bench.runtime(waits=100, ignores_stop=ignores_stop)
+    process = bench.start("--steps", "sizes")
+    runtime = bench.wait_for_launch()["pid"]
+    time.sleep(1)
+    engine = int(Path(f"/proc/{runtime}/stat").read_text().rpartition(")")[2].split()[1])
+    children = {int(pid): Path(f"/proc/{pid}/cmdline").read_text()
+                for pid in Path(f"/proc/{process.pid}/task/{process.pid}/children").read_text().split()}
+    measuring = next(pid for pid, command in children.items() if "bench.py" in command)
+    os.kill({"engine": engine, "bench": measuring, "session": process.pid}[killed], signal.SIGKILL)
+    code, said = bench.finish(process)
+    if killed == "session":
+        ends = time.monotonic() + 20
+        while bench.own_processes() and time.monotonic() < ends:
+            time.sleep(0.1)
+        assert bench.own_processes() == []
+        return
+    assert code == 1 and bench.records()[f"sizes:{SMALL}"]["status"] == "failed", said
+    assert bench.records()[f"sizes:{SMALL}"]["card"]["released"] and bench.is_as_it_was()
+
+
+def test_a_killed_runtime_is_loaded_again_by_the_engine_and_nothing_is_left(bench):
+    bench.runtime(waits=100)
+    process = bench.start("--steps", "sizes")
+    first = bench.wait_for_launch()["pid"]
+    time.sleep(1)
+    bench.runtime()
+    os.kill(first, signal.SIGKILL)
+    code, said = bench.finish(process)
+    assert code == 0 and len({launch["pid"] for launch in bench.launches()}) > 1, said
+    assert bench.records()[f"sizes:{SMALL}"]["card"]["released"] and bench.is_as_it_was()
+
+
+def test_a_child_that_ignores_the_stop_is_gone_after_ctrl_c(bench):
+    bench.runtime(waits=100, ignores_stop=True)
+    process = bench.start("--steps", "sizes")
+    bench.wait_for_launch()
+    process.send_signal(signal.SIGINT)
+    time.sleep(1)
+    process.send_signal(signal.SIGINT)
+    code, said = bench.finish(process)
+    assert code == 3 and "stopped by hand" in said and bench.is_as_it_was()
+
+
+def test_a_broken_answer_fails_its_step_and_the_next_one_runs(bench):
+    bench.runtime(broken=True)
+    code, said = bench.run("--steps", "guess,sizes")
+    assert code == 1 and {record["status"] for record in bench.records().values()} == {"failed"}, said
+    assert "Traceback" not in said and bench.is_as_it_was()
+
+
+def test_a_step_that_takes_too_long_fails(bench):
+    bench.runtime(waits=100)
+    code, said = bench.run("--steps", "sizes", "--most-step-seconds", "2")
+    assert code == 1 and "it was not done in 2 s" in said and bench.is_as_it_was()
+
+
+def test_a_folder_that_holds_other_things_keeps_them(bench):
+    kept = bench.folder / "state" / "tuning.json"
+    kept.parent.mkdir(parents=True)
+    kept.write_text("of the live service")
+    assert bench.run("--steps", "sizes")[0] == 0 and kept.read_text() == "of the live service"
+
+
+@pytest.mark.parametrize("place", ["live-models", "live-state", "live-state/inside"])
+def test_a_folder_inside_the_live_service_s_own_is_refused(bench, place):
+    bench.folder = bench.tmp_path / place
+    code, said = bench.run("--steps", "sizes")
+    assert code == 2 and "belongs to the live service" in said and bench.launches() == []
+    assert not (bench.folder / "session.lock").exists()
+
+
+def test_results_that_cannot_be_read_are_not_overwritten(bench):
+    bench.folder.mkdir()
+    (bench.folder / "results.json").write_text("{")
+    code, said = bench.run()
+    assert code == 2 and "move it away" in said and (bench.folder / "results.json").read_text() == "{"
