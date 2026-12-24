@@ -42,8 +42,8 @@ WINNER_USED = "the fastest settings in the saved tuning of this model on this ma
 NOTHING_FASTER = f"no value tried was at least {round((1 - WORTHWHILE_GAIN) * 100)}% faster than the current settings"
 WINNER_OUT_OF_BOUNDS = "the saved tuning names more threads or layers than there are, so it is not used"
 WINNER_SET_BY_HAND = "every tuned setting is set by hand or decided by guess_ahead or the slots"
-WINNER_FOR_ANOTHER_SPLIT = ("the saved tuning only holds how the model was laid out for the split that did not start, "
-                            "so it is not used by layers")
+WINNER_FOR_ANOTHER_SPLIT = ("the saved tuning only holds the layout or the expert cache for the split that did not "
+                            "start, so it is not used by layers")
 WINNER_WITHOUT_ITS_CACHE = f"{WINNER_USED}, without its expert cache"
 WINNER_ONLY_A_CACHE = "the saved tuning only holds an expert cache, which is left out"
 WINNER_LEFT_OUT = "it does not fit now where the settings without a tuning fit; the engine log has the details"

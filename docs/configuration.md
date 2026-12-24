@@ -736,8 +736,8 @@ card and computer. Through WSL it is unknown.
 
 Which cache types a split refuses is not known beforehand, so the engine finds out when the runtime starts. When it exits
 with `row` or `tensor`, the model is loaded by layers instead, and the engine log and `split_note` in `/api/ps` say so.
-Its saved tuning is used there too, but without `expert_split` when the log names no refusal, as that was measured for the
-other split; when it does not load with the tuning, it is loaded without. So a split that never starts costs one start more,
+Its saved tuning is used there too, but without `expert_split` and `expert_cache` when the log names no refusal, as those
+were measured for the other split; when it does not load with the tuning, it is loaded without. So a split that never starts costs one start more,
 or two with a saved tuning. Fewer automatic slots are then tried by layers only. On one card all this is done only for a
 refusal the runtime's log names.
 

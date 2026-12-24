@@ -1659,7 +1659,7 @@ class RunnerPool:
         if not settings:
             return TunedChoice(tuning.WINNER_SET_BY_HAND)
         if self._left_a_split_that_failed(plan):
-            settings = tuning.without_knobs(settings, {SPLIT})
+            settings = tuning.without_knobs(settings, {SPLIT, EXPERT_CACHE})
             if not settings:
                 return TunedChoice(tuning.WINNER_FOR_ANOTHER_SPLIT)
         if refusal := self.split_refusal(replace(plan, tuned=TunedChoice(settings=settings))):

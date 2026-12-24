@@ -153,3 +153,17 @@ def test_a_cache_named_in_extra_args_is_not_taken_out(tmp_path, known):
     with pytest.raises(LoadError, match="exited with 1"):
         load_once(pool)
     pool.shutdown()
+
+
+@pytest.mark.parametrize("winner, kept, why", [
+    ({**LAYOUT, EXPERT_CACHE_MB: 64}, {}, tuning.WINNER_FOR_ANOTHER_SPLIT), ({EXPERT_CACHE_MB: 64}, {}, tuning.WINNER_FOR_ANOTHER_SPLIT),
+    ({**LAYOUT, EXPERT_CACHE_MB: 64, "batch": 1024, "ubatch": 256}, {"batch": 1024, "ubatch": 256}, tuning.WINNER_USED)])
+def test_a_cache_tuned_for_a_split_that_failed_is_not_used_by_layers(tmp_path, known, big_model, winner, kept, why):
+    pool, launcher = pool_with_cache(tmp_path, TimedRuntime(fails=lambda arguments: last_split(arguments) == "tensor"), **BY_TENSOR)
+    pool.memories = lambda: [GpuMemory(total_mb=12288, used_mb=12288 - ONE_OF_TWO_CARDS_THAT_HOLD_A_CACHE)] * 2
+    save_winner(pool, winner)
+    runner = load_once(pool)
+    assert [(last_split(command), value_of(command, OPTION)) for command in launcher.commands] == [
+        ("tensor", "64"), ("tensor", None), ("layer", None)]
+    assert runner.plan.tuned.describe() == {"settings": kept, "why": why}
+    pool.shutdown()
