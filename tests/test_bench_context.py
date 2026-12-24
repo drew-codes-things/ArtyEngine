@@ -13,12 +13,13 @@ FIXTURES = Path(__file__).resolve().parent / "fixtures"
 MODEL = "made-up:latest"
 TOOLS = [{"type": "function", "function": {"name": "recall_conversations", "description": "Search past conversations.", "parameters": {}}}]
 ROOMY = 100_000
+UNLOAD_ALL = bench.unload_all
 QUESTIONS_PER_LENGTH = 2 * (len(long_context.FACT_DEPTHS) + len(long_context.PAIR_DEPTHS) + long_context.ABSENT_QUESTIONS)
 
 
 @pytest.fixture
 def server(monkeypatch):
-    monkeypatch.setattr(bench, "unload_all", lambda base: None)
+    monkeypatch.setattr(bench, "unload_all", lambda base, *limits: None)
     running = ForgetfulServer()
     yield running
     running.close()
@@ -132,6 +133,18 @@ def test_the_run_ends_when_the_set_time_is_over_even_inside_an_answer(server, tr
     assert [item["ended"] for item in result["lengths"]] == [bench.OUT_OF_TIME]
     assert result["longest_useful_prompt"]["tokens"] is None
     assert "not finished (the set time ran out)" in result["longest_useful_prompt"]["reason"]
+
+
+@pytest.mark.time_limit(10)
+@pytest.mark.parametrize("loaded, load_waits", [([], 30), ([MODEL], 30), ([MODEL], 0)])
+def test_loading_and_unloading_end_when_the_set_time_is_over(server, monkeypatch, loaded, load_waits):
+    monkeypatch.setattr(bench, "unload_all", UNLOAD_ALL)
+    server.loaded, server.load_waits = loaded, load_waits
+    started = time.monotonic()
+    result = measured(server, [1000], seconds=2.5)
+    assert time.monotonic() - started < 5
+    assert result["lengths"] == [] and server.requests == []
+    assert "the model did not load (TimeoutError" in result["longest_useful_prompt"]["reason"]
 
 
 def test_a_server_error_is_named_and_not_counted_as_forgetting(server):

@@ -46,8 +46,9 @@ same texts and questions.
 - The run goes from short to long and stops at a length with too many wrong answers to reach three quarters of
   `--least-recall`, with a first word over its limit, with a server error, or that does not fit in `--num-ctx` with the
   tools and the answer. A narrow miss does not stop it.
-- `--context-seconds` (1200) is the most time per model, loading included. A question still running then is cut off, and an
-  unfinished length is never named. A server that falls silent in the middle of an answer can take longer.
+- `--context-seconds` (1200) is the most time per model, unloading the others and loading included. A question still
+  running then is cut off, and an unfinished length is never named. A server that falls silent in the middle of an answer
+  can take longer.
 - Every request uses the one `--num-ctx`, so set it to the largest context that fits, and give the part its own
   `--output`: the file holds one `num_ctx` for all its parts.
 

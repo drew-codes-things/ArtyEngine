@@ -37,6 +37,8 @@ class ForgetfulServer:
         self.trickles = False
         self.share_of_chats_read_before = 0
         self.loads = True
+        self.load_waits = 0
+        self.loaded: list[str] = []
         self.requests: list[dict] = []
         self.read: list[str] = []
         self.closing = threading.Event()
@@ -56,11 +58,12 @@ class ForgetfulServer:
 
             def do_GET(self):
                 self._start(200)
-                self._line({"models": []})
+                self._line({"models": [{"name": name} for name in server.loaded]})
 
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if self.path == "/api/generate":
+                    server.closing.wait(server.load_waits)
                     self._start(200 if server.loads else 404)
                     self._line({"done": True})
                     return

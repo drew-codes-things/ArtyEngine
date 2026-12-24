@@ -73,7 +73,7 @@ ARITHMETIC = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.m
               ast.Pow: operator.pow, ast.USub: operator.neg, ast.Mod: operator.mod}
 
 
-def call(base: str, path: str, body: dict | None = None, timeout: int = TIMEOUT_SECONDS):
+def call(base: str, path: str, body: dict | None = None, timeout: float = TIMEOUT_SECONDS):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(f"{base}{path}", data=data, headers={"Content-Type": "application/json"})
     with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -114,13 +114,22 @@ def vram_growth_mb(before: int | None, after: int | None) -> int | None:
     return after - before
 
 
-def unload_all(base: str) -> None:
-    for model in call(base, "/api/ps").get("models", []):
-        call(base, "/api/generate", {"model": model["name"], "keep_alive": 0})
-    deadline = time.monotonic() + VRAM_SETTLE_SECONDS
-    while call(base, "/api/ps").get("models") and time.monotonic() < deadline:
+def seconds_left(deadline: float) -> float:
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError(OUT_OF_TIME)
+    return left
+
+
+def unload_all(base: str, deadline: float = math.inf) -> None:
+    def call_in_time(path: str, body: dict | None = None):
+        return call(base, path, body, timeout=min(TIMEOUT_SECONDS, seconds_left(deadline)))
+    for model in call_in_time("/api/ps").get("models", []):
+        call_in_time("/api/generate", {"model": model["name"], "keep_alive": 0})
+    settled_by = time.monotonic() + VRAM_SETTLE_SECONDS
+    while call_in_time("/api/ps").get("models") and time.monotonic() < settled_by:
         time.sleep(0.5)
-    time.sleep(2)
+    time.sleep(min(2, seconds_left(deadline)))
 
 
 def long_prompt(system_prompt: str) -> list[dict]:
@@ -268,9 +277,9 @@ def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths
                "options": {"temperature": 0, "seed": seed, "num_ctx": context, "num_predict": CONTEXT_ANSWER_TOKENS}}
     rows, ended, characters_per_token = [], "", CHARACTERS_PER_TOKEN
     try:
-        unload_all(base)
+        unload_all(base, deadline)
         call(base, "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": context}},
-             timeout=max(1, min(TIMEOUT_SECONDS, deadline - time.monotonic())))
+             timeout=min(TIMEOUT_SECONDS, seconds_left(deadline)))
     except Exception as error:
         lengths, ended = [], f"the model did not load ({type(error).__name__}: {error})"
     for length in lengths:
