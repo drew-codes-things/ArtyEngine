@@ -249,11 +249,12 @@ def ask_at_length(base: str, request: dict, length: int, cases: list, tools: lis
             break
     cold = [reply for reply in first_replies.values() if was_read_cold(reply)]
     fresh = [without_cached_tokens(reply) for reply in cold]
+    first_words = [round(reply["first_token_seconds"] or reply["wall_seconds"], 3) for reply in first_replies.values()]
     counts = {setting: token_total([reply], "prompt_eval_count") for setting, reply in first_replies.items()}
     return {"length": length, "questions": len(cases), "asked": len(results), "right": right,
             "prompt_tokens": min(counts.values()) if counts and UNAVAILABLE not in counts.values() else UNAVAILABLE,
             "prompt_tokens_by_setting": counts,
-            "first_word_seconds": max((round(reply["first_token_seconds"] or reply["wall_seconds"], 3) for reply in cold), default=UNAVAILABLE),
+            "first_word_seconds": max(first_words) if cold and len(cold) == len(first_replies) else UNAVAILABLE,
             "reading_tokens_per_second": shown(prompt_rate(fresh), fresh, "prompt_eval_count", "prompt_eval_duration", show_inputs),
             "ended": ended, "results": results}
 

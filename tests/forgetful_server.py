@@ -35,6 +35,7 @@ class ForgetfulServer:
         self.counts_tokens = True
         self.calls_a_tool = False
         self.trickles = False
+        self.share_of_chats_read_before = 0
         self.loads = True
         self.requests: list[dict] = []
         self.read: list[str] = []
@@ -76,14 +77,16 @@ class ForgetfulServer:
                 if server.breaks_at_tokens and tokens >= server.breaks_at_tokens:
                     self._start(500)
                     return
-                cached = 0 if text not in server.read else len(text) // CHARACTERS_PER_TOKEN
+                with_tools = bool(body.get("tools"))
+                was_read = text in server.read
+                read_before = int(tokens * server.share_of_chats_read_before) if with_tools else 0
+                cached = len(text) // CHARACTERS_PER_TOKEN if was_read else read_before
                 server.read.append(text)
                 self._start(200)
-                if not cached:
+                if not was_read:
                     server.closing.wait(server.waits(tokens))
                 while server.trickles and not server.closing.wait(0.05):
                     self._line({"message": {"content": "well "}})
-                with_tools = bool(body.get("tools"))
                 forgotten = server.forgets(tokens, question, with_tools)
                 message = {"content": "UNKNOWN" if forgotten else found_answer(text, question)}
                 if server.calls_a_tool and with_tools:

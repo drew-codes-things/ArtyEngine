@@ -40,8 +40,9 @@ same texts and questions.
   the length asked for.
 - A shorter length that failed does not lower the number; the reason names it.
 - The first word and the reading speed come from the first question about each text, before the server has it in its cache.
-  When the server says it had read more than a tenth of that prompt before, as in a second run with the same seed, the
-  value is `"unavailable"` and no length passes: take another seed.
+  When the server says it had read more than a tenth of either prompt before, as in a second run with the same seed, the
+  first word is `"unavailable"` and the length does not pass, however fast the other one was: take another seed. A model
+  whose template puts the tools before the system prompt can hit this at every length after the first, with any seed.
 - The run goes from short to long and stops at a length with too many wrong answers to reach three quarters of
   `--least-recall`, with a first word over its limit, with a server error, or that does not fit in `--num-ctx` with the
   tools and the answer. A narrow miss does not stop it.

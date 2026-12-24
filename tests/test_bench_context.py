@@ -111,6 +111,16 @@ def test_a_text_read_before_names_no_length_and_asks_for_another_seed(server):
     assert measured(server, [1000], seed=2)["longest_useful_prompt"]["tokens"]
 
 
+@pytest.mark.parametrize("read_before, first_word, passes", [(0, 0.3, False), (0, 5, True), (0.5, 0.3, False), (0.5, 5, False)])
+def test_a_length_passes_only_when_both_first_words_were_timed_on_unread_texts(server, read_before, first_word, passes):
+    server.share_of_chats_read_before = read_before
+    server.waits = lambda tokens: 0.4 if server.requests[-1].get("tools") else 0
+    result = measured(server, [1000], first_word=first_word)
+    assert (result["longest_useful_prompt"]["tokens"] is not None) is passes
+    timed = result["lengths"][0]["first_word_seconds"]
+    assert timed == "unavailable" if read_before else timed >= 0.4
+
+
 @pytest.mark.time_limit(10)
 @pytest.mark.parametrize("trickles", [False, True])
 def test_the_run_ends_when_the_set_time_is_over_even_inside_an_answer(server, trickles):
