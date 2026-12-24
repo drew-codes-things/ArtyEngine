@@ -240,7 +240,8 @@ cancelled first: the client gets a 503, or an error at the end of a stream that 
 asked again. A model that goes to sleep on its own is never cut short.
 
 When the engine is stopped (SIGTERM or Ctrl+C) it stops the runtimes at once. With `drain_seconds` it first closes its
-port, starts no new loads, and gives the answers in progress that long to finish; a second signal ends the wait. Keep it
+port, starts no new loads, and gives the answers in progress that long to finish; a second signal ends the wait. A
+second signal also ends a runtime that is slow to stop at once, with or without `drain_seconds`. Keep `drain_seconds`
 below the service's own stop limit (systemd's `TimeoutStopSec`, 90 s unless the unit says otherwise). Answers from remote
 models are not waited for.
 

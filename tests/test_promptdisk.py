@@ -7,7 +7,7 @@ from dataclasses import replace
 
 import pytest
 
-from arty_engine import promptdisk, server
+from arty_engine import promptdisk, server, stopping
 from arty_engine.config import Config
 from arty_engine.gpu import GpuMemory
 from arty_engine.promptdisk import FILE_PREFIX, MOST_FILES
@@ -828,7 +828,7 @@ def test_the_settings_file_is_looked_at_while_the_engine_runs(machine, tmp_path,
             assert machine.files() == []
     monkeypatch.setattr(server, "EngineServer", ServesUntilTheFilesAreGone)
     monkeypatch.setattr(server, "make_handler", lambda engine: None)
-    monkeypatch.setattr(server.signal, "signal", lambda *arguments: None)
+    monkeypatch.setattr(stopping.signal, "signal", lambda *arguments: None)
     server.main(["--config", str(path)])
 
 

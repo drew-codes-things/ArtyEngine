@@ -414,6 +414,10 @@ def folder_problem(folder: Path, live) -> str:
     return f"{folder} belongs to the live service, name another --folder" if any(place in (asked, *asked.parents) for place in own) else ""
 
 
+def support_problem(folder: Path) -> str:
+    return "" if folder.is_dir() else f"there is no folder {folder}; --support names the one with eval_scoring.py and e2e_battery.py"
+
+
 def seconds_left(steps: list[Step], records: dict) -> float:
     to_run = unfinished(records, steps)
     return sum(RUNS * (step.seconds + COOLING_GUESS_SECONDS) for step in steps if step.id in to_run)
@@ -490,7 +494,7 @@ def main() -> int:
         plan = Plan(arguments)
         steps = plan.steps()
         live_url = live_address(plan.live.listen)
-        if problem := folder_problem(Path(arguments.folder), plan.live):
+        if problem := folder_problem(Path(arguments.folder), plan.live) or support_problem(Path(arguments.support)):
             raise ValueError(problem)
         records = read_records(Path(arguments.folder))
     except (OSError, ValueError, LookupError) as error:

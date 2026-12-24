@@ -21,7 +21,11 @@ BUILD_FOR = {CPU: "linux-x64", CUDA: "linux-cuda-12.8-x64", ROCM: "linux-rocm-10
 CUDA_LIBRARY = "cudart"
 PROBE_TIMEOUT_SECONDS = 2
 VERSION_QUESTION = "--version"
-DEBIAN_PACKAGES = {"libgomp.so.1": "libgomp1", "libvulkan.so.1": "libvulkan1"}
+INSTALL_COMMANDS = {"Debian and Ubuntu": "sudo apt install", "Fedora": "sudo dnf install", "Arch": "sudo pacman -S", "Alpine": "apk add"}
+PACKAGES = {"libgomp.so.1": ("libgomp1", "libgomp", "gcc-libs", "libgomp"),
+            "libvulkan.so.1": ("libvulkan1", "vulkan-loader", "vulkan-icd-loader", "vulkan-loader")}
+LIBRARY_NAME = r"(lib[\w.+-]{1,100})"
+MISSED_LIBRARY = re.compile(rf"{LIBRARY_NAME}: cannot open shared object file|Error loading shared library {LIBRARY_NAME}:")
 VERSION_TIMEOUT_SECONDS = 10
 VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
 MOST_QUOTED_CHARS = 200
@@ -50,7 +54,7 @@ def install_command(backend: Backend) -> str:
 
 
 def quoted_line(line: str) -> str:
-    return "".join(character if character.isprintable() else " " for character in scrub(line)).strip()[:MOST_QUOTED_CHARS]
+    return "".join(character if character.isprintable() else " " for character in scrub(line)).strip()
 
 
 def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
@@ -61,16 +65,24 @@ def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
     lines = [line for line in answer.text.splitlines() if line.strip()]
     version = next((line for line in lines if VERSION_LINE.search(line[:MOST_SEARCHED_CHARS])), "")
     if version and answer.code == 0:
-        return quoted_line(version), ""
-    said = f"said: {quoted_line(lines[-1])}" if lines else "said nothing"
+        return quoted_line(version)[:MOST_QUOTED_CHARS], ""
+    telling = next((line for line in lines if missed_library(line)), lines[-1] if lines else "")
+    said = f"said: {quoted_line(telling)}" if telling else "said nothing"
     return "", f"it ended with code {answer.code} and {said}" if answer.code else f"it {said}"
 
 
+def missed_library(text: str) -> str:
+    found = MISSED_LIBRARY.search(text)
+    return found[1] or found[2] if found else ""
+
+
 def runtime_repair(problem: str, backend: Backend) -> str:
-    package = next((package for library, package in DEBIAN_PACKAGES.items() if f"{library}: cannot open" in problem), "")
-    if package:
-        return f"install that library on this system, on Debian and Ubuntu with sudo apt install {package}"
-    return ("add the folder of a library it misses to library_path, or install it again with "
+    library = missed_library(problem)
+    if library in PACKAGES:
+        commands = [f"on {system} with {command} {package}"
+                    for (system, command), package in zip(INSTALL_COMMANDS.items(), PACKAGES[library])]
+        return f"install {library} on this system, {', '.join(commands)}"
+    return (f"add the folder of {library or 'a library it misses'} to library_path, or install it again with "
             f"{install_command(backend)} --replace")
 
 
@@ -85,7 +97,8 @@ def runtime_finding(config: Config, backend: Backend) -> Finding:
         return Finding(MISSING, "runtime", f"{binary} may not be run by this account; chmod a+x makes it a program")
     version, problem = ask_version(binary, backend)
     if problem:
-        return Finding(MISSING, "runtime", f"{binary} does not work as a model runtime, asked for its version: {problem}; "
+        return Finding(MISSING, "runtime", f"{binary} does not work as a model runtime, asked for its version: "
+                                           f"{problem[:MOST_QUOTED_CHARS]}; "
                                            f"{runtime_repair(problem, backend)}")
     if backend.name != CPU and is_processor_build(binary):
         return Finding(NOTE, "runtime", f"{binary} is the {BUILD_FOR[CPU]} build, for the processor only, so models do not use the card "

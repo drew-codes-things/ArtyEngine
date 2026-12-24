@@ -224,6 +224,13 @@ def test_the_dry_run_lists_every_step_with_a_time_and_starts_nothing(bench):
     assert "together about" in said and "before 06:30" in said
 
 
+def test_the_plan_stops_at_a_missing_support_folder(bench):
+    absent = bench.tmp_path / "absent"
+    code, said = bench.run("--dry-run", "--support", str(absent))
+    assert code == 2 and bench.launches() == [] and not bench.folder.exists()
+    assert said == f"not started: there is no folder {absent}; --support names the one with eval_scoring.py and e2e_battery.py\n"
+
+
 def test_a_guess_step_that_would_take_over_an_hour_is_split_by_type(bench, monkeypatch):
     for name, value in bench.environment.items():
         monkeypatch.setenv(name, value)

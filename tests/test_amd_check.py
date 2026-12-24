@@ -1449,10 +1449,10 @@ def test_programs_left_behind_by_the_packages_and_the_runtime_are_ended(rig, fol
 
 def test_a_release_listing_that_hangs_is_given_up_without_a_time_limit(rig):
     amd_with_rocm(rig)
-    program(rig.bin, "curl", FAKE_CURL.replace("  *api.github.com*) ", '  *api.github.com*) [ -z "$out" ] || exec sleep 45; '))
-    started = time.monotonic()
+    program(rig.bin, "curl", FAKE_CURL.replace("  *api.github.com*) ", '  *api.github.com*) [ -z "$out" ] || { sleep 30; touch "$FAKE_ROOT/hung-to-its-end"; }; '))
     finished = rig.run("--stop-after", "download", script=rig.kit_with(LISTING_SECONDS="1"))
-    assert finished.returncode == 0 and time.monotonic() - started < 30, finished.stdout
+    assert finished.returncode == 0 and any("api.github.com" in call for call in rig.curl_calls()), finished.stdout
+    assert not (rig.root / "hung-to-its-end").exists()
     assert "listing could not be read as a second check" in rig.steps()["download"]
 
 

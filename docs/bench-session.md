@@ -10,7 +10,7 @@ which setting would follow.
 
 It needs Linux and a graphics card, and the models have to be installed in the live service's store. The setup
 prompt and the chat battery it uses are Arty's ([bench.md](bench.md)); without Arty the plan stops at the first missing
-file, and `--system-prompt` and `--support` name your own. Run it as the user the live service runs as.
+file or folder, and `--system-prompt` and `--support` name your own. Run it as the user the live service runs as.
 
 1. Look at the plan. This starts no engine and writes nothing; it reads the card and asks the runtime for its `--help`:
 

@@ -307,3 +307,17 @@ def test_the_owner_s_private_group_may_write_but_not_everyone_or_a_user_on_an_ac
     (tmp_path / opened).chmod(0o755)
     os.setxattr(tmp_path / opened, "system.posix_acl_access", LETS_USER_65534_WRITE)
     assert str(tmp_path / opened) in extrapath.program_problem(path)
+
+
+@ON_LINUX
+@pytest.mark.parametrize("tests", ["test_extra_path.py::test_every_folder_up_to_the_root_is_checked",
+                                   "test_extra_path.py::test_the_owner_s_private_group_may_write_but_not_everyone_or_a_user_on_an_access_list",
+                                   "test_extra_starts.py::test_the_script_of_an_installed_runtime_is_checked"])
+def test_the_tests_pass_in_a_temporary_folder_that_others_may_write_to(tmp_path, tests):
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    os.chown(shared, -1, max(os.getgroups(), default=os.getgid()))
+    shared.chmod(0o2777)
+    finished = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(Path(__file__).with_name(tests))],
+                              env={**os.environ, "TMPDIR": str(shared)}, umask=0, capture_output=True, text=True, timeout=120)
+    assert finished.returncode == 0, finished.stdout

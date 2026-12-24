@@ -1,3 +1,4 @@
+import os
 import sys
 import threading
 from pathlib import Path
@@ -7,7 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
-from arty_engine import backend, runner, server
+from arty_engine import backend, extrapath, runner, server
+
+ONLY_THE_OWNER_WRITES = 0o022
 
 
 @pytest.fixture
@@ -20,6 +23,7 @@ def closed(tmp_path):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "time_limit(seconds): fail the test when it is still running after that long")
+    os.umask(ONLY_THE_OWNER_WRITES)
 
 
 @pytest.hookimpl(tryfirst=True)
@@ -44,6 +48,22 @@ def pytest_pyfunc_call(pyfuncitem):
     if raised:
         raise raised[0]
     return True
+
+
+@pytest.fixture(scope="session")
+def own_folder(tmp_path_factory):
+    folder = tmp_path_factory.getbasetemp().resolve()
+    if hasattr(os, "chown"):
+        os.chown(folder, -1, os.getgid())
+        folder.chmod(0o700)
+    return folder
+
+
+@pytest.fixture(autouse=True)
+def a_temporary_folder_nobody_else_writes_to(own_folder, monkeypatch):
+    above = own_folder.parents
+    others_can_replace_in = extrapath.others_can_replace_in
+    monkeypatch.setattr(extrapath, "others_can_replace_in", lambda folder: folder not in above and others_can_replace_in(folder))
 
 
 @pytest.fixture(autouse=True)
