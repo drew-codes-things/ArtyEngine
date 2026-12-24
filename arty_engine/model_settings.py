@@ -10,8 +10,10 @@ RPC_AUTO, RPC_ALWAYS, RPC_NEVER = "auto", "always", "never"
 RPC_MODES = (RPC_AUTO, RPC_ALWAYS, RPC_NEVER)
 LOAD_LOCALLY, FAIL = "local", "fail"
 WHEN_WORKERS_DOWN = (LOAD_LOCALLY, FAIL)
-NO_SPLIT = "none"
-SPLIT_MODES = (NO_SPLIT, "layer", "row", "tensor")
+NO_SPLIT, BY_LAYER, BY_ROW, BY_TENSOR = "none", "layer", "row", "tensor"
+SPLIT_MODES = (NO_SPLIT, BY_LAYER, BY_ROW, BY_TENSOR)
+INSIDE_LAYERS = (BY_ROW, BY_TENSOR)
+SPLIT_MODE = "split_mode"
 SWITCH_WORDS = ("on", "off", "auto")
 LOAD_MODES = ("auto", "none", "mmap", "mlock", "mmap+mlock", "dio")
 ROPE_SCALING = ("none", "linear", "yarn")
@@ -30,7 +32,7 @@ GPU_CHOICE, ANY_CARD = "gpu", "auto"
 CARD_ID = re.compile(r"GPU-[0-9A-Za-z-]+")
 SHARE_KEYS = {"id", "weight"}
 SMALLEST_WEIGHT, LARGEST_WEIGHT = 0.001, 1_000_000_000
-SET_BY_POSITION = ("devices", "tensor_split", "split_mode", "main_gpu")
+SET_BY_POSITION = ("devices", "tensor_split", SPLIT_MODE, "main_gpu")
 
 
 @dataclass(frozen=True)
@@ -239,7 +241,7 @@ def check_one_model(model: str, settings, worker_names: set[str]) -> None:
 def check_beside_card_choice(prefix: str, settings: dict) -> None:
     if not card_shares(settings):
         return
-    by_position = [key for key in SET_BY_POSITION if key in settings]
+    by_position = set_by_position(settings)
     if by_position:
         raise ValueError(f"{prefix}: {GPU_CHOICE} names the cards itself, so {', '.join(by_position)} cannot be set beside it")
     if settings.get("rpc") == RPC_ALWAYS:
@@ -325,8 +327,18 @@ def card_shares(settings: dict) -> tuple[CardShare, ...]:
     return tuple(CardShare(share["id"], share["weight"]) for share in choice)
 
 
-def split_layout(shares: tuple[CardShare, ...]) -> dict:
-    return {"split_mode": "layer", "tensor_split": [share.weight for share in shares]} if len(shares) > 1 else {}
+def set_by_position(settings: dict) -> list[str]:
+    names_the_kind = len(card_shares(settings)) > 1 and settings.get(SPLIT_MODE) != NO_SPLIT
+    return [key for key in SET_BY_POSITION if key in settings and not (names_the_kind and key == SPLIT_MODE)]
+
+
+def split_refusal(mode: str, cache_types: list[str]) -> str:
+    return (f"this runtime does not start with {SPLIT_MODE} {mode} and cache type {' and '.join(dict.fromkeys(cache_types))} "
+            f"together; set {SPLIT_MODE} to {BY_LAYER}, or another kv_cache_type")
+
+
+def split_layout(shares: tuple[CardShare, ...], mode: str = BY_LAYER) -> dict:
+    return {SPLIT_MODE: mode, "tensor_split": [share.weight for share in shares]} if len(shares) > 1 else {}
 
 
 def layout_for(settings: dict, with_workers: bool) -> dict:

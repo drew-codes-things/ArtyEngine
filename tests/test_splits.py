@@ -1,0 +1,151 @@
+import io
+
+import pytest
+
+from arty_engine import store
+from arty_engine.config import Config
+from arty_engine.runner import SPLIT_MODE_VARIABLE, LoadError
+from arty_engine.server import ps_entry
+from arty_engine.splits import SplitRefusals, says_it_refuses
+from test_tuning import (PINNED, TimedRuntime, load_once, make_pool, save_winner, tried_values, tuned, value_of, why_skipped)
+
+MADE_UP_REFUSAL = b"error: this split mode is not available with a cache of this type\n"
+BY_TENSOR = {"model_settings": {"mix": {"split_mode": "tensor"}}}
+CARDS = [{"id": "GPU-aa", "weight": 1}, {"id": "GPU-bb", "weight": 1}]
+
+
+@pytest.fixture(autouse=True)
+def folders_that_need_no_sync(monkeypatch):
+    monkeypatch.setattr(store, "sync_folder", lambda folder: None)
+
+
+def last_split(arguments):
+    modes = [following for flag, following in zip(arguments, arguments[1:]) if flag == "-sm"]
+    return modes[-1] if modes else None
+
+
+class SplitRuntime(TimedRuntime):
+    def __init__(self, refused=("q8_0",), says=MADE_UP_REFUSAL, **options):
+        super().__init__(fails=lambda arguments: last_split(arguments) in ("row", "tensor")
+                         and value_of(arguments, "-ctk") in refused, **options)
+        self.says = says
+
+    def __call__(self, arguments, **kwargs):
+        process = super().__call__(arguments, **kwargs)
+        if process.returncode is not None:
+            process.stdout = io.BytesIO(self.says)
+        return process
+
+    @property
+    def tried(self):
+        return [(last_split(command), value_of(command, "-ctk")) for command in self.commands]
+
+
+def test_a_refused_split_falls_back_to_layers_and_is_remembered(tmp_path):
+    pool, launcher = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    runner = load_once(pool)
+    assert launcher.tried == [("tensor", "q8_0"), ("layer", "q8_0")] and runner.alive
+    assert "split_mode tensor and cache type q8_0" in ps_entry(runner)["split_note"]
+    pool.shutdown()
+    pool, launcher = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    assert "split_mode tensor and cache type q8_0" in load_once(pool).plan.split_note
+    assert launcher.tried == [("layer", "q8_0")]
+    pool.shutdown()
+
+
+def test_another_cache_type_or_another_runtime_release_is_still_tried(tmp_path):
+    pool, _ = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    load_once(pool)
+    pool.shutdown()
+    pool, launcher = make_pool(tmp_path, SplitRuntime(), kv_cache_type="f16", **BY_TENSOR)
+    assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "f16")]
+    pool.shutdown()
+    pool, launcher = make_pool(tmp_path, SplitRuntime(refused=()), folder=f"{PINNED}-next", **BY_TENSOR)
+    assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "q8_0")]
+    pool.shutdown()
+
+
+def test_a_failed_start_without_a_clear_refusal_falls_back_but_is_not_remembered(tmp_path):
+    pool, launcher = make_pool(tmp_path, SplitRuntime(says=b"out of memory\n"), **BY_TENSOR)
+    assert "did not start with split_mode tensor" in load_once(pool).plan.split_note
+    assert launcher.tried == [("tensor", "q8_0"), ("layer", "q8_0")]
+    assert not (tmp_path / "state" / "refused_splits.json").exists()
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("settings, starts", [(BY_TENSOR, ["tensor", "layer"]), ({}, [None]),
+                                              ({"model_settings": {"mix": {"split_mode": "layer"}}}, ["layer"])])
+def test_a_model_that_never_starts_still_fails(tmp_path, settings, starts):
+    pool, launcher = make_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), **settings)
+    with pytest.raises(LoadError, match="exited with 1"):
+        load_once(pool)
+    assert [last_split(command) for command in launcher.commands] == starts
+    pool.shutdown()
+
+
+def test_a_split_named_in_extra_args_or_the_environment_falls_back_too(tmp_path, monkeypatch):
+    pool, launcher = make_pool(tmp_path, SplitRuntime(), extra_args={"mix": ["--split-mode", "tensor", "-sm", "row"]})
+    assert "split_mode row" in load_once(pool).plan.split_note
+    assert launcher.tried == [("row", "q8_0"), ("layer", "q8_0")]
+    pool.shutdown()
+    monkeypatch.setenv(SPLIT_MODE_VARIABLE, "tensor")
+    pool, launcher = make_pool(tmp_path, TimedRuntime(fails=lambda arguments: last_split(arguments) is None))
+    assert load_once(pool).alive and [last_split(command) for command in launcher.commands] == [None, "layer"]
+    pool.shutdown()
+
+
+def test_the_tuning_measures_by_layers_once_the_split_is_refused(tmp_path):
+    pool, launcher = make_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    result = tuned(pool)
+    assert result["recorded"] and result["tries"][0].get("failed") is None
+    assert launcher.tried[0] == ("tensor", "q8_0") and {split for split, _ in launcher.tried[1:]} == {"layer"}
+    pool.shutdown()
+
+
+def test_the_tuning_skips_a_cache_type_the_split_is_known_to_refuse(tmp_path):
+    pool, launcher = make_pool(tmp_path, SplitRuntime(refused=("f16",)), **BY_TENSOR)
+    first = tuned(pool)
+    assert "f16" in str(tried_values(first, "cache_type")) and launcher.tried.count(("tensor", "f16")) == 1
+    second = tuned(pool)
+    assert tried_values(second, "cache_type") == [] and launcher.tried.count(("tensor", "f16")) == 1
+    assert "split_mode tensor and cache type f16" in why_skipped(second, "cache_type")[0]
+    pool.shutdown()
+
+
+def test_a_saved_tuning_with_a_refused_cache_type_is_used_without_it(tmp_path):
+    pool, launcher = make_pool(tmp_path, SplitRuntime(refused=("f16",)), **BY_TENSOR)
+    tuned(pool)
+    save_winner(pool, {"kv_cache_type": "f16", "batch": 2048, "ubatch": 2048})
+    runner = load_once(pool)
+    assert runner.plan.tuned.settings == {"batch": 2048, "ubatch": 2048} and runner.plan.split_note == ""
+    save_winner(pool, {"kv_cache_type": "f16"})
+    pool.unload("mix:latest")
+    assert "cache type f16" in load_once(pool).plan.tuned.why
+    assert launcher.tried[-1] == ("tensor", "q8_0")
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("settings, words", [
+    ({"gpu": "GPU-aa", "split_mode": "tensor"}, "split_mode cannot be set beside it"),
+    ({"gpu": CARDS, "split_mode": "none"}, "split_mode cannot be set beside it"),
+    ({"gpu": CARDS, "split_mode": "tensor", "main_gpu": 0}, "so main_gpu cannot be set beside it"),
+])
+def test_only_a_kind_of_split_may_stand_beside_several_chosen_cards(settings, words):
+    Config(model_settings={"mix": {"gpu": CARDS, "split_mode": "tensor"}})
+    with pytest.raises(ValueError, match=words):
+        Config(model_settings={"mix": settings})
+
+
+@pytest.mark.parametrize("content", ["", "[]", "{}", '{"refused": 3}', '{"refused": [["a", 1]]}', '{"refused": [[["a"]]]}'])
+def test_a_broken_file_of_refused_splits_starts_over(tmp_path, content):
+    path = tmp_path / "refused.json"
+    path.write_text(content)
+    refusals = SplitRefusals(path)
+    assert refusals.refused == set()
+    refusals.note("release", "tensor", ["q8_0", "q8_0"])
+    assert SplitRefusals(path).holds("release", "tensor", ["q8_0", "q8_0"])
+
+
+def test_only_a_line_that_names_the_split_the_cache_and_a_refusal_counts():
+    assert says_it_refuses(f"loading\n{MADE_UP_REFUSAL.decode()}")
+    assert not says_it_refuses("split mode tensor\nkv cache of 40 MiB\nnot enough memory\n")
