@@ -739,10 +739,19 @@ with `row` or `tensor`, the model is loaded by layers instead, and the engine lo
 Its saved tuning is used there too, but without `expert_split` when the log names no refusal, as that was measured for the
 other split; when it does not load with the tuning, it is loaded without. So a split that never starts costs one start more,
 or two with a saved tuning. Fewer automatic slots are then tried by layers only. On one card all this is done only for a
-refusal the runtime's log names. When the log names the split and the cache as the reason, and not a lack of memory, that
-pair is kept in `state_dir/refused_splits.json` for that runtime program (its path, size and time): later loads go straight
-to layers, tuning skips the cache type and `gpu-layout` suggests layers. An updated runtime is asked again. To try such a
-pair again with the same one, remove the file with the engine stopped.
+refusal the runtime's log names.
+
+A refusal is kept in `state_dir/refused_splits.json` for that runtime program (its path, size and time), and only for the
+part the log names beside the split:
+
+- the cache type: later loads with it go straight to layers, tuning skips it and `gpu-layout` suggests layers;
+- the split itself: the same, for models of that architecture;
+- the [expert cache](#often-used-experts-on-the-card): the split stays and the model loads without the expert cache.
+  `expert_cache_note` in `/api/ps` says so, or `why` under `tuned` when the cache came from a tuning.
+
+A lack of memory is never kept, nor is a line that names another reason. An updated runtime is asked again, and so is
+everything an earlier version of the engine saved, as that could name the wrong part. To try a refused part again with the
+same runtime, remove the file with the engine stopped.
 
 ## Remote models (outside OpenAI-compatible servers)
 

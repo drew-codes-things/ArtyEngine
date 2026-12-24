@@ -38,8 +38,8 @@ from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
 from .model_settings import (AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, INSIDE_LAYERS,
                              LIST_SEPARATOR, LOADS_WITH, NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
-                             SPLIT_MODE, CardShare, card_shares, layout_arguments, layout_for, run_arguments, run_settings,
-                             sizing_slots, split_layout, split_refusal)
+                             SPLIT_MODE, CardShare, card_shares, expert_cache_refusal, layout_arguments, layout_for, run_arguments,
+                             run_settings, sizing_slots, split_layout, split_refusal, whole_split_refusal)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
@@ -102,6 +102,10 @@ class LoadAborted(LoadError):
 
 
 class RunnerExited(LoadError):
+    pass
+
+
+class ExpertCacheRefused(RunnerExited):
     pass
 
 
@@ -272,6 +276,7 @@ class LaunchPlan:
     slots_note: str = ""
     tuned: TunedChoice = TunedChoice()
     expert_cache_flag: str = ""
+    expert_cache_note: str = ""
     split_note: str = ""
     ready_by: float | None = None
     asker_left: Callable[[], bool] | None = None
@@ -1382,14 +1387,14 @@ class RunnerPool:
         try:
             return self._launch(plan, estimate)
         except RunnerExited:
-            by_layers = self._by_layers_if_refused(plan)
-            if by_layers is plan:
+            without_refused = self._without_what_is_refused(plan)
+            if without_refused is plan:
                 raise
-        return self._launch(by_layers, estimate)
+        return self._launch(without_refused, estimate)
 
     @contextmanager
     def _test_runner(self, plan: LaunchPlan, estimate: int):
-        runner = self._launch_test(replace(self._by_layers_if_refused(plan), purpose=TEST), estimate)
+        runner = self._launch_test(replace(self._without_what_is_refused(plan), purpose=TEST), estimate)
         with self.state:
             self.loading[id(runner)] = runner
         try:
@@ -1431,8 +1436,8 @@ class RunnerPool:
         def obstacle(settings: dict) -> str:
             if time.monotonic() >= ends:
                 return tuning.OUT_OF_TIME
-            tried = replace(self._by_layers_if_refused(plan), tuned=TunedChoice(settings=settings))
-            return self.split_refusal(tried) or self._shortage(plan, settings)
+            tried = replace(self._without_what_is_refused(plan), tuned=TunedChoice(settings=settings))
+            return self.split_refusal(tried) or self._expert_cache_refusal(tried) or self._shortage(plan, settings)
 
         return tuning.search(self._tuning_stages(plan), attempt, obstacle)
 
@@ -1661,12 +1666,18 @@ class RunnerPool:
             settings = tuning.without_knobs(settings, {CACHE_TYPE})
             if not settings:
                 return TunedChoice(refusal)
+        why = tuning.WINNER_USED
         if EXPERT_CACHE_MB in settings and self._expert_cache_option(plan)[1]:
             settings = tuning.without_knobs(settings, {EXPERT_CACHE})
+        if refusal := self._expert_cache_refusal(replace(plan, tuned=TunedChoice(settings=settings))):
+            log.warning("%s loads without the expert cache of its saved tuning: %s", plan.model.name, refusal)
+            settings, why = tuning.without_knobs(settings, {EXPERT_CACHE}), f"{tuning.WINNER_WITHOUT_ITS_CACHE}: {refusal}"
+            if not settings:
+                return TunedChoice(f"{tuning.WINNER_ONLY_A_CACHE}: {refusal}")
         settings = self._within_free_memory(plan, settings)
         if "threads" in settings and not self._thread_choice(replace(plan, tuned=TunedChoice(settings=settings))).threads:
             settings = tuning.without_knobs(settings, {THREADS})
-        return TunedChoice(tuning.WINNER_USED if settings else tuning.WINNER_LEFT_OUT, settings)
+        return TunedChoice(why if settings else tuning.WINNER_LEFT_OUT, settings)
 
     def _within_free_memory(self, plan: LaunchPlan, settings: dict) -> dict:
         if not MEMORY_KEYS & set(settings):
@@ -1759,7 +1770,31 @@ class RunnerPool:
 
     def split_refusal(self, plan: LaunchPlan, mode: str = "") -> str:
         pair = self._split_pair(plan, mode or split_mode_of(plan))
-        return split_refusal(*pair[1:]) if pair and self.refused_splits.holds(*pair) else ""
+        if pair is None:
+            return ""
+        runtime, mode, cache_types = pair
+        if self.refused_splits.holds(runtime, mode, [plan.model.architecture], SPLIT_MODE):
+            return whole_split_refusal(mode, plan.model.architecture)
+        return split_refusal(mode, cache_types) if self.refused_splits.holds(*pair) else ""
+
+    def _expert_cache_refusal(self, plan: LaunchPlan) -> str:
+        pair = self._split_pair(plan, split_mode_of(plan)) if self._uses_expert_cache(plan) else None
+        return expert_cache_refusal(pair[1]) if pair and self.refused_splits.holds(*pair[:2], [], EXPERT_CACHE) else ""
+
+    def _note_refusal(self, plan: LaunchPlan, pair: tuple[str, str, list[str]], part: str) -> None:
+        runtime, mode, cache_types = pair
+        details = {CACHE_TYPE: cache_types, EXPERT_CACHE: [], SPLIT_MODE: [plan.model.architecture]}
+        self.refused_splits.note(runtime, mode, details[part], part)
+
+    def _without_what_is_refused(self, plan: LaunchPlan) -> LaunchPlan:
+        return self._without_refused_expert_cache(self._by_layers_if_refused(plan))
+
+    def _without_refused_expert_cache(self, plan: LaunchPlan) -> LaunchPlan:
+        refusal = self._expert_cache_refusal(replace(plan, tuned=TunedChoice()))
+        if not refusal:
+            return plan
+        log.warning("%s loads without %s %d: %s", plan.model.name, EXPERT_CACHE_MB, plan.expert_cache_mb, refusal)
+        return replace(plan, settings=without_expert_cache(plan.settings), expert_cache_note=f"left out: {refusal}")
 
     def _by_layers_if_refused(self, plan: LaunchPlan) -> LaunchPlan:
         refusal = self.split_refusal(replace(plan, tuned=TunedChoice()))
@@ -1786,7 +1821,7 @@ class RunnerPool:
         if plan.split_note:
             log.warning("%s is %s", plan.model.name, plan.split_note)
         try:
-            return self._load_with_saved_tuning(plan, purpose)
+            return self._load_without_a_refused_cache(plan, purpose)
         except RunnerExited as error:
             by_layers = self._by_layers_after_failing(plan)
             if by_layers is plan:
@@ -1794,13 +1829,20 @@ class RunnerPool:
             log.warning("%s did not load (%s); trying it %s", plan.model.name, error, by_layers.split_note)
         return self._load_with_saved_tuning(by_layers, purpose)
 
+    def _load_without_a_refused_cache(self, plan: LaunchPlan, purpose: str) -> Runner:
+        try:
+            return self._load_with_saved_tuning(self._without_refused_expert_cache(plan), purpose)
+        except ExpertCacheRefused as error:
+            log.warning("%s did not load (%s); trying the same split without the expert cache", plan.model.name, error)
+        return self._load_with_saved_tuning(self._without_refused_expert_cache(plan), purpose)
+
     def _load_with_saved_tuning(self, plan: LaunchPlan, purpose: str) -> Runner:
         tuned = self._with_tuned(plan, self._tuned_choice(plan))
         if not tuned.tuned.settings:
             return self._launch_as_chosen(tuned, purpose)
         try:
             return self._launch_as_chosen(tuned, purpose)
-        except LoadAborted:
+        except (LoadAborted, ExpertCacheRefused):
             raise
         except LoadError as error:
             log.warning("%s did not load with its saved tuning (%s); loading it without", plan.model.name, error)
@@ -2408,8 +2450,11 @@ class RunnerPool:
                 slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError as error:
                 self._stop(runner)
-                if split_pair and isinstance(error, RunnerExited) and refused_part(text_from(log_path, log_offset)) == CACHE_TYPE:
-                    self.refused_splits.note(*split_pair)
+                part = refused_part(text_from(log_path, log_offset)) if split_pair and isinstance(error, RunnerExited) else ""
+                if part:
+                    self._note_refusal(plan, split_pair, part)
+                if part == EXPERT_CACHE and self._uses_expert_cache(plan):
+                    raise ExpertCacheRefused(str(error)) from error
                 raise
             except Exception as error:
                 self._stop(runner)

@@ -368,7 +368,8 @@ def test_only_a_kind_of_split_may_stand_beside_several_chosen_cards(settings, wo
         Config(model_settings={"mix": settings})
 
 
-@pytest.mark.parametrize("content", ["", "[]", "{}", '{"refused": 3}', '{"refused": [["a", 1]]}', '{"refused": [[["a"]]]}'])
+@pytest.mark.parametrize("content", ["", "[]", "{}", '{"refused": 3}', '{"refused": [["a", 1]]}', '{"refused": [[["a"]]]}',
+                                     '{"refused_parts": 3}', '{"refused_parts": [["a", 1]]}', '{"refused_parts": [[["a"]]]}'])
 def test_a_broken_file_of_refused_splits_starts_over(tmp_path, content):
     path = tmp_path / "refused.json"
     path.write_text(content)

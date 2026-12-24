@@ -9,6 +9,9 @@ from .tuning import CACHE_TYPE, EXPERT_CACHE, write_json
 
 log = logging.getLogger("arty-engine.splits")
 
+REFUSED_PARTS = "refused_parts"
+SAVED_WITHOUT_THE_PART = "refused"
+
 PLAIN_LACK = re.compile(r"out.?of[\w ]*(?:memory|vram)|(?<![a-z])oom(?![a-z])"
                         r"|(?:not enough|insufficient)[\w ]* (?:memory|vram|room|space)\b"
                         r"|(?:\bnot|\bcannot|n't) fit\b|\btoo (?:large|big)\b", re.IGNORECASE)
@@ -52,7 +55,11 @@ class SplitRefusals:
 
     def _read(self) -> set[tuple]:
         try:
-            entries = json.loads(self.path.read_text())["refused"]
+            saved = json.loads(self.path.read_text())
+            if SAVED_WITHOUT_THE_PART in saved and REFUSED_PARTS not in saved:
+                log.info("%s is from an earlier version that could save a wrong reason; the splits are asked again", self.path)
+                return set()
+            entries = saved[REFUSED_PARTS]
             if not all(isinstance(entry, list) and all(isinstance(part, str) for part in entry) for entry in entries):
                 raise ValueError("an entry is not a list of texts")
             return {tuple(entry) for entry in entries}
@@ -62,14 +69,14 @@ class SplitRefusals:
             log.warning("could not read the refused splits in %s (%s); starting with none", self.path, error)
             return set()
 
-    def holds(self, runtime: str, mode: str, cache_types: list[str]) -> bool:
+    def holds(self, runtime: str, mode: str, details: list[str], part: str = CACHE_TYPE) -> bool:
         with self.lock:
-            return (runtime, mode, *cache_types) in self.refused
+            return (runtime, mode, part, *details) in self.refused
 
-    def note(self, runtime: str, mode: str, cache_types: list[str]) -> None:
+    def note(self, runtime: str, mode: str, details: list[str], part: str = CACHE_TYPE) -> None:
         with self.lock:
-            self.refused.add((runtime, mode, *cache_types))
+            self.refused.add((runtime, mode, part, *details))
             try:
-                write_json(self.path, {"refused": sorted(self.refused)})
+                write_json(self.path, {REFUSED_PARTS: sorted(self.refused)})
             except OSError as error:
                 log.warning("could not write the refused splits to %s (%s); they are known until the engine stops", self.path, error)

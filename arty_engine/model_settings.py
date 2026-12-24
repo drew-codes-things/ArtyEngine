@@ -339,6 +339,15 @@ def split_refusal(mode: str, cache_types: list[str]) -> str:
             f"together; set {SPLIT_MODE} to {BY_LAYER}, or another kv_cache_type")
 
 
+def whole_split_refusal(mode: str, architecture: str) -> str:
+    return f"this runtime does not start with {SPLIT_MODE} {mode} for {architecture} models; set {SPLIT_MODE} to {BY_LAYER}"
+
+
+def expert_cache_refusal(mode: str) -> str:
+    return (f"this runtime does not start with {SPLIT_MODE} {mode} and an expert cache together; "
+            f"to use {EXPERT_CACHE_MB}, set {SPLIT_MODE} to {BY_LAYER}")
+
+
 def split_layout(shares: tuple[CardShare, ...], mode: str = BY_LAYER) -> dict:
     return {SPLIT_MODE: mode, "tensor_split": [share.weight for share in shares]} if len(shares) > 1 else {}
 

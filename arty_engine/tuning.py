@@ -44,6 +44,8 @@ WINNER_OUT_OF_BOUNDS = "the saved tuning names more threads or layers than there
 WINNER_SET_BY_HAND = "every tuned setting is set by hand or decided by guess_ahead or the slots"
 WINNER_FOR_ANOTHER_SPLIT = ("the saved tuning only holds how the model was laid out for the split that did not start, "
                             "so it is not used by layers")
+WINNER_WITHOUT_ITS_CACHE = f"{WINNER_USED}, without its expert cache"
+WINNER_ONLY_A_CACHE = "the saved tuning only holds an expert cache, which is left out"
 WINNER_LEFT_OUT = "it does not fit now where the settings without a tuning fit; the engine log has the details"
 WINNER_DID_NOT_LOAD = "the saved tuning did not load, so the model runs without it; the engine log has the details"
 WINNER_FAILED_EARLIER = "the saved tuning did not load earlier, so it is not used until the model is tuned again"
