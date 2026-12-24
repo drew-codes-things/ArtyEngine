@@ -17,6 +17,7 @@ UUID_PREFIX = "GPU-"
 UNLIMITED_BYTES = 2 ** 60
 LINK_GENERATIONS = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
 LINK_GENERATION_NUMBERS = tuple(map(str, LINK_GENERATIONS.values()))
+LINK_WIDTH_NUMBERS = ("1", "2", "4", "8", "12", "16", "32")
 LINK_SPEED, LINK_WIDTH = "max_link_speed", "current_link_width"
 AMD_DRIVER = "amdgpu"
 AMD_SMI_MEMORY = ["amd-smi", "metric", "--mem-usage", "--json"]
@@ -129,7 +130,7 @@ def nvidia_listed_cards() -> list[Card]:
 def nvidia_card_links() -> dict[str, CardLink]:
     rows = [row for row in _query(["--query-gpu=uuid,pcie.link.gen.max,pcie.link.width.current"]) if len(row) == 3]
     return {uuid: CardLink(int(generation), int(width)) for uuid, generation, width in rows
-            if uuid.startswith(UUID_PREFIX) and generation in LINK_GENERATION_NUMBERS and width.isdecimal() and int(width)}
+            if uuid.startswith(UUID_PREFIX) and generation in LINK_GENERATION_NUMBERS and width in LINK_WIDTH_NUMBERS}
 
 
 def nvidia_card_rows() -> list[list[str]]:

@@ -177,6 +177,11 @@ def test_the_nvidia_links_are_read_by_card_id_and_an_unreadable_one_is_left_out(
     assert gpu.card_links("cuda") == {} == gpu.card_links("cpu")
 
 
+def test_a_link_width_no_link_can_have_is_left_out(tools):
+    tools({"nvidia-smi": f"GPU-aa, 4, 16\nGPU-bb, 4, {'9' * 5000}\nGPU-cc, 4, 99\n"})
+    assert gpu.card_links("cuda") == {"GPU-aa": gpu.CardLink(4, 16)}
+
+
 def pci_step(folder, speed, width):
     folder.mkdir()
     (folder / "max_link_speed").write_text(f"{speed}\n")
