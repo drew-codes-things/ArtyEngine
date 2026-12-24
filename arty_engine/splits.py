@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 
 from .model_settings import SPLIT_MODE
@@ -12,18 +13,19 @@ log = logging.getLogger("arty-engine.splits")
 REFUSED_PARTS = "refused_parts"
 SAVED_WITHOUT_THE_PART = "refused"
 
-PLAIN_LACK = re.compile(r"out.?of[\w ]*(?:memory|vram)|(?<![a-z])oom(?![a-z])"
-                        r"|(?:not enough|insufficient)[\w ]* (?:memory|vram|room|space)\b"
-                        r"|(?:\bnot|\bcannot|n['\u2019]t) fit\b|\btoo (?:large|big)\b", re.IGNORECASE)
-PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|mutually exclusive"
-                           r"|(?:\bnot|n['\u2019]t) (?:(?:yet )?(?:supported|implemented|compatible|allowed)|support|work|available with)\b"
-                           r"|\bcan(?:not|['\u2019]t) (?:be )?(?:used?|combined?)\b|\bonly (?:supported|available|implemented) with\b"
+LINES_AROUND = 2
+PROGRESS_LINE = re.compile(r"^[ \t]*\.{3,}[ \t\r]*$", re.MULTILINE)
+SPEAKS_OF_ROOM = re.compile(r"(?<!init_)memory|mem\b|vram|\bram\b|alloc|reserv|buffer|\bsize[ds]?\b|bytes?\b|\d\s*[kmgt]i?b\b|out.?of"
+                            r"|(?<![a-z])oom(?![a-z])|\brooms?\b|\bspace\b|\bfit(?:s|ted|ting)?\b|\bcapacity\b|\bfull\b|enough|insufficient"
+                            r"|\bexceed|\btoo (?:large|big|small|little|much|many)\b", re.IGNORECASE)
+PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|mutually exclusive|\bunknown (?:split|cache|kv|moe|expert)"
+                           r"|(?:\bnot|n['\u2019]t) (?:(?:yet )?(?:supported|implemented|compatible|allowed|known)|support)\b"
+                           r"|(?:\bnot|n['\u2019]t) (?:work|available) with\b"
+                           r"|\bcan(?:not|['\u2019]t) be (?:used|combined) (?:with|together|in)\b"
+                           r"|\bonly (?:supported|available|implemented) with\b"
                            r"|\b(?:requires?|needs?) (?:--)?split", re.IGNORECASE)
-CANNOT_DO = re.compile(r"\bnot\b|\bcannot\b", re.IGNORECASE)
-ABOUT_MEMORY = re.compile(r"\bmemory\b(?! types?\b)|alloc|vram|reserv|buffer|\bbytes\b|\d\s*[kmgt]i?b\b", re.IGNORECASE)
 NAMES_EXPERT_CACHE = re.compile(r"(?:(?<![a-z])moe|experts?)[ _-](?:(?!kv)\w+[ _-])?cache|(?<!kv )\bcache (?:for|of) [\w ]*experts", re.IGNORECASE)
 NAMES_KV_CACHE = re.compile(r"kv|cache.*(?:type|quanti)|(?:type|quanti).*cache", re.IGNORECASE)
-NAMES_A_TYPE = re.compile(r"types?\b|quanti", re.IGNORECASE)
 NAMES_ANOTHER_CACHE = re.compile(r"unified|offload|shift|reuse|prompt", re.IGNORECASE)
 NAMES_SPLIT_MODE = re.compile(r"split[ _-]?mode", re.IGNORECASE)
 NAMES_A_CONDITION = re.compile(r"cache|kv|\b(?:with|without|when|while|unless|if|and|together|only|requires?|needs?|devices?|gpus?|cards?"
@@ -31,19 +33,24 @@ NAMES_A_CONDITION = re.compile(r"cache|kv|\b(?:with|without|when|while|unless|if
 
 
 def part_refused_on(line: str) -> str:
-    if PLAIN_LACK.search(line) or "split" not in line.lower():
+    if not NAMES_SPLIT_MODE.search(line) or not PLAIN_REFUSAL.search(line):
         return ""
-    is_plain = bool(PLAIN_REFUSAL.search(line))
     if NAMES_EXPERT_CACHE.search(line):
-        return EXPERT_CACHE if is_plain else ""
+        return EXPERT_CACHE
     if NAMES_KV_CACHE.search(line) and not NAMES_ANOTHER_CACHE.search(line):
-        cannot_do_a_type = CANNOT_DO.search(line) and NAMES_A_TYPE.search(line) and not ABOUT_MEMORY.search(line)
-        return CACHE_TYPE if is_plain or cannot_do_a_type else ""
-    return SPLIT_MODE if is_plain and NAMES_SPLIT_MODE.search(line) and not NAMES_A_CONDITION.search(line) else ""
+        return CACHE_TYPE
+    return "" if NAMES_A_CONDITION.search(line) else SPLIT_MODE
+
+
+def messages_in(runtime_log: str) -> Iterator[tuple[str, str]]:
+    for stretch in PROGRESS_LINE.split(runtime_log):
+        lines = [line for line in stretch.splitlines() if line.strip()]
+        for position, line in enumerate(lines):
+            yield line, "\n".join(lines[max(position - LINES_AROUND, 0):position + LINES_AROUND + 1])
 
 
 def refused_part(runtime_log: str) -> str:
-    refused = {part_refused_on(line) for line in runtime_log.splitlines()}
+    refused = {part_refused_on(line) for line, message in messages_in(runtime_log) if not SPEAKS_OF_ROOM.search(message)}
     return next((part for part in (EXPERT_CACHE, CACHE_TYPE, SPLIT_MODE) if part in refused), "")
 
 

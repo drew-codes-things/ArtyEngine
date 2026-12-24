@@ -403,15 +403,15 @@ def test_a_lack_of_room_in_other_words_is_no_refusal_either(line):
                                   "the allocator does not support a quantized kv cache with split mode tensor",
                                   "split mode tensor: reallocation of a quantized kv cache is not implemented",
                                   "split mode tensor cannot hold a kv cache of this memory type"])
-def test_a_refusal_that_mentions_allocating_or_a_memory_type_counts(line):
-    assert refused_part(line) == CACHE_TYPE
+def test_a_refusal_that_speaks_of_allocating_or_memory_is_in_doubt_and_not_saved(line):
+    assert refused_part(line) == ""
 
 
 def test_a_function_name_with_memory_in_it_does_not_hide_a_refusal():
     assert refused_part("init_memory: split mode tensor and a quantized kv cache are not implemented together") == CACHE_TYPE
 
 
-LACK_OF_MEMORY, SOMETHING_ELSE = "lack of memory", "something else"
+LACK_OF_MEMORY, IN_DOUBT, SOMETHING_ELSE = "lack of memory", "in doubt", "something else"
 WHAT_A_LINE_MEANS = [
     ("runtime_init_from_model: simultaneous use of SPLIT_MODE_TENSOR and KV cache quantization not implemented", CACHE_TYPE),
     ("error: this split mode is not available with a cache of this type", CACHE_TYPE),
@@ -422,7 +422,7 @@ WHAT_A_LINE_MEANS = [
     ("a quantized kv cache is only supported with split mode layer", CACHE_TYPE),
     ("a quantized kv cache requires split mode layer", CACHE_TYPE),
     ("split mode row does not work with cache type q4_0", CACHE_TYPE),
-    ("split mode tensor cannot create a quantized kv cache", CACHE_TYPE),
+    ("split mode tensor cannot create a quantized kv cache", IN_DOUBT),
     ("kv cache type q8_0 is not supported with split mode tensor for a mixture of experts", CACHE_TYPE),
     ("split mode tensor can't be used with a quantized kv cache", CACHE_TYPE),
     ("split mode tensor isn't implemented for kv cache type q8_0", CACHE_TYPE),
@@ -431,7 +431,7 @@ WHAT_A_LINE_MEANS = [
     ("split mode tensor and moe cache are mutually exclusive", EXPERT_CACHE),
     ("the expert weight cache is not allowed with split mode tensor", EXPERT_CACHE),
     ("error: --moe-cache-mib cannot be combined with --split-mode tensor", EXPERT_CACHE),
-    ("the MoE cache of 2048 MiB is not supported with split mode tensor", EXPERT_CACHE),
+    ("the MoE cache of 2048 MiB is not supported with split mode tensor", IN_DOUBT),
     ("split mode row doesn't support the expert cache", EXPERT_CACHE),
     ("moe_cache_init: split mode tensor is not implemented for the moe cache", EXPERT_CACHE),
     ("a cache for often used experts is only available with split mode layer", EXPERT_CACHE),
@@ -457,6 +457,27 @@ WHAT_A_LINE_MEANS = [
     ("the prompt cache is not supported in split mode tensor", SOMETHING_ELSE),
     ("moe cache is not supported by this backend", SOMETHING_ELSE),
     ("split 1: the kv cache was not created", SOMETHING_ELSE),
+    ("split 1: cannot use 2048 MiB of vram for the kv cache", LACK_OF_MEMORY),
+    ("allocation of the kv cache didn't work for split 1", LACK_OF_MEMORY),
+    ("split mode tensor: allocation of the kv cache didn't work", LACK_OF_MEMORY),
+    ("split mode tensor: cannot use 2048 MiB of vram for the kv cache", LACK_OF_MEMORY),
+    ("split mode tensor: cannot use 512 MiB for the moe cache", LACK_OF_MEMORY),
+    ("split mode tensor: allocation of the expert cache didn't work", LACK_OF_MEMORY),
+    ("split mode tensor: the moe cache is not supported at this size", LACK_OF_MEMORY),
+    ("split mode tensor: kv cache type q8_0 is not supported, card is full", LACK_OF_MEMORY),
+    ("split mode tensor: kv cache type q8_0 is not supported, 12 megabytes short", LACK_OF_MEMORY),
+    ("kv cache type q8_0 is not supported with split mode tensor: out of", LACK_OF_MEMORY),
+    ("kv cache type q8_0 is not supported on split 1: out of device mem", LACK_OF_MEMORY),
+    ("kv cache type q8_0 is not supported with split mode tensor on a device with little free mem", LACK_OF_MEMORY),
+    ("split mode tensor: the kv cache didn't work", IN_DOUBT),
+    ("split mode tensor: cannot use the kv cache", IN_DOUBT),
+    ("split mode tensor: cannot use the moe cache", IN_DOUBT),
+    ("kv cache type q8_0 is not supported on split 1", IN_DOUBT),
+    ("moe cache is not supported on split 1", IN_DOUBT),
+    ("split file 2: kv entry 13 is not supported", SOMETHING_ELSE),
+    ("unknown split mode: tensor", SPLIT_MODE),
+    ("split mode tensor: unknown cache type q8_0", CACHE_TYPE),
+    ("split mode tensor: unknown moe cache option", EXPERT_CACHE),
     ("error: invalid split file, version 9 is not supported", SOMETHING_ELSE),
     ("runtime_model_load: error loading model: unknown model architecture: 'mix'", SOMETHING_ELSE),
 ]
@@ -464,7 +485,36 @@ WHAT_A_LINE_MEANS = [
 
 @pytest.mark.parametrize("line, meaning", WHAT_A_LINE_MEANS)
 def test_what_a_line_of_a_runtime_means(line, meaning):
-    assert refused_part(line) == ("" if meaning in (LACK_OF_MEMORY, SOMETHING_ELSE) else meaning)
+    assert refused_part(line) == ("" if meaning in (LACK_OF_MEMORY, IN_DOUBT, SOMETHING_ELSE) else meaning)
+
+
+REFUSALS = [(MADE_UP_REFUSAL.decode().strip(), CACHE_TYPE), ("moe cache is not supported with split mode tensor", EXPERT_CACHE),
+            ("unsupported split mode: tensor", SPLIT_MODE)]
+
+
+@pytest.mark.parametrize("refusal, part", REFUSALS)
+@pytest.mark.parametrize("around", ["{}\nneeded 2048 MiB", "card 1 has 300 MiB free\n{}", "{}\n\nneeded 2048 MiB", "{}\nstopped\nout of device mem",
+                                    "failed to allocate a buffer\nstopped\n{}"])
+def test_a_line_beside_the_refusal_that_speaks_of_memory_puts_it_in_doubt(refusal, part, around):
+    assert refused_part(around.format(refusal)) == ""
+
+
+@pytest.mark.parametrize("refusal, part", REFUSALS)
+@pytest.mark.parametrize("around", ["{}\nfailed to create the context\nfailed to load the model\nfreed 2048 MiB",
+                                    "model buffer size = 4096 MiB\n......................\n{}\nfailed to load the model",
+                                    "needed 2048 MiB\n{0}\nfailed\nstopped\nstarted again\n{0}"])
+def test_memory_spoken_of_elsewhere_in_the_log_leaves_the_refusal_clear(refusal, part, around):
+    assert refused_part(around.format(refusal)) == part
+
+
+def test_a_lack_of_memory_is_tried_again_after_a_restart(tmp_path):
+    for says in (b"split 1: cannot use 2048 MiB of vram for the kv cache\n", b"split 1: allocation of the kv cache didn't work\n"):
+        pool, _ = split_pool(tmp_path, SplitRuntime(says=says), **BY_TENSOR)
+        load_once(pool)
+        pool.shutdown()
+        pool, launcher = split_pool(tmp_path, SplitRuntime(refused=()), **BY_TENSOR)
+        assert load_once(pool).plan.split_note == "" and launcher.tried == [("tensor", "q8_0")]
+        pool.shutdown()
 
 
 def test_the_part_named_most_exactly_is_the_refused_one():
