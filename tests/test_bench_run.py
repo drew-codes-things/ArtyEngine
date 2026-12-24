@@ -1,10 +1,12 @@
 import json
 import sys
+import urllib.error
 from pathlib import Path
 
 import pytest
 
 from bench import bench
+from engine_harness import RunningEngine
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -164,3 +166,35 @@ def test_a_thread_count_that_is_no_count_is_refused(tmp_path, monkeypatch, count
     monkeypatch.setattr(sys, "argv", bench_arguments(tmp_path, f"--thread-counts={counts}"))
     with pytest.raises(SystemExit):
         bench.main()
+
+
+def test_a_sandbox_that_cannot_even_be_prepared_is_a_problem_and_no_crash(tmp_path, monkeypatch):
+    (tmp_path / "file").write_text("")
+    monkeypatch.setattr(bench, "CHECK_ROOT", str(tmp_path / "file" / "checks"))
+    assert bench.sandbox_problem().startswith("NotADirectoryError")
+
+
+def test_an_error_of_the_server_keeps_the_reason_it_gave(tmp_path):
+    engine = RunningEngine(tmp_path, {})
+    try:
+        with pytest.raises(urllib.error.HTTPError, match="HTTP Error 404.*model 'gone' not found"):
+            bench.call(engine.url, "/api/generate", {"model": "gone"})
+    finally:
+        engine.close()
+
+
+@pytest.mark.parametrize("breaks", [False, True])
+def test_the_chat_and_the_code_part_list_the_requests_that_failed(tmp_path, monkeypatch, answers_without_edits, breaks):
+    (tmp_path / "eval_scoring.py").write_text("from collections import namedtuple\nOutcome = namedtuple('Outcome', 'text tools seconds error', defaults=[''])\n"
+                                              "score = lambda case, outcome: {'tools_used': []}\nsummarise = len\n")
+    (tmp_path / "e2e_battery.py").write_text("from types import SimpleNamespace\nCHAT_CASES = [SimpleNamespace(message='hi', tools=())]\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("eval_scoring", "e2e_battery"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    if breaks:
+        monkeypatch.setattr(bench, "call", lambda *arguments, **more: 1 / 0)
+    wanted = ["ZeroDivisionError: division by zero"] if breaks else []
+    assert bench.chat_eval("http://127.0.0.1:9", "m", "prompt", [])["errors"] == wanted
+    assert bench.code_eval("http://127.0.0.1:9", "m", [])["errors"] == wanted * len(bench.TASKS)
+    for name in ("eval_scoring", "e2e_battery"):
+        sys.modules.pop(name, None)

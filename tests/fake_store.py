@@ -18,10 +18,10 @@ def _blob(root: Path, data: bytes) -> str:
     return f"sha256:{digest}"
 
 
-def _gguf_blob(root: Path, metadata: dict, tensors: dict) -> tuple[str, int]:
+def _gguf_blob(root: Path, metadata: dict, tensors: dict, tensor_bytes: dict | None = None) -> tuple[str, int]:
     root.mkdir(parents=True, exist_ok=True)
     scratch = root / "scratch.gguf"
-    write_gguf(scratch, metadata, tensors)
+    write_gguf(scratch, metadata, tensors, tensor_bytes)
     data = scratch.read_bytes()
     scratch.unlink()
     return _blob(root, data), len(data)
@@ -38,8 +38,9 @@ def _text_layer(root: Path, media: str, text: str) -> dict:
 
 
 def add_model(root: Path, model: str, tag: str, metadata: dict, tensors: dict, template: str = "", params: dict | None = None,
-              projector: dict | None = None, system: str = "", config_fields: dict | None = None) -> Path:
-    digest, size = _gguf_blob(root, metadata, tensors)
+              projector: dict | None = None, system: str = "", config_fields: dict | None = None,
+              tensor_bytes: dict | None = None) -> Path:
+    digest, size = _gguf_blob(root, metadata, tensors, tensor_bytes)
     layers = []
     if projector:
         projector_digest, projector_size = _gguf_blob(root, projector, {"v.blk.0.attn_q.weight": (2, 2)})

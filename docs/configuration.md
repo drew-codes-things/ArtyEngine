@@ -345,6 +345,7 @@ Nothing is measured until the owner asks:
 python -m arty_engine guess-test <model>
 curl -s localhost:11438/api/guess-test -d '{"model": "<model>"}'
 python -m arty_engine guess-test <model> --type ngram-mod --type draft-mtp
+python -m arty_engine guess-test <model> --thinking
 curl -s localhost:11438/api/guess-test -d '{"model": "<model>", "types": ["ngram-mod", "draft-mtp"]}'
 ```
 
@@ -376,7 +377,7 @@ them, a tool call and a thinking answer, and with `parallel` above 1 for request
 measured with one slot, the number a model that guesses gets). A difference or a failure in any of these keeps `auto` off for the model, with the reason in the status. `on` is the owner's own choice
 and stays on; the status then says that the answers differed.
 
-When a drafter is compared and the model can think, thinking is timed as a kind of text of its own, once as it is and once
+When a drafter is compared, or `--thinking` (`"thinking": true`) asks for it, and the model can think, thinking is timed as a kind of text of its own, once as it is and once
 with a request that asks for no guesses. When drafting is over 3% slower while thinking, and the runtime made no guesses
 in the second request and was not slower there, the drafter rests in chats that think and that loss does not count
 against it. When the runtime does not follow the request, the loss counts and the drafter stays off. The engine cannot

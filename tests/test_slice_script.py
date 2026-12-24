@@ -1,7 +1,10 @@
 import json
 import os
+import signal
 import subprocess
+import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -193,3 +196,130 @@ def test_show_settings_names_the_engine_and_reload_ports(slice_world):
     shown = run_slice(environment, "--show-settings")
     assert f"engine port: {environment['SLICE_ENGINE_PORT']}" in shown.stdout.splitlines()
     assert f"reload port: {environment['SLICE_ENGINE_PORT']}" in shown.stdout.splitlines()
+
+
+STEP = """import os, signal, subprocess, sys, time, urllib.request
+def tell(what):
+    urllib.request.urlopen(urllib.request.Request(os.environ["SLICE_CONTROLLER"] + what, data=b"{}"), timeout=10).close()
+def end(number, frame):
+    tell("/asked-to-stop")
+    time.sleep(2)
+    tell("/step-ended")
+    sys.exit(3)
+for number in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+    signal.signal(number, end)
+tell("/step-started")
+time.sleep(60)
+"""
+LEFT_BEHIND = """import os, subprocess, sys
+child = "import os, time, urllib.request; time.sleep(3); urllib.request.urlopen(os.environ['SLICE_CONTROLLER'] + '/child-ended').close()"
+subprocess.Popen([sys.executable, "-c", child], pass_fds=[int(os.environ["SLICE_COMMAND_FD"])], start_new_session=True)
+"""
+
+
+def happened(recorder):
+    names = []
+    for role, method, path, body in list(recorder.events):
+        if role == "controller":
+            names.append(path)
+        elif body and "keep_alive" not in body:
+            names.append("live model loaded")
+    return names
+
+
+def wait_until_happened(recorder, name, seconds=30):
+    ends = time.monotonic() + seconds
+    while name not in happened(recorder):
+        assert time.monotonic() < ends, happened(recorder)
+        time.sleep(0.05)
+
+
+@pytest.fixture
+def started_slice(slice_world):
+    recorder, environment, folder = slice_world
+    (folder / "site.env").write_text("ARTY_MAIN_MODEL=big-main:35b\n")
+    started = []
+
+    def start(code, output=subprocess.DEVNULL):
+        process = subprocess.Popen(["bash", str(SLICE_SCRIPT), sys.executable, "-c", code], env=environment, stdout=output,
+                                   stderr=subprocess.DEVNULL, start_new_session=True)
+        started.append(process)
+        return process
+    yield recorder, folder, start
+    for process in started:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+@pytest.mark.parametrize("sent", [signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGKILL])
+def test_a_signal_to_the_slice_alone_loads_the_live_model_once_and_after_the_step(started_slice, sent):
+    recorder, folder, start = started_slice
+    process = start(STEP)
+    wait_until_happened(recorder, "/step-started")
+    process.send_signal(sent)
+    code = process.wait(SCRIPT_TIMEOUT_SECONDS)
+    wait_until_happened(recorder, "/done")
+    time.sleep(1)
+    assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
+    assert code == (-signal.SIGKILL if sent == signal.SIGKILL else 3)
+    assert not (folder / "gpu-lock").exists()
+
+
+def test_the_live_model_waits_for_what_the_command_left_running(started_slice):
+    recorder, folder, start = started_slice
+    assert start(LEFT_BEHIND).wait(SCRIPT_TIMEOUT_SECONDS) == 0
+    assert happened(recorder) == ["/busy", "/child-ended", "live model loaded", "/done"]
+
+
+def test_a_second_stop_while_the_step_ends_changes_nothing(started_slice):
+    recorder, folder, start = started_slice
+    process = start(STEP)
+    wait_until_happened(recorder, "/step-started")
+    process.send_signal(signal.SIGTERM)
+    wait_until_happened(recorder, "/asked-to-stop")
+    process.kill()
+    wait_until_happened(recorder, "/done")
+    names = happened(recorder)
+    assert names.count("live model loaded") == names.count("/done") == 1 and names.index("live model loaded") > names.index("/busy")
+    assert not (folder / "gpu-lock").exists()
+
+
+def children_of(pid):
+    return [int(child) for child in Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
+
+
+def test_a_killed_guard_leaves_the_loading_to_the_slice(started_slice):
+    recorder, folder, start = started_slice
+    process = start(STEP)
+    wait_until_happened(recorder, "/step-started")
+    guard = next(child for child in children_of(process.pid) if "slice.sh" in Path(f"/proc/{child}/cmdline").read_text())
+    os.kill(guard, signal.SIGKILL)
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(SCRIPT_TIMEOUT_SECONDS) == 3
+    assert happened(recorder) == ["/busy", "/step-started", "/asked-to-stop", "/step-ended", "live model loaded", "/done"]
+    assert not (folder / "gpu-lock").exists()
+
+
+def test_a_stop_before_the_step_started_loads_the_live_model_and_never_starts_it(started_slice):
+    recorder, folder, start = started_slice
+    process = start(STEP)
+    wait_until_happened(recorder, "/busy")
+    time.sleep(1)
+    process.send_signal(signal.SIGTERM)
+    assert process.wait(SCRIPT_TIMEOUT_SECONDS) == 143
+    assert happened(recorder) == ["/busy", "live model loaded", "/done"] and not (folder / "gpu-lock").exists()
+
+
+def test_an_output_that_cannot_be_written_does_not_load_the_live_model_twice(started_slice):
+    recorder, folder, start = started_slice
+    with open("/dev/full", "w") as full:
+        assert start("pass", full).wait(SCRIPT_TIMEOUT_SECONDS) == 0
+    assert happened(recorder) == ["/busy", "live model loaded", "/done"]
+
+
+def test_the_exit_code_and_the_input_of_the_command_are_passed_on(slice_world):
+    recorder, environment, folder = slice_world
+    finished = subprocess.run(["bash", str(SLICE_SCRIPT), "sh", "-c", "read word; echo got $word; exit 7"], env=environment, input="this\n",
+                              capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_SECONDS)
+    assert finished.returncode == 7 and "got this" in finished.stdout and "released at" in finished.stdout

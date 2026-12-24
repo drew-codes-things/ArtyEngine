@@ -162,6 +162,18 @@ def test_a_server_error_is_named_and_not_counted_as_forgetting(server):
     assert "length 2000: not finished (HTTPError: HTTP Error 500" in result["longest_useful_prompt"]["reason"]
 
 
+def test_the_answer_says_whether_there_was_an_error_apart_from_the_reason(server):
+    assert measured(server, [1000])["error"] == ""
+    server.forgets = lambda tokens, question, with_tools: True
+    assert measured(server, [1000], seed=2)["error"] == ""
+    server.breaks_at_tokens = 1500
+    assert measured(server, [1000, 2000], seed=3)["error"] == ""
+    server.forgets = lambda tokens, question, with_tools: False
+    assert measured(server, [1000, 2000], seed=4)["error"].startswith("length 2000: HTTPError: HTTP Error 500")
+    server.loads = False
+    assert "did not load" in measured(server, [1000], seed=5)["error"]
+
+
 def test_a_text_the_server_cut_is_not_reported_as_forgetting(server):
     server.cuts_at_tokens = 1500
     result = measured(server, [1000, 2000, 4000])
@@ -213,6 +225,20 @@ def test_a_model_that_does_not_load_is_reported(server):
     result = measured(server, [1000])
     assert result["lengths"] == [] and server.requests == []
     assert "the model did not load (HTTPError: HTTP Error 404" in result["longest_useful_prompt"]["reason"]
+
+
+def test_without_a_context_the_one_the_engine_chose_is_used(server, monkeypatch):
+    server.loaded = [MODEL]
+    asked, call = [], bench.call
+
+    def noted(base, path, body=None, timeout=bench.TIMEOUT_SECONDS):
+        asked.append((path, body))
+        return {"models": [{"name": MODEL, "context_length": 3500}]} if path == "/api/ps" else call(base, path, body, timeout)
+    monkeypatch.setattr(bench, "call", noted)
+    result = measured(server, [1000, 4000], context=bench.ENGINE_S_CHOICE)
+    assert asked[0] == ("/api/generate", {"model": MODEL, "keep_alive": -1})
+    assert result["num_ctx"] == 3500 and {body["options"]["num_ctx"] for body in server.requests} == {3500}
+    assert lengths_run(result) == [1000] and "in a context of 3500 tokens" in result["ended"]
 
 
 def test_a_server_that_counts_no_tokens_gets_the_length_asked_for(server):

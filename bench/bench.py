@@ -8,8 +8,10 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from collections.abc import Callable
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 
@@ -55,6 +57,12 @@ LEAST_RECALL = 0.9
 MOST_FIRST_WORD_SECONDS = 30
 CONTEXT_ANSWER_TOKENS = 256
 COLD_CACHED_SHARE = 0.1
+ENGINE_S_CHOICE = 0
+SAVE_WAIT_SECONDS = 300
+SAVE_POLL_SECONDS = 2
+FIRST_WORD_TOKENS = 16
+TOOL_VERBS = ("find", "list", "add", "move", "remove", "count", "compare", "describe")
+TOOL_THINGS = ("lamps", "books", "plants", "keys", "recipes", "photos", "letters", "tools")
 OUT_OF_TIME = "the set time ran out"
 STOP_ASKED = "the stop file appeared"
 CODE_SYSTEM = ("You are a coding assistant working in a project. Change files only with edit_file: copy old_text exactly from the "
@@ -73,10 +81,21 @@ ARITHMETIC = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.m
               ast.Pow: operator.pow, ast.USub: operator.neg, ast.Mod: operator.mod}
 
 
+@contextmanager
+def opened(request: urllib.request.Request, timeout: float):
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            yield response
+    except urllib.error.HTTPError as error:
+        said = error.read().decode(errors="replace").strip()
+        reason = f"{error.reason}: {said}" if said else error.reason
+        raise urllib.error.HTTPError(error.url, error.code, reason, error.headers, None) from error
+
+
 def call(base: str, path: str, body: dict | None = None, timeout: float = TIMEOUT_SECONDS):
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(f"{base}{path}", data=data, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
+    with opened(request, timeout) as response:
         return json.loads(response.read() or b"{}")
 
 
@@ -86,7 +105,7 @@ def stream(base: str, body: dict, deadline: float = math.inf) -> dict:
     started = time.monotonic()
     first = None
     content, tools_used, last = [], [], {}
-    with urllib.request.urlopen(request, timeout=min(TIMEOUT_SECONDS, deadline - started)) as response:
+    with opened(request, min(TIMEOUT_SECONDS, deadline - started)) as response:
         for line in response:
             if time.monotonic() > deadline:
                 raise TimeoutError(OUT_OF_TIME)
@@ -234,7 +253,7 @@ def without_cached_tokens(reply: dict) -> dict:
 
 def ask_at_length(base: str, request: dict, length: int, cases: list, tools: list, least_recall: float, deadline: float,
                   stop: Callable[[], bool], show_inputs: bool) -> dict:
-    results, first_replies, right, ended = [], {}, 0, ""
+    results, first_replies, right, ended, failure = [], {}, 0, "", ""
     for case in cases:
         if stop():
             ended = STOP_ASKED
@@ -245,7 +264,8 @@ def ask_at_length(base: str, request: dict, length: int, cases: list, tools: lis
         try:
             reply = stream(base, {**request, "messages": case.messages, **({"tools": tools} if case.setting == TOOL_CHAT else {})}, deadline)
         except Exception as error:
-            ended = OUT_OF_TIME if time.monotonic() >= deadline else f"{type(error).__name__}: {error}"
+            failure = "" if time.monotonic() >= deadline else f"{type(error).__name__}: {error}"
+            ended = failure or OUT_OF_TIME
             break
         first_replies.setdefault(case.setting, reply)
         ended = cut_by_the_server(case.messages, reply.get("prompt_eval_count"))
@@ -268,7 +288,13 @@ def ask_at_length(base: str, request: dict, length: int, cases: list, tools: lis
             "prompt_tokens_by_setting": counts,
             "first_word_seconds": max(first_words) if cold and len(cold) == len(first_replies) else UNAVAILABLE,
             "reading_tokens_per_second": shown(prompt_rate(fresh), fresh, "prompt_eval_count", "prompt_eval_duration", show_inputs),
-            "ended": ended, "results": results}
+            "ended": ended, "error": failure, "results": results}
+
+
+def load_with_context(base: str, model: str, context: int, timeout: float = TIMEOUT_SECONDS) -> int:
+    chosen = {"options": {"num_ctx": context}} if context != ENGINE_S_CHOICE else {}
+    call(base, "/api/generate", {"model": model, "keep_alive": -1, **chosen}, timeout=timeout)
+    return context or call(base, "/api/ps")["models"][0]["context_length"]
 
 
 def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths: list[int], seed: int, most_seconds: float,
@@ -276,15 +302,15 @@ def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths
                  show_inputs: bool = False) -> dict:
     started = time.monotonic()
     deadline = started + most_seconds
-    request = {"model": model, "think": False, "keep_alive": -1, "truncate": False,
-               "options": {"temperature": 0, "seed": seed, "num_ctx": context, "num_predict": CONTEXT_ANSWER_TOKENS}}
-    rows, ended, characters_per_token = [], "", CHARACTERS_PER_TOKEN
+    rows, ended, failure, characters_per_token = [], "", "", CHARACTERS_PER_TOKEN
     try:
         unload_all(base, deadline)
-        call(base, "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": context}},
-             timeout=min(TIMEOUT_SECONDS, seconds_left(deadline)))
+        context = load_with_context(base, model, context, min(TIMEOUT_SECONDS, seconds_left(deadline)))
     except Exception as error:
-        lengths, ended = [], f"the model did not load ({type(error).__name__}: {error})"
+        ended = failure = f"the model did not load ({type(error).__name__}: {error})"
+        lengths = []
+    request = {"model": model, "think": False, "keep_alive": -1, "truncate": False,
+               "options": {"temperature": 0, "seed": seed, "num_ctx": context, "num_predict": CONTEXT_ANSWER_TOKENS}}
     for length in lengths:
         cases = cases_of(seed, length, system_prompt)
         largest = max(characters(case.messages, tools if case.setting == TOOL_CHAT else []) for case in cases)
@@ -293,14 +319,103 @@ def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths
             break
         row = ask_at_length(base, request, length, cases, tools, least_recall, deadline, stop, show_inputs)
         rows.append(row)
+        failure = f"length {length}: {row['error']}" if row["error"] else ""
         print(f"context {model}", json.dumps({**row, "results": len(row["results"])}), file=sys.stderr, flush=True)
         if row["ended"] or (is_amount(row["first_word_seconds"]) and row["first_word_seconds"] > most_first_word):
             break
         if is_amount(row["prompt_tokens"]) and row["prompt_tokens"]:
             characters_per_token = min(characters(case.messages, []) for case in cases) / row["prompt_tokens"]
     return {"longest_useful_prompt": longest_useful_prompt(rows, ended, least_recall, most_first_word), "seed": seed, "num_ctx": context,
-            "lengths": rows, "ended": ended, "seconds": round(time.monotonic() - started, 1),
+            "lengths": rows, "ended": ended, "error": failure, "seconds": round(time.monotonic() - started, 1),
             "stopped_early": any(row["ended"] == STOP_ASKED for row in rows)}
+
+
+def saved_prompt(base: str, model: str) -> tuple[dict, str]:
+    kept = call(base, "/api/status")["saved_prompts"]
+    entry = next((entry for entry in kept["saved"] if entry["model"] == model), {})
+    return entry, kept["problems"].get(model, "")
+
+
+def wait_for_saved_prompt(base: str, model: str, most_seconds: float, stop: Callable[[], bool]) -> str:
+    ends = time.monotonic() + most_seconds
+    while time.monotonic() < ends and not stop():
+        entry, problem = saved_prompt(base, model)
+        if entry or problem:
+            return problem
+        time.sleep(SAVE_POLL_SECONDS)
+    return "nothing was saved in time"
+
+
+def made_up_tools(count: int) -> list[dict]:
+    def described(what: str) -> dict:
+        return {"type": "string", "description": f"{what}, in plain words as the user said it"}
+    made = []
+    for number in range(count):
+        verb, thing = TOOL_VERBS[number % len(TOOL_VERBS)], TOOL_THINGS[number // len(TOOL_VERBS) % len(TOOL_THINGS)]
+        about = f"{verb.capitalize()} the {thing} of one place in the house. Use it when the user asks for it, not to answer from memory."
+        fields = {"place": described(f"the room or shelf whose {thing} it is about"), "reason": described("why the user wants it"),
+                  "limit": {"type": "integer", "description": "how many entries to return (default 5)"}}
+        made.append({"type": "function", "function": {
+            "name": f"{verb}_{thing}_{number}", "description": about,
+            "parameters": {"type": "object", "properties": fields, "required": ["place"]}}})
+    return made
+
+
+def with_another_start(tools: list, attempt: int) -> list:
+    if not tools:
+        return []
+    function = tools[0]["function"]
+    return [{**tools[0], "function": {**function, "name": f"run_{attempt}_{function['name']}"}}, *tools[1:]]
+
+
+def prompt_eval(base: str, model: str, system_prompt: str, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
+                save_wait: float = SAVE_WAIT_SECONDS, tools: list | None = None) -> dict:
+    tools = tools or []
+    mark = {"messages": 1, **({"tools": True} if tools else {})}
+    read, remembered, restored, restore_seconds = [], [], [], []
+
+    def ask(question: str, setup: str, given: list, **more) -> dict:
+        return stream(base, {"model": model, "think": False, "keep_alive": -1, **({"tools": given} if given else {}), **more,
+                             "options": {"temperature": 0, "num_ctx": context, "num_predict": FIRST_WORD_TOKENS},
+                             "messages": [{"role": "system", "content": setup}, {"role": "user", "content": question}]})
+
+    def load_afresh() -> None:
+        unload_all(base)
+        load_with_context(base, model, context)
+
+    def read_afresh(attempt: int) -> str:
+        load_afresh()
+        changed = f"Run {attempt}. {system_prompt}", with_another_start(tools, attempt)
+        read.append(ask(f"say hi ({attempt})", *changed))
+        remembered.append(ask(f"say bye ({attempt})", *changed))
+        return "" if was_read_cold(read[-1]) else "the setup was not read afresh"
+
+    def take_from_disk(attempt: int) -> str:
+        load_afresh()
+        entry, problem = saved_prompt(base, model)
+        if problem or not entry.get("restored_at"):
+            return problem or "the saved setup was not restored"
+        restore_seconds.append(entry["restore_seconds"])
+        restored.append(ask(f"say thanks ({attempt})", system_prompt, tools, fixed_prompt=mark))
+        return ""
+
+    load_afresh()
+    ask("say hello", system_prompt, tools, fixed_prompt=mark)
+    problem = wait_for_saved_prompt(base, model, save_wait, stop)
+    order = []
+    for attempt in range(SPEED_REPEATS):
+        turns = [("read", read_afresh), ("disk", take_from_disk)]
+        for name, measure in turns if attempt % 2 == 0 else reversed(turns):
+            if problem or stop():
+                break
+            order.append(name)
+            problem = measure(attempt)
+    entry = saved_prompt(base, model)[0]
+    first_words = {name: median_seconds(reply["first_token_seconds"] for reply in replies)
+                   for name, replies in (("read", read), ("memory", remembered), ("disk", restored))}
+    return {"tokens": entry.get("tokens"), "size_bytes": entry.get("size_bytes"), "read_seconds": entry.get("read_seconds"),
+            "restore_seconds": median_seconds(restore_seconds), "first_word_seconds": first_words, "tool_count": len(tools), "order": order,
+            "problem": problem, "stopped_early": stop()}
 
 
 def safe_arithmetic(expression: str) -> str:
@@ -332,7 +447,7 @@ def fake_tool(name: str, arguments) -> str:
     return template.format(text=json.dumps(arguments)[:200])
 
 
-def chat_case(base: str, model: str, system_prompt: str, tools: list, message: str, context: int = DEFAULT_CONTEXT_TOKENS):
+def chat_case(base: str, model: str, system_prompt: str, tools: list, message: str, context: int = DEFAULT_CONTEXT_TOKENS) -> tuple:
     from eval_scoring import Outcome
     history = [{"role": "system", "content": system_prompt}, {"role": "user", "content": message}]
     used, structured, started = [], 0, time.monotonic()
@@ -343,7 +458,7 @@ def chat_case(base: str, model: str, system_prompt: str, tools: list, message: s
             message_out = reply["message"]
             calls = message_out.get("tool_calls") or []
             if not calls:
-                return Outcome(message_out.get("content") or "", tuple(used), time.monotonic() - started), structured
+                return Outcome(message_out.get("content") or "", tuple(used), time.monotonic() - started), structured, ""
             history.append({"role": "assistant", "content": message_out.get("content") or "", "tool_calls": calls})
             for tool_call in calls:
                 function = tool_call.get("function") or {}
@@ -351,9 +466,10 @@ def chat_case(base: str, model: str, system_prompt: str, tools: list, message: s
                 structured += isinstance(function.get("arguments"), dict)
                 history.append({"role": "tool", "content": fake_tool(function.get("name", ""), function.get("arguments")),
                                 "tool_name": function.get("name", "")})
-        return Outcome("", tuple(used), time.monotonic() - started, "ran out of tool rounds"), structured
+        return Outcome("", tuple(used), time.monotonic() - started, "ran out of tool rounds"), structured, ""
     except Exception as error:
-        return Outcome("", tuple(used), time.monotonic() - started, f"{type(error).__name__}: {error}"), structured
+        failure = f"{type(error).__name__}: {error}"
+        return Outcome("", tuple(used), time.monotonic() - started, failure), structured, failure
 
 
 def chat_eval(base: str, model: str, system_prompt: str, tools: list, context: int = DEFAULT_CONTEXT_TOKENS,
@@ -361,7 +477,7 @@ def chat_eval(base: str, model: str, system_prompt: str, tools: list, context: i
     from e2e_battery import CHAT_CASES
     from eval_scoring import score, summarise
     native = {tool["function"]["name"] for tool in tools}
-    results, skipped, structured_calls, stopped_early = [], [], 0, False
+    results, skipped, errors, structured_calls, stopped_early = [], [], [], 0, False
     for case in CHAT_CASES:
         if case.tools and not set(case.tools) & native:
             skipped.append(case.message)
@@ -369,11 +485,12 @@ def chat_eval(base: str, model: str, system_prompt: str, tools: list, context: i
         if stop():
             stopped_early = True
             break
-        outcome, structured = chat_case(base, model, system_prompt, tools, case.message, context)
+        outcome, structured, failure = chat_case(base, model, system_prompt, tools, case.message, context)
+        errors += [failure] if failure else []
         structured_calls += structured
         results.append(score(case, outcome))
     calls = sum(len(result["tools_used"]) for result in results)
-    return {"summary": summarise(results), "results": results, "skipped_needs_hub_tools": skipped,
+    return {"summary": summarise(results), "results": results, "errors": errors, "skipped_needs_hub_tools": skipped,
             "tool_calls": calls, "tool_calls_with_object_arguments": structured_calls, "stopped_early": stopped_early}
 
 
@@ -421,12 +538,15 @@ def run_check(path: str, source: str, check: str) -> str:
 
 
 def sandbox_problem() -> str:
-    return run_check("probe.py", "", SANDBOX_PROBE)
+    try:
+        return run_check("probe.py", "", SANDBOX_PROBE)
+    except OSError as error:
+        return f"{type(error).__name__}: {error}"
 
 
 def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
               show_inputs: bool = False) -> dict:
-    results, speeds, stopped_early = [], [], False
+    results, speeds, errors, stopped_early = [], [], [], False
     for task in TASKS:
         if stop():
             stopped_early = True
@@ -450,6 +570,7 @@ def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CO
                     break
         except Exception as error:
             problem = f"{type(error).__name__}: {error}"
+            errors.append(problem)
         failure = problem or ("no edit made" if source == task.source else run_check(task.path, source, task.check))
         speed_of_task = generated_rate(replies)
         speeds.append(speed_of_task)
@@ -461,7 +582,7 @@ def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CO
     seconds = sum(result["seconds"] for result in results)
     return {"passed": passed, "cases": len(results), "total_seconds": round(seconds, 1), "generated_tokens": tokens,
             "median_tokens_per_second": median_rate(speeds), "unavailable_speeds": unavailable_count(speeds), "results": results,
-            "stopped_early": stopped_early}
+            "errors": errors, "stopped_early": stopped_early}
 
 
 def vision_eval(base: str, model: str, images: Path, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never) -> dict:
@@ -507,6 +628,12 @@ def main() -> int:
     parser.add_argument("--least-recall", type=share, default=LEAST_RECALL, help="share of right answers a useful length needs")
     parser.add_argument("--most-first-word-seconds", type=seconds_above_zero, default=MOST_FIRST_WORD_SECONDS,
                         help="longest wait for the first word at a useful length")
+    parser.add_argument("--context-from-engine", action="store_true",
+                        help="the context part asks with the context the engine itself chooses for the model, not --num-ctx")
+    parser.add_argument("--prompt-models", default="qwen3:14b",
+                        help="models the prompt part reads the system prompt with, afresh, from memory and from disk")
+    parser.add_argument("--prompt-tools", type=int, default=0,
+                        help="how many made-up tools the prompt part sends, marked as fixed like the system prompt (default: none)")
     parser.add_argument("--support", required=True, help="folder with eval_scoring.py, e2e_battery.py and eval_images/")
     parser.add_argument("--system-prompt", required=True)
     parser.add_argument("--tools", required=True, help="the brain's native tool definitions (JSON list)")
@@ -540,8 +667,12 @@ def main() -> int:
                                           arguments.show_inputs)) for model in arguments.cpu_models.split(",")]
     if "context" in parts:
         jobs += [(f"context:{model}", partial(context_eval, base, model, system_prompt, tools, arguments.context_lengths, arguments.context_seed,
-                                              arguments.context_seconds, arguments.least_recall, arguments.most_first_word_seconds, context, stop,
+                                              arguments.context_seconds, arguments.least_recall, arguments.most_first_word_seconds,
+                                              ENGINE_S_CHOICE if arguments.context_from_engine else context, stop,
                                               arguments.show_inputs)) for model in arguments.context_models.split(",")]
+    if "prompt" in parts:
+        jobs += [(f"prompt:{model}", partial(prompt_eval, base, model, system_prompt, context, stop,
+                                             tools=made_up_tools(arguments.prompt_tools))) for model in arguments.prompt_models.split(",")]
     if "chat" in parts:
         jobs.append((f"chat:{arguments.model}", partial(chat_eval, base, arguments.model, system_prompt, tools, context, stop)))
     if "code" in parts:

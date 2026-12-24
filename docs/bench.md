@@ -2,7 +2,9 @@
 
 `tools/container/` holds the bench helpers that run inside the container: `slice.sh` takes the GPU lock, asks the
 controller for the card, unloads the engine's models, runs one bench and puts Arty's main model back; `slice.sh
---show-settings` prints what it would use. They expect to be copied into `/srv/ai/arty-engine`, beside `src`, with
+--show-settings` prints what it would use. A guard process loads the main model back, once and only after the bench has ended: a
+TERM, HUP or Ctrl-C to `slice.sh` is passed on to the bench and waited for, and when `slice.sh` itself is killed (`kill -9`) the
+guard asks the bench to stop, waits, and does the rest. What the bench leaves running holds it up for a minute at most. They expect to be copied into `/srv/ai/arty-engine`, beside `src`, with
 `engine-test.json` from `deploy/` (the bench engine's config) and a `bench-support/` folder holding Arty's
 `eval_scoring.py`, `e2e_battery.py` and `eval_images/` from the brain's `tests/` (the folder `bench.py --support`
 reads). `bench-args.sh` also points at the brain's `/srv/ai/brain/system-prompt.md` and at the tool lists in this
@@ -58,7 +60,18 @@ same texts and questions.
 - Every request uses the one `--num-ctx`, so set it to the largest context that fits, and give the part its own
   `--output`: the file holds one `num_ctx` for all its parts.
 
+- `--context-from-engine` asks with the context the engine itself chooses for the model instead of `--num-ctx`.
+
 Results of real runs are in [tested-on.md](tested-on.md).
+
+`--parts prompt` (not run unless asked for) times the first word of a chat with the `--system-prompt`, for each model in
+`--prompt-models`: read afresh, from memory, and after a new load that took the saved state back from disk. The model needs
+[`prompt_on_disk`](configuration.md#the-fixed-prompt-on-disk). The restore happens in the load, so `restore_seconds` comes on top
+of the first word from disk. Reading and restoring take turns (`order`), each after a new load, and each reading starts with other
+text, so that nothing of it was read before. `--prompt-tools 40` adds that many made-up tools, marked as fixed
+([api.md](api.md#marking-the-fixed-prompt)). `problem` says why there is nothing to compare.
+
+All measurements that need the card can run in one planned session: [bench-session.md](bench-session.md).
 
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It
