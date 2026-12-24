@@ -1,0 +1,72 @@
+import os
+import signal
+import subprocess
+from pathlib import Path
+
+import pytest
+
+WHEN_FREE_SCRIPT = Path(__file__).resolve().parents[1] / "tools" / "container" / "when-free.sh"
+SCRIPT_TIMEOUT_SECONDS = 60
+REFUSED = 3
+HELD = "not started: the lock is held by process 12"
+COUNTS_ITS_STARTS = 'echo start >> starts; count=$(wc -l < starts); [ $count -lt 40 ] || exit 9\n'
+
+
+@pytest.fixture
+def when_free(tmp_path):
+    (tmp_path / "bin").mkdir()
+    (tmp_path / "tmp").mkdir()
+    stand_in = tmp_path / "bin" / "sleep"
+    stand_in.write_text('#!/bin/bash\necho "$1" >> waits\n')
+    stand_in.chmod(0o755)
+    environment = {**os.environ, "PATH": f"{tmp_path / 'bin'}:{os.environ['PATH']}", "TMPDIR": str(tmp_path / "tmp")}
+
+    def run(command):
+        finished = subprocess.run(["bash", str(WHEN_FREE_SCRIPT), "bash", "-c", COUNTS_ITS_STARTS + command], cwd=tmp_path, env=environment,
+                                  capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_SECONDS)
+        waits = tmp_path / "waits"
+        assert list((tmp_path / "tmp").iterdir()) == []
+        return finished, [int(wait) for wait in waits.read_text().split()] if waits.exists() else []
+    run.folder, run.environment = tmp_path, environment
+    return run
+
+
+def test_ten_equal_refusals_end_with_the_reason_after_longer_and_longer_waits(when_free):
+    finished, waits = when_free(f"echo '{HELD}' >&2; exit {REFUSED}")
+    assert waits == [1, 2, 4, 8, 16, 32, 60, 60, 60]
+    assert finished.returncode == REFUSED and finished.stderr.splitlines() == [HELD] * 10 + [f"gave up after 10 equal refusals: {HELD}"]
+
+
+def test_another_refusal_starts_the_count_and_the_waits_again(when_free):
+    finished, waits = when_free(f"[ $count -gt 9 ] || {{ echo 'held by process 11' >&2; exit {REFUSED}; }}; echo '{HELD}' >&2; exit {REFUSED}")
+    assert waits == [1, 2, 4, 8, 16, 32, 60, 60, 60, 1, 2, 4, 8, 16, 32, 60, 60, 60]
+    assert finished.returncode == REFUSED and finished.stderr.endswith(f"gave up after 10 equal refusals: {HELD}\n")
+
+
+def test_a_refusal_without_a_word_is_counted_too(when_free):
+    finished, waits = when_free(f"exit {REFUSED}")
+    assert len(waits) == 9 and finished.returncode == REFUSED
+    assert finished.stderr == "gave up after 10 equal refusals: no reason given\n"
+
+
+@pytest.mark.parametrize("code", [0, 7])
+def test_the_command_runs_once_the_card_is_free_and_its_exit_code_is_passed_on(when_free, code):
+    finished, waits = when_free(f"[ $count -gt 2 ] || {{ echo '{HELD}' >&2; exit {REFUSED}; }}; echo done; echo said >&2; exit {code}")
+    assert (finished.returncode, finished.stdout, waits) == (code, "done\n", [1, 2])
+    assert finished.stderr == f"{HELD}\n{HELD}\nsaid\n"
+
+
+def test_a_stop_that_reaches_the_whole_group_leaves_the_command_its_output(when_free):
+    command = "trap 'echo stopping >&2; echo stopped >&2; exit 5' TERM; echo ready >&2; while :; do read -t 0.1 <> <(:); done"
+    process = subprocess.Popen(["bash", str(WHEN_FREE_SCRIPT), "bash", "-c", command], cwd=when_free.folder, env=when_free.environment,
+                               stderr=subprocess.PIPE, text=True, start_new_session=True)
+    try:
+        assert process.stderr.readline() == "ready\n"
+        os.killpg(process.pid, signal.SIGTERM)
+        assert process.stderr.read() == "stopping\nstopped\n"
+        process.wait(SCRIPT_TIMEOUT_SECONDS)
+        assert list((when_free.folder / "tmp").iterdir()) == []
+    finally:
+        process.kill()
+        process.wait()
+        process.stderr.close()
