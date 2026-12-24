@@ -32,6 +32,7 @@ from .extras import KEY_ENDING, ExtraRuntimes, needed_environment
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
 from .guessahead import Guess, GuessAhead
+from .keys import EVERYBODY, OWNER, caller_of
 from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
 from .model_settings import (AUTO_PARALLEL, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, LIST_SEPARATOR, LOADS_WITH, NO_SPLIT,
@@ -39,7 +40,7 @@ from .model_settings import (AUTO_PARALLEL, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_
                              layout_arguments, layout_for, run_arguments, run_settings, sizing_slots, split_layout)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .processgroup import ProcessGroup
-from .promptdisk import PromptKeeper, PromptWork
+from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .timedask import ask_within, seconds_left
@@ -266,6 +267,7 @@ class LaunchPlan:
     tuned: TunedChoice = TunedChoice()
     ready_by: float | None = None
     asker_left: Callable[[], bool] | None = None
+    caller: str = ANY_CALLER
 
     @property
     def key(self) -> tuple:
@@ -611,7 +613,7 @@ class RunnerPool:
                           slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name),
                           extra_args=self.config.extra_args_for(model.name, resolve), capped_from=chosen.capped_from,
                           ctx_origin=chosen.origin, ctx_free_mb=chosen.free_mb, ctx_placement=chosen.placement,
-                          ctx_note=chosen.note, ctx_held=chosen.held)
+                          ctx_note=chosen.note, ctx_held=chosen.held, caller=self.unnamed_caller)
         if speculative.draft:
             plan.draft_path = self.store.get(resolve(speculative.draft)).model_path
         donor = self.store.template_donor(model)
@@ -918,9 +920,10 @@ class RunnerPool:
         return max(self.config.load_overhead_mb, min(full - on_workers, self.config.vram_budget_mb))
 
     def acquire(self, model: Model, ctx: int | None, cpu_only: bool = False,
-                load_options: dict | None = None) -> tuple[Runner, float]:
+                load_options: dict | None = None, caller: str = ANY_CALLER) -> tuple[Runner, float]:
         while True:
             plan = self.plan(model, ctx, cpu_only, load_options)
+            plan.caller = plan.caller or caller
             runner = self._reuse(plan)
             if runner:
                 return runner, 0.0
@@ -967,7 +970,8 @@ class RunnerPool:
         try:
             if not self._has_room_beside_the_others(retired.plan):
                 raise LoadError("the room it left on its chosen cards is taken")
-            runner = self._load_and_record(retired.plan, partial(self._load_as_planned, purpose=HELD))
+            plan = replace(retired.plan, caller=self.unnamed_caller)
+            runner = self._load_and_record(plan, partial(self._load_as_planned, purpose=HELD))
         except LoadError as error:
             log.warning("%s did not load again as it was: %s", retired.name, error)
             return
@@ -1051,6 +1055,21 @@ class RunnerPool:
         return all(config.prompt_disk_mb and config.settings_for(name, self.resolve_name).get(PROMPT_ON_DISK, False)
                    for config in (self.config, self.prompts.latest_config))
 
+    @property
+    def unnamed_caller(self) -> str:
+        return ANY_CALLER if self.config.keys else EVERYBODY
+
+    def serves_caller(self, caller: str, name: str) -> bool:
+        if caller == ANY_CALLER:
+            return True
+        if not self.config.keys:
+            return caller == EVERYBODY
+        key = next((key for key in (OWNER, *self.config.keys) if caller_of(key) == caller), None)
+        return key is not None and (not key.models or self._lists(key.models, name))
+
+    def _lists(self, listed, name: str) -> bool:
+        return any(parse_name(self.resolve_name(parse_name(item).display)).display == name for item in listed)
+
     def wants_prompt(self, runner: Runner) -> bool:
         return bool(runner.prompt_launch) and runner.alive and not runner.unload_requested and self.keeps_prompt(runner.name)
 
@@ -1100,7 +1119,7 @@ class RunnerPool:
 
     def _allows_beside(self, name: str, other: str) -> bool:
         listed = self.config.settings_for(name, self.resolve_name).get(LOADS_WITH)
-        return listed is None or any(parse_name(self.resolve_name(parse_name(item).display)).display == other for item in listed)
+        return listed is None or self._lists(listed, other)
 
     def may_share(self, name: str, other: str) -> bool:
         return name == other or (self._allows_beside(name, other) and self._allows_beside(other, name))

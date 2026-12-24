@@ -84,7 +84,7 @@ def ask(engine: Engine, question: str, setup: str = SETUP, name: str = MODEL, ma
     try:
         body = {**chat_body(question, setup), **more}
         reply = promptdisk.PromptWork(runner).post("/v1/chat/completions", body)
-        engine.pool.prompts.note_setup(runner, promptdisk.marked_messages({**body, "fixed_prompt": mark}), body)
+        engine.pool.prompts.note_setup(runner, promptdisk.marked_part({**body, "fixed_prompt": mark}), body)
         return reply["timings"]
     finally:
         engine.pool.release(runner, FOREVER)
@@ -148,6 +148,66 @@ def test_tools_are_never_saved(machine):
     ask(engine, QUESTIONS[0], tools=tools)
     engine.pool.prompts.tick()
     assert kept_text(machine) == FIXED
+
+
+TOOLS_TOO = {**FIRST_MESSAGE, "tools": True}
+
+
+def tool(name: str) -> dict:
+    return {"type": "function", "function": {"name": name, "description": f"Use {name} in the house"}}
+
+
+HOUSE_TOOLS = [tool("find"), tool("open")]
+
+
+def test_tools_marked_as_fixed_are_saved_and_restored(machine):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], mark=TOOLS_TOO, tools=HOUSE_TOOLS)
+    engine.pool.prompts.tick()
+    fixed = f"{json.dumps(HOUSE_TOOLS)}\n{FIXED}"
+    assert kept_text(machine) == fixed and QUESTIONS[0] not in everything_sent(machine)
+    engine = machine.start()
+    assert ask(engine, QUESTIONS[1], mark=TOOLS_TOO, tools=HOUSE_TOOLS)["cache_n"] >= len(fixed)
+    engine.pool.prompts.tick()
+    assert machine.runtime.calls.count("save") == 1
+
+
+@pytest.mark.parametrize("others", [HOUSE_TOOLS[::-1], [tool("find")], [tool("find"), tool("shut")]])
+def test_other_tools_or_another_order_are_read_afresh_and_saved_beside(machine, others):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], mark=TOOLS_TOO, tools=HOUSE_TOOLS)
+    engine.pool.prompts.tick()
+    engine = machine.start()
+    assert ask(engine, QUESTIONS[1], mark=TOOLS_TOO, tools=others)["cache_n"] < len(json.dumps(HOUSE_TOOLS))
+    engine.pool.prompts.tick()
+    assert len(machine.files()) == 4
+
+
+def test_marked_tools_of_another_launch_are_not_restored(machine):
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], mark=TOOLS_TOO, tools=HOUSE_TOOLS)
+    engine.pool.prompts.tick()
+    engine = machine.start(kv_cache_type="f16")
+    assert ask(engine, QUESTIONS[1], mark=TOOLS_TOO, tools=HOUSE_TOOLS)["cache_n"] == 0
+    assert "restore" not in machine.runtime.calls
+
+
+def test_marked_tools_do_not_take_the_other_fields_of_the_request_along(machine):
+    def with_every_field(body):
+        return {"json": {"prompt": json.dumps(body.get("response_format", "")) + SlotRuntime.rendered(body)}}
+    machine.runtime.overrides["render"] = with_every_field
+    engine = machine.start()
+    ask(engine, QUESTIONS[0], mark=TOOLS_TOO, tools=HOUSE_TOOLS, response_format={"type": PRIVATE})
+    engine.pool.prompts.tick()
+    assert machine.files() == []
+
+
+@pytest.mark.parametrize("tools, mark, words", [
+    (None, TOOLS_TOO, "the request has none"), ([], TOOLS_TOO, "the request has none"),
+    (HOUSE_TOOLS, {**FIRST_MESSAGE, "tools": 2}, "true or false"), (HOUSE_TOOLS, {"tools": True}, "must be")])
+def test_a_wrong_mark_on_the_tools_is_refused(tools, mark, words):
+    with pytest.raises(RequestError, match=words):
+        promptdisk.marked_part({**chat_body("hi"), "tools": tools, "fixed_prompt": mark})
 
 
 def test_the_cut_is_where_the_tokens_are_the_same_whatever_follows(machine):

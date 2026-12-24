@@ -32,6 +32,7 @@ from .compat import CompatRoutes, RelayError, openai_error
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
 from .gguf import GgufError
+from .guessahead import Guess
 from .hardware import FittedHardware, read_hardware
 from .keys import OWNER, KeyLimitReached, KeyRing, presented_key
 from .logs import DEFAULT_LINES, LOG_FORMAT, MOST_LINES, NotForTheApi, RecentLog, RecentLogReader
@@ -39,7 +40,7 @@ from .model_settings import LOADS_WITH
 from .names import NameBook, NameTaken, cleaned_label, new_local_name
 from .naming import DerivedName, derive_model_name, derive_name, names_a_restricted_word
 from .processor import cpu_load_choice, read_processor, summary
-from .promptdisk import marked_messages
+from .promptdisk import ANY_CALLER, MarkedPart, marked_part
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import UNRESTRICTED, LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
@@ -410,12 +411,12 @@ class Engine:
         except ValueError as error:
             raise ApiError(400, str(error)) from error
 
-    def _runner_for(self, model, options: dict, cpu_only: bool, load_options: dict, prefer_loaded: bool):
+    def _runner_for(self, model, options: dict, cpu_only: bool, load_options: dict, prefer_loaded: bool, caller: str):
         borrowed = self.pool.borrow(model.name) if prefer_loaded else None
         if borrowed:
             return borrowed, 0.0
         try:
-            return self.pool.acquire(model, options.get("num_ctx"), cpu_only, load_options)
+            return self.pool.acquire(model, options.get("num_ctx"), cpu_only, load_options, caller)
         except WorkersDown as error:
             raise ApiError(503, str(error)) from error
         except LoadError as error:
@@ -445,13 +446,14 @@ class Engine:
             self.turns.leave(turn)
 
     def with_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool = False, turn: Turn | None = None,
-                    holder: str = UNRESTRICTED):
+                    holder: str = UNRESTRICTED, caller: str = ANY_CALLER):
         with self.turn_held(turn, model.name):
             if turn is not None and turn.waited:
                 model = self.model(model.name)
-            return self._with_admitted_runner(model, options, keep_alive, work, prefer_loaded, turn, holder)
+            return self._with_admitted_runner(model, options, keep_alive, work, prefer_loaded, turn, holder, caller)
 
-    def _with_admitted_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool, turn: Turn | None, holder: str):
+    def _with_admitted_runner(self, model, options: dict, keep_alive, work, prefer_loaded: bool, turn: Turn | None, holder: str,
+                              caller: str):
         cpu_only = options.get("num_gpu") == 0
         load_options = translate.load_settings(options)
         request_id = uuid.uuid4().hex
@@ -459,7 +461,7 @@ class Engine:
             self.trainer.busy(request_id)
         try:
             for attempt in range(1, ATTEMPTS_WHEN_A_RUNNER_DIES + 1):
-                runner, load_seconds = self._runner_for(model, options, cpu_only, load_options, prefer_loaded)
+                runner, load_seconds = self._runner_for(model, options, cpu_only, load_options, prefer_loaded, caller)
                 self.pool.note_keep_alive(runner, keep_alive, holder)
                 asking_again = False
                 try:
@@ -558,16 +560,17 @@ class RunnerChat:
     base_url: str
     headers: dict | None = None
     turn: Turn | None = None
+    guess: Guess = Guess()
 
     @property
     def url(self) -> str:
         return f"{self.base_url}/v1/chat/completions"
 
     def post(self, body: dict) -> dict:
-        return post_json(self.url, body, headers=self.headers, turn=self.turn)
+        return post_json(self.url, {**body, **self.guess.fields_for(body)}, headers=self.headers, turn=self.turn)
 
     def stream(self, body: dict):
-        return stream_events(self.url, body, self.headers, self.turn)
+        return stream_events(self.url, {**body, **self.guess.fields_for(body)}, self.headers, self.turn)
 
 
 def runtime_release_name(binary: str) -> str:
@@ -1057,7 +1060,14 @@ def make_handler(engine: Engine):
             self._run_test("load test", lambda model, request: engine.pool.time_load_modes(model))
 
         def guess_test(self):
-            self._run_test("guess test", lambda model, request: guesstest.measure(engine.pool, model))
+            self._run_test("guess test", self._compare_guessing)
+
+        def _compare_guessing(self, model, request: dict) -> dict:
+            try:
+                types = guesstest.checked_types(request.get("types"))
+            except ValueError as error:
+                raise ApiError(400, str(error)) from error
+            return guesstest.measure(engine.pool, model, types)
 
         def tune(self):
             self._run_test("tuning", self._tune_model)
@@ -1178,14 +1188,14 @@ def make_handler(engine: Engine):
                 return True
             started = time.monotonic()
             engine.with_runner(model, translate.merged_options(model.params, request.get("options")), keep_alive,
-                               lambda runner, load_seconds: None, holder=self._holder())
+                               lambda runner, load_seconds: None, holder=self._holder(), caller=self._caller())
             self._send_json(200, {"model": model.name, "created_at": translate.now_iso(), **reply, "done_reason": "load", "done": True,
                                   "load_duration": int((time.monotonic() - started) * 1e9)})
             return True
 
         def chat(self):
             request = self._body()
-            marked = marked_messages(request)
+            marked = marked_part(request)
             model = self._model(request.get("model"))
             keep_alive = engine.keep_alive(request, model)
             if request.get("_debug_render_only"):
@@ -1201,7 +1211,7 @@ def make_handler(engine: Engine):
             body = translate.render_body(request, model, engine.refuse_unserved_chat(model, request))
             options = translate.merged_options(model.params, request.get("options"))
             rendered = engine.with_runner(model, options, keep_alive, lambda runner, load_seconds: post_json(
-                runner_address(runner, "/apply-template"), body, headers=runner.headers), holder=self._holder())
+                runner_address(runner, "/apply-template"), body, headers=runner.headers), holder=self._holder(), caller=self._caller())
             info = {"rendered_template": rendered.get("prompt", "")}
             images = translate.image_count(request.get("messages"))
             if images:
@@ -1273,9 +1283,9 @@ def make_handler(engine: Engine):
                                        "done_reason": translate.PREEMPTED})
                 self._end_stream()
 
-            engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder())
+            engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder(), caller=self._caller())
 
-        def _run_chat(self, request: dict, model, keep_alive, generate: bool, marked: list | None = None):
+        def _run_chat(self, request: dict, model, keep_alive, generate: bool, marked: MarkedPart | None = None):
             self._check_chat_model(model)
             stream = request.get("stream", True) is not False
             body = translate.chat_body(request, model, stream, engine.refuse_unserved_chat(model, request))
@@ -1327,10 +1337,10 @@ def make_handler(engine: Engine):
             def run(runner: Runner, load_seconds: float):
                 splitter = (translate.LeakSplitter(named_leaker=runner.plan.named_thinking_leaker)
                             if runner.plan.may_leak_thinking else None)
-                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn), load_seconds, splitter)
-                engine.pool.prompts.note_setup(runner, marked, body)
+                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn, runner.plan.guess), load_seconds, splitter)
+                engine.pool.prompts.note_setup(runner, marked, body, self._caller())
 
-            engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder())
+            engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder(), caller=self._caller())
 
         def _posted_with_calls(self, upstream, body: dict) -> dict:
             if isinstance(upstream, remote.RemoteChat):

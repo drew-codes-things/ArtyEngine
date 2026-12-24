@@ -31,6 +31,7 @@ class CapabilityRecord:
     context_length: int | None
     quantization: str | None
     chat_template: bool
+    prediction_layers: int = 0
     unsettled: frozenset[str] = frozenset()
 
     def describe(self) -> dict:
@@ -61,6 +62,7 @@ def capability_record(store: ModelStore, model: Model, donors: TemplateDonors | 
         context_length=model.context_length or None,
         quantization=quantization_of(facts) or None,
         chat_template=bool(template),
+        prediction_layers=facts.prediction_layers,
         unsettled=unsettled_abilities(model, template, projector),
     )
 

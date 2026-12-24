@@ -38,10 +38,15 @@ class ApiKey:
 
 
 OWNER = ApiKey("the owner", "", manage=True)
+EVERYBODY = "everybody"
 
 
 def hash_of(key: str) -> str:
     return f"sha256:{hashlib.sha256(key.encode()).hexdigest()}"
+
+
+def caller_of(key: ApiKey | None) -> str:
+    return hash_of(f"{key.name}|{key.hash}") if key else EVERYBODY
 
 
 def parse_api_keys(value) -> list[ApiKey]:

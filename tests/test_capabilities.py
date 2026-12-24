@@ -37,6 +37,12 @@ def test_every_type_gets_its_record_from_its_files(store, name):
     assert capability_record(store, store.get(name)).describe() == EXPECTED_RECORDS[name]
 
 
+def test_the_record_says_how_many_prediction_layers_the_file_carries(tmp_path):
+    add_model(tmp_path, "predicts", "1", {**PLAIN, "llama.nextn_predict_layers": 2}, {**TENSORS, "blk.1.nextn.eh_proj.weight": (4, 4)})
+    store = ModelStore([tmp_path])
+    assert capability_record(store, store.get("predicts:1")).describe()["prediction_layers"] == 2
+
+
 def test_a_template_kept_outside_the_file_counts_only_when_the_engine_can_use_it(tmp_path):
     root = tmp_path / "own"
     untemplated = {**QWEN3, "tokenizer.chat_template": ""}

@@ -225,6 +225,14 @@ NESTED_KEYS_PAST_THE_VALUE_BUDGET = 250
 MIB = 1024 * 1024
 
 
+@pytest.mark.parametrize("listed, tensor, layers", [
+    (2, "blk.46.nextn.eh_proj.weight", 2), (0, "blk.46.nextn.eh_proj.weight", 0), (2, "blk.46.attn_q.weight", 0),
+    ("2", "blk.46.nextn.eh_proj.weight", 0)])
+def test_prediction_layers_count_only_when_the_file_names_and_holds_them(tmp_path, listed, tensor, layers):
+    metadata = {"general.architecture": "glm4moe", "glm4moe.nextn_predict_layers": listed}
+    assert read_gguf(write_gguf(tmp_path / "model.gguf", metadata, {tensor: (4, 4)})).prediction_layers == layers
+
+
 def nested_array_bytes(depth: int) -> bytes:
     return struct.pack("<IQ", ARRAY, 1) * (depth - 1) + struct.pack("<IQ", UINT8, 0)
 

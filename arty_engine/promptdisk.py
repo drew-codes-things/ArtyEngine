@@ -15,6 +15,7 @@ from pathlib import Path
 from .autoctx import kv_cache_mb
 from .config import load_config
 from .gguf import GgufError
+from .keys import EVERYBODY
 from .scrub import scrub
 from .store import ModelNotFound, iso_time
 from .translate import RequestError
@@ -29,10 +30,11 @@ PRIVATE_FILE_MODE = 0o600
 PRIVATE_FOLDER_MODE = 0o700
 MOST_FILES = 4
 MARK_FIELD = "fixed_prompt"
-WHOLE_MESSAGES, FIRST_CHARACTERS = "messages", "characters"
+WHOLE_MESSAGES, FIRST_CHARACTERS, TOOLS = "messages", "characters", "tools"
+ANY_CALLER = ""
 PROBES = ("A", "B")
 SETUP_ROLES = ("system", "developer")
-SETUP_FIELDS = ("tools", "tool_choice", "parallel_tool_calls", "response_format", "chat_template_kwargs", "reasoning_effort")
+SETUP_FIELDS = (TOOLS, "tool_choice", "parallel_tool_calls", "response_format", "chat_template_kwargs", "reasoning_effort")
 SHORTEST_FIXED_TOKENS = 1024
 SLOT = 0
 TICK_SECONDS = 5.0
@@ -84,10 +86,12 @@ class SavedPrompt:
     save_seconds: float
     restored_at: float | None = None
     restore_seconds: float | None = None
+    caller: str = ANY_CALLER
 
     @property
     def key(self) -> str:
-        return sha256_of(f"{self.launch}|{self.text_sha256}")[:KEY_CHARS]
+        owned = f"|{self.caller}" if self.caller else ""
+        return sha256_of(f"{self.launch}|{self.text_sha256}{owned}")[:KEY_CHARS]
 
     @property
     def restore_limit_seconds(self) -> float:
@@ -134,8 +138,9 @@ class PromptFiles:
             read = [(path, read_record(path)) for path in self._found(f"*/{FILE_PREFIX}*{RECORD_SUFFIX}")]
             return [record for path, record in read if record and self.path(record, RECORD_SUFFIX) == path]
 
-    def matching(self, model: str, launch: str) -> list[SavedPrompt]:
-        found = [record for record in self.records() if record.model == model and record.launch == launch]
+    def matching(self, model: str, launch: str, caller: str) -> list[SavedPrompt]:
+        found = [record for record in self.records() if record.model == model and record.launch == launch
+                 and record.caller in (ANY_CALLER, caller)]
         return sorted(found, key=lambda record: record.used_at, reverse=True)
 
     def write_record(self, record: SavedPrompt) -> None:
@@ -283,28 +288,55 @@ def answer_in(status: int, raw: bytes) -> dict:
 
 
 @dataclass(frozen=True)
+class MarkedPart:
+    messages: list
+    has_tools: bool = False
+
+
+@dataclass(frozen=True)
 class Setup:
     launch: str
     messages: list
     fields: dict
+    caller: str = ANY_CALLER
+
+    @property
+    def fixed_fields(self) -> dict:
+        return {TOOLS: self.fields[TOOLS]} if self.caller else {}
 
     @property
     def identity(self) -> tuple[str, str]:
-        return self.launch, sha256_of(json.dumps(self.messages))
+        return self.launch, sha256_of(json.dumps([self.messages, self.fixed_fields, self.caller]))
 
     def followed_by(self, probe: str) -> list[dict]:
         last = self.messages[-1]
         return [*self.messages[:-1], {**last, "content": last["content"] + probe}, {"role": "user", "content": probe}]
 
 
+def marked_part(request: dict) -> MarkedPart | None:
+    messages = marked_messages(request)
+    return MarkedPart(messages, marks_tools(request)) if messages else None
+
+
+def marks_tools(request: dict) -> bool:
+    marked = request[MARK_FIELD].get(TOOLS, False)
+    if not isinstance(marked, bool):
+        raise RequestError(f"{MARK_FIELD}.{TOOLS} must be true or false")
+    if marked and not request.get(TOOLS):
+        raise RequestError(f"{MARK_FIELD} covers the tools, and the request has none")
+    return marked
+
+
 def marked_messages(request: dict) -> list[dict] | None:
     mark = request.get(MARK_FIELD)
     if mark is None:
         return None
+    if isinstance(mark, dict):
+        mark = {name: value for name, value in mark.items() if name != TOOLS}
     kind, count = next(iter(mark.items())) if isinstance(mark, dict) and len(mark) == 1 else ("", 0)
     if kind not in (WHOLE_MESSAGES, FIRST_CHARACTERS) or not is_count(count) or count == 0:
         raise RequestError(f'{MARK_FIELD} must be {{"{WHOLE_MESSAGES}": <count>}} or {{"{FIRST_CHARACTERS}": <count>}}, '
-                           "with a whole number of at least 1")
+                           f'with a whole number of at least 1, and may add "{TOOLS}": true')
     messages = request.get("messages") or []
     if not isinstance(messages, list):
         raise RequestError("messages must be a list")
@@ -391,7 +423,7 @@ class PromptKeeper:
             log.warning("could not tidy the saved prompts: %s", error)
 
     def _is_wanted(self, record: SavedPrompt) -> bool:
-        if not self.pool.keeps_prompt(record.model):
+        if not self.pool.keeps_prompt(record.model) or not self.pool.serves_caller(record.caller, record.model):
             return False
         try:
             return self.pool.store.get(record.model).load_digest == record.model_digest
@@ -407,7 +439,7 @@ class PromptKeeper:
             log.warning("could not remove the saved prompt of %s: %s", model, error)
 
     def restore(self, runner, check_wanted) -> bool:
-        found = self.files.matching(runner.name, runner.prompt_launch) if runner.prompt_launch else []
+        found = self.files.matching(runner.name, runner.prompt_launch, runner.plan.caller) if runner.prompt_launch else []
         if not found:
             return True
         record = found[0]
@@ -456,10 +488,11 @@ class PromptKeeper:
         log.warning("the fixed prompt of %s: %s", model, problem)
         self.problems[model] = problem
 
-    def note_setup(self, runner, messages: list[dict] | None, body: dict) -> None:
-        if not messages or not self.pool.wants_prompt(runner):
+    def note_setup(self, runner, marked: MarkedPart | None, body: dict, caller: str = EVERYBODY) -> None:
+        if not marked or not self.pool.wants_prompt(runner):
             return
-        setup = Setup(runner.prompt_launch, messages, {name: body[name] for name in SETUP_FIELDS if name in body})
+        setup = Setup(runner.prompt_launch, marked.messages, {name: body[name] for name in SETUP_FIELDS if name in body},
+                      caller if marked.has_tools and body.get(TOOLS) else ANY_CALLER)
         if setup.identity not in self.failed:
             self.waiting[runner.name] = setup
 
@@ -489,11 +522,11 @@ class PromptKeeper:
 
     def _save_setup(self, runner, work: PromptWork, setup: Setup) -> None:
         rendered = [work.post("/apply-template", {**fields, "messages": setup.followed_by(probe)}).get("prompt")
-                    for probe, fields in zip(PROBES, ({}, setup.fields))]
+                    for probe, fields in zip(PROBES, (setup.fixed_fields, setup.fields))]
         if not all(isinstance(prompt, str) for prompt in rendered):
             raise PromptProblem("the runtime did not fill in the chat template")
         text = common_start(*rendered)
-        if self._is_saved(runner, text):
+        if self._is_saved(runner, text, setup.caller):
             return
         tokens = self._tokens_of(work, text, rendered[-1])
         if len(tokens) < SHORTEST_FIXED_TOKENS:
@@ -503,11 +536,11 @@ class PromptKeeper:
         started = time.monotonic()
         work.post("/completion", {"prompt": tokens, "n_predict": 0, "cache_prompt": False, "id_slot": SLOT, "stream": False},
                   READ_TIMEOUT_SECONDS)
-        self._save(runner, work, text, len(tokens), round(time.monotonic() - started, 3))
+        self._save(runner, work, text, len(tokens), round(time.monotonic() - started, 3), setup.caller)
 
-    def _is_saved(self, runner, text: str) -> bool:
-        records = self.files.matching(runner.name, runner.prompt_launch)
-        same = next((record for record in records if record.text_sha256 == sha256_of(text)), None)
+    def _is_saved(self, runner, text: str, caller: str) -> bool:
+        records = self.files.matching(runner.name, runner.prompt_launch, caller)
+        same = next((record for record in records if record.text_sha256 == sha256_of(text) and record.caller == caller), None)
         if same and same is not records[0]:
             self.files.update(replace(same, used_at=time.time()))
         return same is not None
@@ -527,11 +560,11 @@ class PromptKeeper:
         if shutil.disk_usage(plan.slot_dir).free - expected < self.keep_free_bytes:
             raise PromptProblem("the disk is too full (pull_keep_free_mb)")
 
-    def _save(self, runner, work: PromptWork, text: str, tokens: int, read_seconds: float) -> None:
+    def _save(self, runner, work: PromptWork, text: str, tokens: int, read_seconds: float, caller: str) -> None:
         now = time.time()
         record = SavedPrompt(model=runner.name, model_digest=runner.plan.model.load_digest, launch=runner.prompt_launch,
                              text_sha256=sha256_of(text), tokens=tokens, size=0, sha256="", saved_at=now,
-                             used_at=now, read_seconds=read_seconds, save_seconds=0.0)
+                             used_at=now, read_seconds=read_seconds, save_seconds=0.0, caller=caller)
         partial = self.files.start_partial(record)
         try:
             started = time.monotonic()

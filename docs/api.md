@@ -23,7 +23,7 @@
 | `GET /api/logs` | The engine's own log or, with `?model=<name>`, one model's runtime log; `follow=true` keeps sending new lines ([below](#logs)). Only from the engine's own machine, or with a key that may manage (403) |
 | `GET /api/extra-runtimes`, `POST /api/extra-runtimes` | The extra runtimes, what they need and whether this machine can run them; check again, install or pick one ([below](#extra-runtimes)) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
-| `POST /api/guess-test` | `{"model": "<model>"}`: measures whether guessing ahead helps the model ([how](configuration.md#guessing-ahead)). Served like the load test: only to the engine's own machine (403), and 409 when there is nothing to measure or a model is busy |
+| `POST /api/guess-test` | `{"model": "<model>"}`: measures whether guessing ahead helps the model ([how](configuration.md#guessing-ahead)). `types` may list the types to compare, such as `["ngram-mod", "draft-mtp"]`; anything but a list of names answers 400. Served like the load test: only to the engine's own machine (403), and 409 when there is nothing to measure or a model is busy |
 | `POST /api/tune` | `{"model": "<model>", "try_seconds": 180, "total_seconds": 1200}`: tries launch settings for the model and saves the fastest for this machine ([how](configuration.md#tuning-a-model-for-this-machine)). Answers when it is done, with `winner`, `why`, `tries`, `skipped`, `interrupted`, `recorded` and `result_file`. Unloads idle models, so the same limits as for the load test hold (403); 409 when the model cannot be tuned or a model is busy |
 | `GET /v1/models`, `GET /v1/models/<name>` | The models, the OpenAI way |
 | `POST /v1/chat/completions`, `POST /v1/completions`, `POST /v1/embeddings` | Passed to the model's runtime with the model's own parameters as defaults; streamed as server-sent events; remote models answer chats |
@@ -77,6 +77,7 @@ file and the chat template the engine uses for it:
 | `context_length` | The longest context it was made for, `null` when the file does not say |
 | `quantization` | The format of its weights, `null` when the file does not say |
 | `chat_template` | Whether the engine has a chat template for it |
+| `prediction_layers` | How many extra layers that predict further tokens the file carries, `0` for none ([what they are for](configuration.md#guessing-ahead)) |
 
 The engine then answers 400, before loading anything, to a request the model cannot serve: pictures, sound or tools to
 a model without them, text requests to an embedding, reranking or speech model, and embeddings from a reranking model.
@@ -139,13 +140,16 @@ switched that on for the model. It is an object with one of two counts:
 - `{"characters": 5200}`: the first 5,200 characters (Unicode code points) of the first message are fixed, and what
   follows in it is not.
 
+Add `"tools": true` when the request's `tools` are fixed too: the same ones in the same order each time. Without it they
+are never saved. It stands beside one of the two counts, not alone.
+
 ```json
 {"model": "qwen3:14b", "fixed_prompt": {"messages": 1},
  "messages": [{"role": "system", "content": "You are the house assistant. ..."}, {"role": "user", "content": "Hello"}]}
 ```
 
 Marked messages must be the `system` or `developer` messages the chat starts with, with a string as content. A mark on
-any other role, or one that covers more than there is, answers 400. The answer to a request does not depend on the mark,
+any other role, or one that covers more than there is, such as the tools of a request without any, answers 400. The answer to a request does not depend on the mark,
 and the mark is not passed on to the runtime or to a remote server. Other routes do not read it. What a caller promises
 with it is in [security.md](security.md#the-fixed-prompt-on-disk).
 
