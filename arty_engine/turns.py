@@ -31,6 +31,7 @@ INTERIM_ANSWER = b"HTTP/1.1 100 Continue\r\n\r\n"
 RESET_WAIT_SECONDS = 0.05
 RESET_POLL_SECONDS = 0.005
 RESUME_QUIET_SECONDS = 1.0
+UNLOAD_QUIET_SECONDS = 10.0
 LONGEST_CARRIED_WAIT_SECONDS = 3600
 
 
@@ -180,7 +181,7 @@ class TurnQueue:
             if turn in self.running:
                 self.running.remove(turn)
                 if not turn.carried:
-                    self.guests_start_at = self.clock() + RESUME_QUIET_SECONDS
+                    self.guests_start_at = max(self.guests_start_at, self.clock() + RESUME_QUIET_SECONDS)
             self._pump()
 
     def queued(self, lane: str) -> bool:
@@ -203,6 +204,11 @@ class TurnQueue:
             longest = max((now - turn.arrived for turn in pending), default=0.0)
         return {"running": count_by_kind(started), "waiting": count_by_kind(pending),
                 "longest_wait_seconds": round(longest, 1), "queue_limit": self.limit}
+
+    def stop_guests(self, lane: str) -> None:
+        with self.lock:
+            self.guests_start_at = self.clock() + UNLOAD_QUIET_SECONDS
+            stop_newest([turn for turn in self.running if turn.lane == lane], guests=True, most=len(self.running))
 
     def carried_answers(self) -> list[dict]:
         with self.lock:

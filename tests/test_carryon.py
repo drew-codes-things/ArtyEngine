@@ -240,6 +240,20 @@ def test_the_answer_goes_on_after_a_swap_to_another_model(start):
     assert_nothing_is_left(engine)
 
 
+def test_an_unload_does_not_wait_for_a_guest(start):
+    engine, model = start()
+    model.hold("story", 7)
+    call = guest(engine, "story", stream=True)
+    model.written_at("story")
+    http_json(f"{engine.url}/api/generate", {"model": MAIN, "keep_alive": 0})
+    until(lambda: not engine.engine.pool.loaded(), "the model stayed for the guest")
+    until(lambda: [answer["state"] for answer in answers(engine)] == ["stopped"], "the guest did not line up again")
+    time.sleep(0.3)
+    assert engine.engine.pool.loaded() == [] and len(answers(engine)) == 1
+    engine.engine.turns.guests_start_at = 0
+    assert gathered(call, COMPATIBLE, True)["text"] == STORY
+
+
 def test_background_work_of_the_owner_goes_before_a_guest(start):
     engine, model = start()
     model.hold("story", 7)

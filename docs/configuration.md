@@ -861,7 +861,7 @@ guests' door. Guests get what nobody else needs:
 - Every other request goes first, background work too. One that finds the slots full stops the guest's answer, whatever
   `stop_background_for_urgent` says, also while the runtime still reads the guest's prompt. A guest starts or goes on
   once nobody else has waited or finished for a second, so a chat with short pauses is not made to wait between its
-  requests.
+  requests. An unload (`keep_alive` 0) stops guests too, and none starts for 10 seconds after it.
 - The stopped answer keeps its text and goes on from there by itself. It is ahead of guests that have not begun yet.
   The runtime keeps the prompt cache as it does for any request (`cache_ram_mb`), so usually only a little is read again.
 - A guest never moves up a step, so `background_wait_seconds` does not count for it. Instead it gives up: when it has
