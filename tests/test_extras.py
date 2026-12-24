@@ -17,7 +17,7 @@ from arty_engine.runner import FOREVER, LoadAborted, LoadError, RunnerPool
 from arty_engine.runtime import RuntimeInstallError
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
-from extra_helpers import LAUNCH, SERVER, Served, entry_of, machine, needs, package_of, tarred, zipped
+from extra_helpers import LAUNCH, SERVER, Served, entry_of, list_accounts, machine, needs, package_of, tarred, zipped
 from fake_runner import FakeLauncher
 from fake_store import build_store
 
@@ -273,13 +273,15 @@ def test_a_normal_load_that_fails_is_not_tried_twice(tmp_path):
 
 
 @pytest.mark.skipif(os.name == "nt", reason="uses the permission bits of Linux and macOS")
-def test_an_installed_program_is_closed_to_others_and_checked_like_an_own_one(tmp_path):
-    os.umask(0)
-    (tmp_path / "runtime").mkdir(mode=0o755)
+@pytest.mark.parametrize("umask", [0, 0o002, 0o022, 0o077])
+def test_an_installed_program_is_closed_to_others_and_checked_like_an_own_one(tmp_path, monkeypatch, umask):
+    os.umask(umask)
+    list_accounts(monkeypatch, tmp_path, members=["someone"])
     extras = extras_on(tmp_path)
     extras.install("extra-1", True)
     entry = extras.catalogue["extra-1"]
     assert extras.problem_with(entry) == ""
+    assert {path.stat().st_mode & 0o777 for path in (extras.folder, extras.folder.parent)} == {0o755 & ~umask}
     extras.server_of(entry).chmod(0o777)
     assert "others can write to" in extras.problem_with(entry)
 

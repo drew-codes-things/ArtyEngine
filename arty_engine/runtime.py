@@ -36,6 +36,7 @@ CHUNK_BYTES = 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 60
 USER_AGENT = "arty-engine-runtime/0.1"
 EXECUTABLE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+CLOSED_FOLDER_MODE = 0o755
 PARTIAL_SUFFIX = ".partial"
 OTHER_RELEASES = "other_releases"
 
@@ -187,6 +188,12 @@ def point_link(link: Path, target: Path) -> None:
     os.replace(temporary, link)
 
 
+def make_closed_folder(folder: Path) -> None:
+    missing = [one for one in (folder, *folder.parents) if not one.exists()]
+    for one in reversed(missing):
+        one.mkdir(mode=CLOSED_FOLDER_MODE, exist_ok=True)
+
+
 def swap_in(staging: Path, folder: Path) -> None:
     if not folder.exists():
         staging.rename(folder)
@@ -214,7 +221,7 @@ def install(platform: str, runtime_dir: Path, custom_url: str = "", sha256: str 
     if sha256 and not info.default:
         raise RuntimeInstallError(f"--sha256 only applies to the default release; {info.release} is installed only with the "
                                   "SHA-256 this engine pins for it")
-    runtime_dir.mkdir(parents=True, exist_ok=True)
+    make_closed_folder(runtime_dir)
     expected = expected_digest(info, platform, sha256, custom_url, opener, allow_unpinned)
     archive = runtime_dir / f"{info.release}-{asset}{PARTIAL_SUFFIX}"
     found = download(url, archive, opener)

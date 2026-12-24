@@ -5,7 +5,7 @@ from pathlib import Path
 
 from .extracatalogue import ExtraRuntime, Package
 from .extrapath import WRITABLE_BY_OTHERS
-from .runtime import EXECUTABLE_BITS, PARTIAL_SUFFIX, RuntimeInstallError, download, open_url, swap_in, unpack
+from .runtime import EXECUTABLE_BITS, PARTIAL_SUFFIX, RuntimeInstallError, download, make_closed_folder, open_url, swap_in, unpack
 
 MB = 1024 * 1024
 
@@ -70,7 +70,7 @@ def install(entry: ExtraRuntime, package: Package | None, folder: Path, opener=o
         raise RuntimeInstallError(f"{entry.id} has no pinned version and checksum for this machine; nothing was downloaded")
     target = folder_of(entry, folder)
     archive, staging = (folder / f"{target.name}{ending}{PARTIAL_SUFFIX}" for ending in (".download", ""))
-    folder.mkdir(parents=True, exist_ok=True)
+    make_closed_folder(folder)
     try:
         found = download(package.url, archive, lambda url: SizedResponse(opener(url), package.size_bytes))
         if found != package.sha256:

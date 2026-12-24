@@ -81,6 +81,17 @@ def test_install_checks_the_pinned_digest_unpacks_and_points_the_links(tmp_path)
     assert web.asked == [asset_url()] and not list(tmp_path.glob("*.partial"))
 
 
+@pytest.mark.skipif(os.name == "nt", reason="uses the permission bits of Linux and macOS")
+def test_the_runtime_folder_and_the_ones_made_above_it_are_closed_to_others(tmp_path):
+    info = ReleaseInfo(INFO.release, INFO.platforms, {"linux-x64": hashlib.sha256(GOOD_ZIP).hexdigest()})
+    before = os.umask(0)
+    try:
+        install("linux-x64", tmp_path / "engine" / "runtime", info=info, opener=FakeWeb({asset_url(): GOOD_ZIP}))
+    finally:
+        os.umask(before)
+    assert [path.stat().st_mode & 0o777 for path in (tmp_path / "engine", tmp_path / "engine" / "runtime")] == [0o755, 0o755]
+
+
 def test_without_a_pin_the_install_is_refused_unless_asked(tmp_path):
     sums = f"{hashlib.sha256(GOOD_ZIP).hexdigest()}  arty-runtime-linux-x64.zip\n".encode()
     web = FakeWeb({asset_url(): GOOD_ZIP, runtime.release_url("runtime-b1", "SHA256SUMS"): sums})
