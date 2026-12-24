@@ -1,3 +1,4 @@
+import threading
 import time
 
 import pytest
@@ -84,3 +85,30 @@ def test_an_empty_table_asks_no_runtime(tmp_path, monkeypatch):
     monkeypatch.setattr(expertcache, "KNOWN_OPTIONS", ())
     asked = tmp_path / "asked"
     assert option_of(install(tmp_path, says(HELP, asked))) == ("", expertcache.CANNOT) and not asked.exists()
+
+
+def test_a_runtime_that_hangs_is_asked_again_only_after_a_while_or_a_change(tmp_path, known, monkeypatch):
+    monkeypatch.setattr(expertcache, "HELP_TIMEOUT_SECONDS", 1)
+    asked, now = tmp_path / "asked", [1000.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    server = install(tmp_path, f"echo asked >> {asked}\nexec sleep 60")
+    options, runtime = expertcache.ExpertCacheOptions("cpu"), Runtime(runner_binary=str(server), library_path=[])
+    answers = [options.option_of(runtime, []) for _ in range(2)]
+    assert "no answer within 1 seconds" in answers[0][1] and answers[0] == answers[1] and len(asked.read_text().splitlines()) == 1
+    now[0] += expertcache.FAILURE_KEPT_SECONDS
+    assert options.option_of(runtime, []) == answers[0] and len(asked.read_text().splitlines()) == 2
+    install(tmp_path, says(HELP, asked))
+    assert options.option_of(runtime, []) == (OPTION, "")
+
+
+def test_a_runtime_that_hangs_holds_up_no_question_to_another(tmp_path, known):
+    started = tmp_path / "started"
+    hanging = install(tmp_path / "hanging", f"echo started > {started}\nexec sleep 2")
+    other = install(tmp_path / "other", says(HELP))
+    options = expertcache.ExpertCacheOptions("cpu")
+    asking = threading.Thread(target=options.option_of, args=(Runtime(runner_binary=str(hanging), library_path=[]), []))
+    asking.start()
+    while not started.exists():
+        time.sleep(0.01)
+    assert options.option_of(Runtime(runner_binary=str(other), library_path=[]), []) == (OPTION, "") and asking.is_alive()
+    asking.join()

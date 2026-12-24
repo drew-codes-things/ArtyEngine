@@ -417,6 +417,10 @@ class TuningRecords:
         with self.lock:
             return bool(self.winners)
 
+    def has_winner_with(self, setting: str) -> bool:
+        with self.lock:
+            return any(setting in entry["settings"] for entry in self.winners.values())
+
     def winner(self, key: str) -> dict | None:
         with self.lock:
             return self.winners.get(key)

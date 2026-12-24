@@ -261,7 +261,7 @@ def checked_types(value) -> list | None:
 
 
 def measure(pool: RunnerPool, model, types: list | None = None) -> dict:
-    with pool._test_turn(GUESS_TEST, partial(pool.read_runtime_help, model)):
+    with pool._test_turn(GUESS_TEST, partial(pool.prepare_guess_test, model)):
         return _measure(pool, model, types)
 
 

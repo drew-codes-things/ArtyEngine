@@ -879,7 +879,25 @@ class RunnerPool:
         return bool(plan.expert_cache_mb) and not self.extras.is_extra(plan.runtime_name)
 
     def _expert_cache_option(self, plan: LaunchPlan) -> tuple[str, str]:
-        return self.expert_cache.option_of(plan.runtime, library_folders(plan))
+        return self.expert_cache.remembered(plan.runtime)
+
+    def _may_use_expert_cache(self, model: Model, cpu_only: bool) -> bool:
+        if cpu_only or self.backend.runs_everything_on_the_cpu:
+            return False
+        by_hand = EXPERT_CACHE_MB in self.config.settings_for(model.name, self.resolve_name)
+        return by_hand or bool(model.gguf.expert_bytes) and self.tuning.has_winner_with(EXPERT_CACHE_MB)
+
+    def _learn_expert_cache_if_used(self, model: Model, cpu_only: bool = False) -> None:
+        if self._may_use_expert_cache(model, cpu_only):
+            self._learn_expert_cache(model)
+
+    def _learn_expert_cache(self, model: Model) -> None:
+        plan = self._plan_on_its_normal_runtime(model)
+        try:
+            runtime = self._installed_runtime(plan) if plan.uses_named_runtime else plan.runtime
+        except LoadError:
+            return
+        self.expert_cache.option_of(runtime, library_folders(replace(plan, runtime=runtime)))
 
     def _with_tuned(self, plan: LaunchPlan, choice: TunedChoice) -> LaunchPlan:
         plan = replace(plan, tuned=choice)
@@ -983,6 +1001,7 @@ class RunnerPool:
             runner = self._reuse(plan)
             if runner:
                 return runner, 0.0
+            self._learn_expert_cache_if_used(model, cpu_only)
             with self._wanted_lock(model.name):
                 runner = self._reuse(plan)
                 if runner:
@@ -1180,6 +1199,7 @@ class RunnerPool:
         return name == other or (self._allows_beside(name, other) and self._allows_beside(other, name))
 
     def warm_load(self, model: Model) -> str:
+        self._learn_expert_cache_if_used(model)
         if not self.load_lock.acquire(blocking=False):
             return BUSY
         try:
@@ -1225,7 +1245,7 @@ class RunnerPool:
         return loaded_mb + estimate <= self.config.vram_budget_mb and (room is None or room >= estimate)
 
     def time_load_modes(self, model: Model) -> dict:
-        with self._test_turn(LOAD_TEST):
+        with self._test_turn(LOAD_TEST, partial(self._learn_expert_cache_if_used, model)):
             return self._time_load_modes(model)
 
     @contextmanager
@@ -1243,11 +1263,23 @@ class RunnerPool:
         finally:
             self.test_lock.release()
 
-    def read_runtime_help(self, model: Model) -> None:
+    def _plan_on_its_normal_runtime(self, model: Model) -> LaunchPlan:
         name = self.config.settings_for(model.name, self.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
-        plan = LaunchPlan(model=model, ctx=0, speculative=SpeculativeSettings(), runtime=self._configured_runtime(name),
+        return LaunchPlan(model=model, ctx=0, speculative=SpeculativeSettings(), runtime=self._configured_runtime(name),
                           runtime_name=name)
+
+    def read_runtime_help(self, model: Model) -> None:
+        plan = self._plan_on_its_normal_runtime(model)
         self.guesses.learn_lookup(self._installed_runtime(plan) if plan.uses_named_runtime else plan.runtime)
+
+    def prepare_guess_test(self, model: Model) -> None:
+        self.read_runtime_help(model)
+        self._learn_expert_cache_if_used(model)
+
+    def _prepare_tuning(self, model: Model) -> None:
+        if self.config.settings_for(model.name, self.resolve_name).get(GUESS_AHEAD) == GUESSING_ON:
+            self.read_runtime_help(model)
+        self._learn_expert_cache(model)
 
     def _time_load_modes(self, model: Model) -> dict:
         plan = self.plan(model, None)
@@ -1330,8 +1362,7 @@ class RunnerPool:
 
     def tune(self, model: Model, limits: Limits, cpu_only: bool = False, load_options: dict | None = None,
              asker_left: Callable[[], bool] | None = None) -> dict:
-        guesses_by_hand = self.config.settings_for(model.name, self.resolve_name).get(GUESS_AHEAD) == GUESSING_ON
-        with self._test_turn(TUNING, partial(self.read_runtime_help, model) if guesses_by_hand else lambda: None):
+        with self._test_turn(TUNING, partial(self._prepare_tuning, model)):
             return self._tune(model, limits, cpu_only, load_options, asker_left)
 
     def _tune(self, model: Model, limits: Limits, cpu_only: bool, load_options: dict | None,

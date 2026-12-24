@@ -1,9 +1,12 @@
+from contextlib import suppress
+
 import pytest
 
 import test_tuning
 from arty_engine import expertcache, tuning
 from arty_engine.config import Config
-from arty_engine.runner import LoadError
+from arty_engine.guesstest import measure
+from arty_engine.runner import LoadError, LoadTestRefused
 from test_expert_cache_options import HELP, HELP_WITHOUT, OPTION, install, known, says
 from test_tuning import (CARD_THAT_HOLDS_HALF, LAYERS, MIX, MODEL, ONLY_DENSE, OTHER, PINNED, TimedRuntime, load_once,
                          make_pool, tried_values, tuned, value_of, why_skipped)
@@ -102,6 +105,7 @@ def test_memory_held_by_a_model_that_is_answering_is_no_reason_to_refuse(tmp_pat
     busy, _ = pool.acquire(pool.store.get(OTHER), None)
     busy.estimate_mb = 700
     plan = pool.plan(pool.store.get(MODEL), None)
+    pool.expert_cache.option_of(plan.runtime, [])
     assert pool._on_installed_runtime(plan).expert_cache_flag == OPTION
     pool.shutdown()
 
@@ -183,3 +187,42 @@ def test_a_size_set_by_hand_wins_over_the_saved_one(tmp_path, known):
     load_once(pool)
     assert value_of(launcher.commands[0], OPTION) == "64"
     pool.shutdown()
+
+
+@pytest.mark.parametrize("start", [
+    load_once, lambda pool: pool.warm_load(pool.store.get(MODEL)), tuned, lambda pool: pool.time_load_modes(pool.store.get(MODEL)),
+    lambda pool: measure(pool, pool.store.get(MODEL))], ids=["load", "warm load", "tuning", "load test", "guess test"])
+def test_no_load_waits_while_a_runtime_is_asked(tmp_path, known, monkeypatch, start):
+    pool, _ = pool_with(tmp_path, by_hand={CACHE: 64, "cpu_moe": True})
+    pool.guesses.read_help = lambda binary, folders: ""
+    ask, held = expertcache.ask_runtime, []
+    monkeypatch.setattr(expertcache, "ask_runtime",
+                        lambda *arguments: held.append(pool.load_lock._is_owned()) or ask(*arguments))
+    with suppress(LoadTestRefused):
+        start(pool)
+    assert held == [False]
+    pool.shutdown()
+
+
+def test_a_saved_cache_is_used_after_a_restart_and_read_before_the_load(tmp_path, known, big_model, monkeypatch):
+    pool, _ = pool_with(tmp_path, free_mb=CARD_THAT_HOLDS_SOME)
+    save(pool, {**tuning.split_settings(LAYERS), CACHE: 64})
+    again, launcher = pool_with(tmp_path, free_mb=CARD_THAT_HOLDS_SOME)
+    ask, held = expertcache.ask_runtime, []
+    monkeypatch.setattr(expertcache, "ask_runtime",
+                        lambda *arguments: held.append(again.load_lock._is_owned()) or ask(*arguments))
+    load_once(again, OTHER)
+    assert held == []
+    load_once(again)
+    assert held == [False] and value_of(launcher.commands[-1], OPTION) == "64"
+    again.shutdown()
+
+
+def test_a_runtime_that_hangs_is_asked_once_for_many_loads(tmp_path, known, monkeypatch):
+    monkeypatch.setattr(expertcache, "HELP_TIMEOUT_SECONDS", 1)
+    pool, launcher = pool_with(tmp_path, by_hand={CACHE: 64})
+    install(tmp_path / PINNED, f"echo asked >> {tmp_path / 'asked'}\nexec sleep 60")
+    for _ in range(3):
+        with pytest.raises(LoadError, match="no answer within 1 seconds"):
+            load_once(pool)
+    assert len(times_asked(tmp_path)) == 1 and launcher.launched == []
