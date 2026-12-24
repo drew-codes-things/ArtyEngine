@@ -21,6 +21,7 @@ CALLING = ('<think>\nTwo cities.\n</think>\n\nI look both up.\n<tool_call>\n{"na
 SCRIPTS = {"story": STORY, "thought": THOUGHT, "calling": CALLING, "second story": STORY.replace("word", "term")}
 WEATHER = {"type": "function", "function": {"name": "weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}
 NATIVE, COMPATIBLE = "/api/chat", "/v1/chat/completions"
+SOON_SECONDS = 5
 WAYS = [(path, stream) for path in (NATIVE, COMPATIBLE) for stream in (True, False)]
 
 
@@ -479,3 +480,60 @@ def test_a_call_cut_by_the_length_of_the_answer_is_left_out(piece, kept):
     text = PlainText(Form(has_calls=True), Written(content="so"))
     text.feed(piece)
     assert text.finish(is_cut=True) == kept
+
+
+def test_a_waiting_guest_does_not_hold_up_background_work_for_another_model(start):
+    engine, model = start(vram_budget_mb=1600)
+    OneModelAtATime(engine)
+    model.hold("story", 7)
+    call = guest(engine, "story", stream=True)
+    model.written_at("story")
+    asked = time.monotonic()
+    assert Call(engine, "own work", "background", model=OTHER).answer["message"]["content"] == "echo own work"
+    assert time.monotonic() - asked < SOON_SECONDS
+    assert gathered(call, COMPATIBLE, True)["text"] == STORY
+    assert_nothing_is_left(engine)
+
+
+@pytest.mark.parametrize("asked", [{"model": OTHER}, {"model": MAIN, "options": {"num_ctx": 1024}}])
+def test_a_preload_stops_a_guest_that_goes_on_afterwards(start, asked):
+    engine, model = start(vram_budget_mb=1600)
+    OneModelAtATime(engine)
+    model.hold("story", 7)
+    call = guest(engine, "story", stream=True)
+    model.written_at("story")
+    began = time.monotonic()
+    assert http_json(f"{engine.url}/api/generate", asked)["done_reason"] == "load"
+    assert time.monotonic() - began < SOON_SECONDS
+    time.sleep(0.3)
+    assert [runner.name for runner in engine.engine.pool.loaded()] == [asked["model"]] and len(answers(engine)) == 1
+    engine.engine.turns.guests_start_at = 0
+    assert gathered(call, COMPATIBLE, True)["text"] == STORY
+    assert_nothing_is_left(engine)
+
+
+def test_a_preload_of_the_loaded_model_leaves_a_guest_alone(start):
+    engine, model = start()
+    model.hold("story", 7)
+    call = guest(engine, "story")
+    model.written_at("story")
+    http_json(f"{engine.url}/api/generate", {"model": MAIN})
+    assert answers(engine)[0]["state"] == "running" and answers(engine)[0]["stops"] == 0
+    model.released["story"].set()
+    assert gathered(call, COMPATIBLE, False)["text"] == STORY
+
+
+def test_a_guest_loads_no_model_while_the_owner_is_being_answered(start):
+    engine, model = start(vram_budget_mb=1600)
+    OneModelAtATime(engine)
+    model.hold("owner", 0)
+    with_owner = owner(engine)
+    model.written_at("owner")
+    call = guest(engine, "story", model=OTHER)
+    until(lambda: answers(engine), "the guest never came")
+    time.sleep(0.3)
+    assert not engine.engine.pool.is_awaited(MAIN)
+    model.released["owner"].set()
+    with_owner.done()
+    assert gathered(call, COMPATIBLE, False)["text"] == STORY
+    assert_nothing_is_left(engine)

@@ -31,7 +31,7 @@ INTERIM_ANSWER = b"HTTP/1.1 100 Continue\r\n\r\n"
 RESET_WAIT_SECONDS = 0.05
 RESET_POLL_SECONDS = 0.005
 RESUME_QUIET_SECONDS = 1.0
-UNLOAD_QUIET_SECONDS = 10.0
+SWAP_QUIET_SECONDS = 10.0
 LONGEST_CARRIED_WAIT_SECONDS = 3600
 
 
@@ -81,6 +81,7 @@ class Turn:
         self.started = False
         self.thread = 0
         self.needs_load = False
+        self.waits_for_rest = False
         self.waited = False
         self.stoppable = False
         self.stopped = False
@@ -111,6 +112,7 @@ class TurnQueue:
         self.lock = threading.Lock()
         self.waiting: dict[Turn, None] = {}
         self.running: list[Turn] = []
+        self.beside: list[Turn] = []
         self.ahead: Counter[str] = Counter()
         self.arrivals = itertools.count()
         self.pumped_at = 0.0
@@ -166,10 +168,28 @@ class TurnQueue:
 
     def load_needed(self) -> None:
         with self.lock:
-            for turn in self.running:
-                if turn.thread == threading.get_ident():
-                    turn.needs_load = True
+            mine = [turn for turn in [*self.running, *self.beside] if turn.thread == threading.get_ident()]
+            for turn in mine:
+                turn.needs_load = True
+                turn.waits_for_rest = bool(turn.carried) and self._owner_is_at_work()
             self._pump()
+        if any(turn.waits_for_rest for turn in mine):
+            raise Preempted()
+
+    @contextlib.contextmanager
+    def without_a_slot(self):
+        turn = Turn(BACKGROUND)
+        turn.thread, turn.arrived = threading.get_ident(), self.clock()
+        with self.lock:
+            self.beside.append(turn)
+        try:
+            yield
+        finally:
+            with self.lock:
+                self.beside.remove(turn)
+                if turn.needs_load:
+                    self.guests_start_at = max(self.guests_start_at, self.clock() + SWAP_QUIET_SECONDS)
+                self._pump()
 
     def review(self) -> None:
         with self.lock:
@@ -187,14 +207,15 @@ class TurnQueue:
     def queued(self, lane: str) -> bool:
         with self.lock:
             now = self.clock()
-            fresh = [turn for turn in self.running if turn.lane == lane and not turn.started]
+            guests_count = not self._urgent_pending(now, GUEST_RANK)
+            fresh = [turn for turn in self.running if turn.lane == lane and not turn.started and (guests_count or not turn.carried)]
             if fresh:
                 return any(now - turn.granted_at < HANDOVER_SECONDS for turn in fresh)
             if self._held_for_a_swap(lane):
                 return False
             urgent = self._urgent_pending(now)
             return any(turn.lane == lane and not (urgent and self._rank(turn, now) >= BACKGROUND_RANK)
-                       for turn in self.waiting)
+                       and (guests_count or not turn.carried) for turn in self.waiting)
 
     def status(self) -> dict:
         with self.lock:
@@ -207,7 +228,7 @@ class TurnQueue:
 
     def stop_guests(self, lane: str) -> None:
         with self.lock:
-            self.guests_start_at = self.clock() + UNLOAD_QUIET_SECONDS
+            self.guests_start_at = self.clock() + SWAP_QUIET_SECONDS
             stop_newest([turn for turn in self.running if turn.lane == lane], guests=True, most=len(self.running))
 
     def carried_answers(self) -> list[dict]:
@@ -220,11 +241,14 @@ class TurnQueue:
         return max(0, KINDS.index(turn.kind) - int((now - turn.arrived) // self.promote_after))
 
     def _urgent_pending(self, now: float, below: int = BACKGROUND_RANK) -> bool:
-        pending = [*self.waiting] + [turn for turn in self.running if not turn.started]
+        pending = [*self.waiting] + [turn for turn in self.running if not turn.started] + [turn for turn in self.beside if turn.needs_load]
         return any(self._rank(turn, now) < below for turn in pending)
 
+    def _owner_is_at_work(self) -> bool:
+        return any(not turn.carried for turn in [*self.waiting, *self.running]) or any(turn.needs_load for turn in self.beside)
+
     def _held_up(self, now: float, below: int) -> bool:
-        held_up = [*self.waiting] + [turn for turn in self.running if turn.needs_load and not turn.started]
+        held_up = [*self.waiting] + [turn for turn in [*self.running, *self.beside] if turn.needs_load and not turn.started]
         return any(self._rank(turn, now) < below for turn in held_up)
 
     def _held_for_a_swap(self, lane: str) -> bool:
@@ -248,6 +272,8 @@ class TurnQueue:
             by_rank[BACKGROUND_RANK].clear()
         if now < self.guests_start_at or self._urgent_pending(now, GUEST_RANK):
             by_rank[GUEST_RANK].clear()
+        elif self._owner_is_at_work():
+            by_rank[GUEST_RANK] = [turn for turn in by_rank[GUEST_RANK] if not turn.waits_for_rest]
         return [(rank, turn) for rank, turns in enumerate(by_rank) for turn in turns]
 
     def _grant_free_slots(self) -> tuple[float, Counter, dict[str, int]]:
@@ -271,7 +297,7 @@ class TurnQueue:
         turn.stoppable = turn.may_stop and (rank == GUEST_RANK or self.stop_background and rank == BACKGROUND_RANK)
         if turn.carried:
             turn.carried.waited += now - turn.arrived
-        turn.granted_at = now
+        turn.granted_at, turn.waits_for_rest = now, False
         del self.waiting[turn]
         self.running.append(turn)
         turn.granted.set()

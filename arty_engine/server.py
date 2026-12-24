@@ -450,7 +450,8 @@ class Engine:
     @contextmanager
     def turn_held(self, turn: Turn | None, name: str):
         if turn is None:
-            yield
+            with self.turns.without_a_slot():
+                yield
             return
         try:
             self.turns.enter(turn, name)
