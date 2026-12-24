@@ -15,6 +15,7 @@ CONTROLLER_REFUSED=4
 NOT_CONFIGURED=5
 STOPPED_BEFORE_THE_START=143
 LEFTOVER_SECONDS=60
+GROUP_TRIES=500
 if [ -z "$CONTROLLER" ]; then
   echo "no trainer controller set: put ARTY_CONTROLLER_URL in $SITE (none when there is no controller), or set SLICE_CONTROLLER" >&2
   exit $NOT_CONFIGURED
@@ -114,6 +115,13 @@ fi
 command_runs() {
   [ -n "$1" ] && kill -0 -- "-$1" 2>/dev/null
 }
+wait_for_the_group() {
+  local left=$GROUP_TRIES
+  while [ $left -gt 0 ] && kill -0 "$1" 2>/dev/null && ! command_runs "$1"; do
+    sleep 0.01
+    left=$((left - 1))
+  done
+}
 wait_for_the_command() {
   local left=$LEFTOVER_SECONDS
   while [ $left -gt 0 ]; do
@@ -124,7 +132,7 @@ wait_for_the_command() {
 }
 guard() {
   set +m
-  trap '' INT TERM HUP PIPE
+  trap '' INT TERM HUP PIPE TTIN TTOU
   exec {slice_lives}>&- {command_lives}>&-
   in_turn name_owner $BASHPID
   holds_lock || exit 1
@@ -135,6 +143,7 @@ guard() {
       ended) ended=yes ;;
     esac
   done
+  [ -z "$started" ] || [ -n "$ended" ] || wait_for_the_group "$started"
   if [ -z "$ended" ] && command_runs "$started"; then
     echo "slice.sh was killed; its command is asked to stop"
     kill -TERM -- "-$started"
@@ -147,7 +156,7 @@ guard() {
 note_signal() {
   asked=$1
   interrupted=yes
-  if command_runs "$command"; then kill -s "$1" -- "-$command"; fi
+  if command_runs "$command" && kill -s "$1" -- "-$command"; then asked=""; fi
 }
 wait_through_signals() {
   local found
@@ -172,11 +181,11 @@ sleep 3
 cd $WORK_DIR
 ended_with=$STOPPED_BEFORE_THE_START
 if [ -z "$asked" ]; then
-  set -m
-  SLICE_COMMAND_FD=$command_lives "$@" {slice_lives}>&- {slice_news}<&- {command_news}<&- &
+  [ ! -t 0 ] || exec < /dev/null
+  SLICE_COMMAND_FD=$command_lives env --default-signal=INT,QUIT setsid -- "$@" <&0 {slice_lives}>&- {slice_news}<&- {command_news}<&- &
   command=$!
-  set +m
   echo "started $command" >&$slice_lives
+  wait_for_the_group $command
   [ -z "$asked" ] || note_signal "$asked"
   in_turn name_owner $command
   exec {command_lives}>&-

@@ -1,8 +1,10 @@
 import json
 import os
+import pty
 import signal
 import subprocess
 import sys
+import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -337,6 +339,67 @@ def test_the_exit_code_and_the_input_of_the_command_are_passed_on(slice_world):
     finished = subprocess.run(["bash", str(SLICE_SCRIPT), "sh", "-c", "read word; echo got $word; exit 7"], env=environment, input="this\n",
                               capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_SECONDS)
     assert finished.returncode == 7 and "got this" in finished.stdout and "released at" in finished.stdout
+
+
+ASKS_ITS_INPUT = "import sys; print('read', repr(sys.stdin.readline()))"
+ASKS_THE_TERMINAL = """import os
+try:
+    os.read(os.open("/dev/tty", os.O_RDWR), 10)
+except OSError:
+    print("no terminal")
+"""
+SLEEPS = """import os, time, urllib.request
+urllib.request.urlopen(os.environ["SLICE_CONTROLLER"] + "/step-started", data=b"{}").close()
+time.sleep(60)
+"""
+
+
+@pytest.fixture
+def slice_on_a_terminal(slice_world):
+    recorder, environment, folder = slice_world
+    (folder / "site.env").write_text("ARTY_MAIN_MODEL=big-main:35b\n")
+    started = []
+
+    def start(code):
+        terminal, inside = pty.openpty()
+        started.append((subprocess.Popen(["setsid", "-c", "bash", "-c", 'stty tostop; exec bash "$@"', "slice", str(SLICE_SCRIPT), sys.executable,
+                                          "-c", code], env=environment, stdin=inside, stdout=inside, stderr=inside), terminal))
+        os.close(inside)
+        said = []
+
+        def listen():
+            try:
+                while piece := os.read(terminal, 1000):
+                    said.append(piece.decode(errors="replace"))
+            except OSError:
+                return
+        threading.Thread(target=listen, daemon=True).start()
+        return terminal, said
+    yield recorder, folder, start
+    for process, terminal in started:
+        process.kill()
+        process.wait()
+        os.close(terminal)
+
+
+@pytest.mark.parametrize("code, answer", [(ASKS_ITS_INPUT, "read ''"), (ASKS_THE_TERMINAL, "no terminal")])
+def test_a_command_that_reads_the_terminal_does_not_keep_the_live_model_away(slice_on_a_terminal, code, answer):
+    recorder, folder, start = slice_on_a_terminal
+    said = start(code)[1]
+    wait_until_happened(recorder, "/done")
+    wait_until_unlocked(folder)
+    assert happened(recorder) == ["/busy", "live model loaded", "/done"] and answer in "".join(said)
+
+
+@pytest.mark.parametrize("code, told", [(STEP, ["/asked-to-stop", "/step-ended"]), (SLEEPS, [])])
+def test_ctrl_c_on_a_terminal_ends_the_command_and_loads_the_live_model(slice_on_a_terminal, code, told):
+    recorder, folder, start = slice_on_a_terminal
+    terminal, _ = start(code)
+    wait_until_happened(recorder, "/step-started")
+    os.write(terminal, termios.tcgetattr(terminal)[6][termios.VINTR])
+    wait_until_happened(recorder, "/done")
+    wait_until_unlocked(folder)
+    assert happened(recorder) == ["/busy", "/step-started", *told, "live model loaded", "/done"]
 
 
 def test_a_killed_slice_whose_output_nobody_reads_still_loads_the_live_model(started_slice):

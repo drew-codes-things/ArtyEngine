@@ -5,6 +5,8 @@ controller for the card, unloads the engine's models, runs one bench and puts Ar
 --show-settings` prints what it would use. A guard process loads the main model back, once and only after the bench has ended: a
 TERM, HUP or Ctrl-C to `slice.sh` is passed on to the bench and waited for, and when `slice.sh` itself is killed (`kill -9`) the
 guard asks the bench to stop, waits, and does the rest. What the bench leaves running holds it up for a minute at most.
+The bench gets no terminal: started from one, its input is empty and `/dev/tty` cannot be opened, because a bench that waits for a
+key would keep the main model away. Input from a pipe or a file is passed on.
 
 The lock names the processes that hold it, each with its start time: `slice.sh`, the guard and the bench. When all of them are gone,
 after `kill -9` or a restart, the next `slice.sh` takes it over. Otherwise it ends with code 3 and says who holds the lock. A lock
