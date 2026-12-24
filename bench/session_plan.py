@@ -27,9 +27,12 @@ from session_report import CONTEXT, EXPERTS, GUESS, PAIR, PROMPT, SIZES, TUNE
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 BENCH = Path(__file__).resolve().parent / "bench.py"
-KEPT_FROM_LIVE = ("runner_binary", "library_path", "gpu_backend", "runtimes", "named_runtimes", "vulkan_for_old_cards", "vram_budget_mb",
-                  "load_overhead_mb", "fit_target_mb", "kv_cache_type", "flash_attn", "batch", "ubatch", "parallel", "cache_ram_mb",
-                  "compact_tool_json", "load_timeout_seconds")
+KEPT_FROM_LIVE = ("runner_binary", "library_path", "gpu_backend", "runtimes", "named_runtimes", "vulkan_for_old_cards", "kv_cache_type",
+                  "flash_attn", "batch", "ubatch", "compact_tool_json")
+KEEP_FREE = "pull_keep_free_mb"
+PROTECTS_THE_MACHINE = (KEEP_FREE, "vram_budget_mb", "load_overhead_mb", "fit_target_mb", "cache_ram_mb", "parallel", "queue_limit",
+                        "load_timeout_seconds", "pull_rate_bytes", "prompt_disk_mb")
+LEAST_DISK_FREE_MB = 15360
 DECIDED_BY_THE_SESSION = frozenset({*RPC_CHECKS, "ctx", GUESS_AHEAD, EXPERT_CACHE_MB, PROMPT_ON_DISK, LOADS_WITH, IDLE_SETTING})
 OWN_STORE = "models"
 CANNOT_READ = (ModelNotFound, GgufError, OSError, ValueError, RecursionError)
@@ -79,6 +82,7 @@ class Plan:
         self.arguments = arguments
         self.live_file = json.loads(Path(arguments.live_config).read_text())
         self.live: Config = load_config(arguments.live_config)
+        self.keep_free_mb = max(self.live.pull_keep_free_mb, LEAST_DISK_FREE_MB)
         self.backend = resolve_backend(self.live)
         self.store = ModelStore(self.live.roots)
         self.expert_options = ExpertCacheOptions(self.backend.name)
@@ -108,9 +112,9 @@ class Plan:
 
     def _config(self, model: Model, settings: dict, changed: dict) -> dict:
         of_model = {key: value for key, value in self.live.settings_for(model.name).items() if key not in DECIDED_BY_THE_SESSION}
-        kept = {name: self.live_file[name] for name in KEPT_FROM_LIVE if name in self.live_file}
+        kept = {name: self.live_file[name] for name in (*KEPT_FROM_LIVE, *PROTECTS_THE_MACHINE) if name in self.live_file}
         chosen = {**of_model, "ctx": self.arguments.num_ctx, GUESS_AHEAD: "off", LOADS_WITH: [], **settings}
-        return {**kept, "model_roots": [str(root) for root in self.live.roots], "default_ctx": self.arguments.num_ctx,
+        return {**kept, KEEP_FREE: self.keep_free_mb, "model_roots": [str(root) for root in self.live.roots], "default_ctx": self.arguments.num_ctx,
                 "extra_args": {model.name: self.live.extra_args_for(model.name)},
                 "model_settings": {model.name: {key: value for key, value in chosen.items() if value is not None}}, **changed}
 

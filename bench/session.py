@@ -25,6 +25,7 @@ from session_report import CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, PAIR, P
 
 LIVE_CONFIG = "/srv/ai/arty-engine/engine.json"
 FIXTURES = REPOSITORY / "tests" / "fixtures"
+SYSTEM_DISK = Path("/")
 FREE_SHARE = 0.85
 POLL_SECONDS = 0.2
 CHECK_SECONDS = 5
@@ -292,7 +293,8 @@ def print_plan(steps: list[Step], records: dict, limits: Limits) -> None:
         print(f"{number:>3}. {step.id}: about {max(step.seconds / 60, 1):.0f} min")
     print(f"together about {total / 60:.0f} min, so until about {datetime.now() + timedelta(seconds=total):%H:%M}. "
           "These are guesses from the file sizes and assumed speeds, nothing was measured.")
-    print(f"before each step: at least {limits.least_free_mb} MiB free, at most {limits.hottest_c} C, nobody on {limits.live_url}"
+    print(f"before each step: at least {limits.least_free_mb} MiB free, at most {limits.hottest_c} C, "
+          f"{limits.keep_disk_free_mb} MiB free on the disks, nobody on {limits.live_url}"
           + (f", before {limits.until:%H:%M}" if limits.until else ""))
 
 
@@ -340,8 +342,8 @@ def main() -> int:
         print(f"not started: the card of the backend {plan.backend.name} cannot be read", file=sys.stderr)
         return NOT_STARTED
     least_free = int(card.total_mb * FREE_SHARE) if arguments.least_free_mb is None else arguments.least_free_mb
-    limits = Limits(plan.backend.memory_backend, live_url, arguments.hottest, least_free, arguments.until)
     folder = Path(arguments.folder)
+    limits = Limits(plan.backend.memory_backend, live_url, arguments.hottest, least_free, arguments.until, (folder, SYSTEM_DISK), plan.keep_free_mb)
     if arguments.dry_run:
         print_plan(steps, records, limits)
         return ALL_DONE

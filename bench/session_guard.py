@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -106,6 +107,17 @@ def use_of_live_service(url: str) -> str:
     return f"the live service has {', '.join(loaded)} loaded" if loaded else ""
 
 
+def disk_problem(places: tuple, keep_free_mb: int) -> str:
+    for place in places:
+        try:
+            free_mb = shutil.disk_usage(place).free // gpu.MIB
+        except OSError as error:
+            return f"the disk of {place} cannot be read ({error})"
+        if free_mb < keep_free_mb:
+            return f"the disk of {place} has {free_mb} MiB free and {keep_free_mb} MiB stay free"
+    return ""
+
+
 @dataclass(frozen=True)
 class Limits:
     backend: str
@@ -113,11 +125,13 @@ class Limits:
     hottest_c: int
     least_free_mb: int
     until: datetime | None = None
+    disks: tuple = ()
+    keep_disk_free_mb: int = 0
 
     def reason_to_end(self) -> str:
         if self.until and datetime.now() >= self.until:
             return f"it is {self.until:%H:%M}, the time set with --until"
-        return self._card_problem(read_card(self.backend)) or use_of_live_service(self.live_url)
+        return self._card_problem(read_card(self.backend)) or disk_problem(self.disks, self.keep_disk_free_mb) or use_of_live_service(self.live_url)
 
     def reason_not_to_start(self) -> str:
         why = self.reason_to_end()

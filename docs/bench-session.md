@@ -51,7 +51,8 @@ does not fit. Without `--pairs big:35b=small:1b` the smallest installed model of
 one's size, is taken. Guessing with many types is split into one step per type when it would take over an hour.
 A step that takes longer than `--most-step-seconds` (7200) is ended and counts as failed.
 
-- The models run with the live service's runtime, cache type, batch sizes and layer settings. Guessing ahead is off except in
+- The models run with the live service's runtime, cache type, batch sizes and layer settings, and with every live limit on card
+  memory, RAM, disk, slots, queue and load time. Guessing ahead is off except in
   `guess` and `pair`.
 - The sizes of the expert cache run with all expert layers in RAM, unless the live settings place the layers by hand. `off`
   runs as the model does now.
@@ -68,6 +69,7 @@ It also stops by itself:
 |---|---|
 | The card is warmer than `--hottest` (80 C), or its temperature cannot be read | Before each step and every 5 seconds or so |
 | The live service answers a request, has a model loaded, or cannot be asked | Before each step and every 5 seconds or so |
+| The folder's disk or the system's has less free than the live `pull_keep_free_mb`, or less than 15360 MiB when that is smaller | Before each step and every 5 seconds or so |
 | It is the time of `--until` | Before each step and every 5 seconds or so |
 | Less than `--least-free-mb` (85% of the card) is free | Before each step |
 

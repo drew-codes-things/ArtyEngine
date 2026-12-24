@@ -1,3 +1,4 @@
+import dataclasses
 import hashlib
 import json
 import os
@@ -12,6 +13,7 @@ import pytest
 
 import stand_in_card
 from engine_harness import RunningEngine, http_json
+from arty_engine.config import Config
 from arty_engine.gpu import MIB
 from bench import session
 from fake_store import QWEN3, add_model
@@ -45,6 +47,18 @@ CHAT_CASES = [Case("is it fine?", "fine"), Case("say no", "no")]
 """
 
 pytestmark = pytest.mark.time_limit(300)
+
+
+DISK_THAT_FILLS_UP = """import collections, os, pathlib, shutil
+real = shutil.disk_usage
+def disk_usage(path):
+    told = pathlib.Path(os.environ["STAND_IN_CARD"], "disk.txt")
+    place, free_mb = told.read_text().split() if told.exists() else ("", 0)
+    if str(path) != place:
+        return real(path)
+    return collections.namedtuple("usage", "total used free")(10**15, 0, int(free_mb) * 1024 * 1024)
+shutil.disk_usage = disk_usage
+"""
 
 
 def script(path: Path, *arguments: str) -> None:
@@ -90,6 +104,23 @@ class Bench:
 
     def runtime(self, **behaviour) -> None:
         self._write(stand_in_card.RUNTIME, behaviour)
+
+    def disk(self, place: Path, free_mb: int) -> None:
+        self.at_start_of_python(DISK_THAT_FILLS_UP)
+        told = self.card_folder / "disk.partial"
+        told.write_text(f"{place} {free_mb}")
+        told.replace(self.card_folder / "disk.txt")
+
+    def at_start_of_python(self, code: str) -> None:
+        folder = self.tmp_path / "at-start"
+        folder.mkdir(exist_ok=True)
+        (folder / "sitecustomize.py").write_text(code)
+        self.python_path = f"{folder}:{REPOSITORY}"
+
+    def plan(self, *options: str, models: str = SMALL):
+        return session.Plan(session.parser().parse_args([
+            "--models", models, "--folder", str(self.folder), "--live-config", str(self.live_config),
+            "--system-prompt", str(self.tmp_path / "prompt.md"), *options]))
 
     def _write(self, name: str, value: dict) -> None:
         partial = self.card_folder / f"{name}.partial"
@@ -238,10 +269,7 @@ def test_the_expert_cache_is_compared_off_against_the_sizes(bench):
 def test_the_saved_prompt_step_times_reading_memory_and_disk(bench):
     (bench.tmp_path / "prompt.md").write_text(SETUP)
     bench.runtime(keeps_slots=True)
-    hurried = bench.tmp_path / "hurried"
-    hurried.mkdir()
-    (hurried / "sitecustomize.py").write_text("from arty_engine import promptdisk\npromptdisk.QUIET_SECONDS = 0.5\npromptdisk.TICK_SECONDS = 0.5\n")
-    bench.python_path = f"{hurried}:{REPOSITORY}"
+    bench.at_start_of_python("from arty_engine import promptdisk\npromptdisk.QUIET_SECONDS = 0.5\npromptdisk.TICK_SECONDS = 0.5\n")
     code, said = bench.run("--steps", "prompt")
     found = bench.records()[f"prompt:{SMALL}"]
     assert code == 0 and found["status"] == "done", said
@@ -343,6 +371,57 @@ def test_card_memory_that_stays_taken_ends_the_session_loudly(bench):
     code, said = bench.finish(process)
     assert code == 4 and "LOOK AT THE CARD" in said and "4000 MiB of the card are in use, 300 MiB were before the step" in said
     assert f"sizes:{BIG}" not in bench.records() and bench.records()[f"sizes:{SMALL}"]["card"]["released"] is False
+    assert bench.is_as_it_was()
+
+
+PROTECTIVE = {"pull_keep_free_mb": 20000, "vram_budget_mb": 9000, "load_overhead_mb": 900, "fit_target_mb": 300, "cache_ram_mb": 512,
+              "parallel": 2, "queue_limit": 9, "load_timeout_seconds": 77, "pull_rate_bytes": 1000, "prompt_disk_mb": 99}
+ABOUT_SPEED = {"runner_binary", "library_path", "gpu_backend", "runtimes", "named_runtimes", "vulkan_for_old_cards", "kv_cache_type",
+               "flash_attn", "batch", "ubatch", "compact_tool_json"}
+SET_BY_THE_SESSION = {"listen", "store", "model_roots", "state_dir", "default_ctx", "auto_ctx", "extra_args", "model_settings", "speculative"}
+OF_NO_USE_TO_THE_SESSION = {
+    "background_wait_seconds", "stop_background_for_urgent", "voice_callers", "owner_key_file", "default_keep_alive", "trainer_url",
+    "internal_models", "thinking_leakers", "allowed_hosts", "allowed_origins", "remote_models", "rpc_workers", "runtime_url",
+    "model_aliases", "short_names_file", "bench_report", "restricted_words", "main_model", "capability_records", "drain_seconds",
+    "api_keys", "extra_runtimes", "extra_runtime_paths"}
+
+
+def test_every_live_setting_that_protects_the_machine_is_taken_over(bench):
+    bench.settings(**PROTECTIVE)
+    steps = bench.plan("--steps", "context,sizes").steps()
+    assert len(steps) == 2 and all({name: step.config[name] for name in PROTECTIVE} == PROTECTIVE for step in steps)
+    plan = sys.modules["session_plan"]
+    assert set(plan.PROTECTS_THE_MACHINE) == set(PROTECTIVE) and set(plan.KEPT_FROM_LIVE) == ABOUT_SPEED
+
+
+def test_a_new_setting_has_to_be_sorted_into_taken_over_or_not():
+    sorted_in = [*PROTECTIVE, *ABOUT_SPEED, *SET_BY_THE_SESSION, *OF_NO_USE_TO_THE_SESSION]
+    assert sorted(sorted_in) == sorted(item.name for item in dataclasses.fields(Config))
+
+
+@pytest.mark.parametrize("live, kept", [(None, 15360), (2048, 15360), (20000, 20000)])
+def test_the_larger_of_the_live_value_and_15_gib_stays_free(bench, live, kept):
+    bench.settings(**({} if live is None else {"pull_keep_free_mb": live}))
+    assert bench.plan("--steps", "sizes").steps()[0].config["pull_keep_free_mb"] == kept
+
+
+@pytest.mark.parametrize("place", ["folder", "system"])
+def test_no_step_starts_on_a_disk_that_is_too_full(bench, place):
+    full = bench.folder if place == "folder" else Path("/")
+    bench.disk(full, 15359)
+    code, said = bench.run("--steps", "sizes")
+    assert code == 3 and f"the disk of {full} has 15359 MiB free and 15360 MiB stay free" in said, said
+    assert bench.launches() == [] and bench.is_as_it_was()
+
+
+def test_a_step_ends_when_the_disk_fills_up(bench):
+    bench.runtime(waits=100)
+    bench.disk(Path("/"), 15360)
+    process = bench.start("--steps", "sizes")
+    bench.wait_for_launch()
+    bench.disk(Path("/"), 15359)
+    code, said = bench.finish(process)
+    assert code == 3 and "15359 MiB free" in said and "(during a step)" in said, said
     assert bench.is_as_it_was()
 
 
