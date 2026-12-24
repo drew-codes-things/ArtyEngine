@@ -237,6 +237,7 @@ def test_a_split_inside_each_layer_is_suggested_in_one_line_with_settings_that_l
     assert cli.run(["gpu-layout", "--engine", running.url]) == 0
     line, = [line for line in capsys.readouterr().out.splitlines() if line.startswith("  qwen3:14b")]
     assert "split over" in line and "inside each layer because the cards are alike" in line
+    assert "not tried on two real cards" in line
     Config(model_settings={"qwen3:14b": settings})
     pool.config.model_settings, pool.config.auto_ctx = {"qwen3:14b": settings}, False
     assert suggestion(running)["model_settings"]["qwen3:14b"] == settings

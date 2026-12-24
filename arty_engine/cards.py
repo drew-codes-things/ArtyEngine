@@ -138,4 +138,5 @@ def suggested_split_mode(cards: list[Card], links: dict[str, CardLink], context:
         return BY_LAYER, f"a context above {LONGEST_USUAL_CONTEXT} is for very long prompts"
     if refusal:
         return BY_LAYER, refusal
-    return BY_TENSOR, f"the cards are alike and their links are fast ({described}), so replies are quicker"
+    return BY_TENSOR, (f"the cards are alike and their links are fast ({described}), so replies should be quicker "
+                       "(not tried on two real cards)")
