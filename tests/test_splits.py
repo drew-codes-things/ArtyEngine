@@ -116,6 +116,33 @@ def test_a_failed_start_without_a_clear_refusal_falls_back_but_is_not_remembered
     pool.shutdown()
 
 
+def test_a_refusal_in_the_log_of_an_earlier_start_is_not_read_again(tmp_path):
+    pool, _ = split_pool(tmp_path, SplitRuntime(says=b"stopped\n"), **BY_TENSOR)
+    earlier = pool._log_path("mix:latest")
+    earlier.parent.mkdir(parents=True)
+    earlier.write_bytes(MADE_UP_REFUSAL)
+    assert "did not start with split_mode tensor" in load_once(pool).plan.split_note
+    assert earlier.read_bytes().startswith(MADE_UP_REFUSAL) and not (tmp_path / REFUSED_FILE).exists()
+    pool.shutdown()
+
+
+def test_a_refusal_is_not_remembered_for_an_embedding_model(tmp_path):
+    pool, launcher = split_pool(tmp_path, SplitRuntime(refused=(None, "q8_0")),
+                                model_settings={"nomic-embed-text": {"split_mode": "tensor"}})
+    assert "did not start with split_mode tensor" in load_once(pool, "nomic-embed-text").plan.split_note
+    assert [last_split(command) for command in launcher.commands] == ["tensor", "layer"]
+    assert not (tmp_path / REFUSED_FILE).exists()
+    pool.shutdown()
+
+
+def test_a_load_on_the_processor_has_no_split_to_fall_back_from(tmp_path):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), extra_args={"mix": ["-sm", "tensor"]})
+    with pytest.raises(LoadError, match="exited with 1"):
+        load_once(pool, cpu_only=True)
+    assert len(launcher.launched) == 1 and not (tmp_path / REFUSED_FILE).exists()
+    pool.shutdown()
+
+
 @pytest.mark.parametrize("settings, starts", [(BY_TENSOR, ["tensor", "layer"]), ({}, [None]),
                                               ({"model_settings": {"mix": {"split_mode": "layer"}}}, ["layer"])])
 def test_a_model_that_never_starts_still_fails(tmp_path, settings, starts):
