@@ -1623,17 +1623,18 @@ def serve(config: Config, settings_file: str = "") -> None:
         raise SystemExit(refuse_settings(error)) from error
     log.addHandler(engine.recent_log)
     engine.pool.prompts.settings_file = settings_file
-    engine.pool.start_reaper()
-    engine.warm.start()
-    engine.remotes.start_checks()
-    try:
-        server = EngineServer(address, make_handler(engine))
-    except SETTINGS_ERRORS as error:
-        raise SystemExit(f"cannot listen on {config.listen}: {reason_of(error)}") from error
-    server.daemon_threads = True
     signals = engine.pool.stop_signals
+    server = None
     try:
         signals.listen()
+        engine.pool.start_reaper()
+        engine.warm.start()
+        engine.remotes.start_checks()
+        try:
+            server = EngineServer(address, make_handler(engine))
+        except SETTINGS_ERRORS as error:
+            raise SystemExit(f"cannot listen on {config.listen}: {reason_of(error)}") from error
+        server.daemon_threads = True
         warn_when_no_models(engine.store, config)
         log_backend(backend, engine.pool.memory())
         choice = cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary)
@@ -1647,10 +1648,10 @@ def serve(config: Config, settings_file: str = "") -> None:
         stop(engine, server)
 
 
-def stop(engine: Engine, server: ThreadingHTTPServer) -> None:
+def stop(engine: Engine, server: ThreadingHTTPServer | None) -> None:
     seconds = engine.config.drain_seconds
     try:
-        if seconds:
+        if seconds and server:
             server.server_close()
             engine.pool.drain(seconds)
     finally:

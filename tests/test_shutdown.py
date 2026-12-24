@@ -195,6 +195,49 @@ def test_a_second_signal_ends_a_runtime_that_is_slow_to_stop(tmp_path, stopping_
     assert not left and engine.process.returncode == 0 and took < runner.STOP_GRACE_SECONDS / 2, engine.log.read_text()
 
 
+STARTS_LISTENING_LATE = """import sys, time
+from arty_engine import cli, server
+server.EngineServer.__init__ = lambda *_: time.sleep(120)
+sys.argv[0] = "arty-engine"
+cli.entry()
+"""
+WRITES_ITS_NUMBER = STAND_IN.replace("import sys\n", """import os
+import sys
+if sys.argv[1:] != ["--version"]:
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "started"), "w") as started:
+        started.write(str(os.getpid()))
+""", 1)
+
+
+@pytest.mark.parametrize("stopping_signal, drain_seconds", [(signal.SIGTERM, 0), (signal.SIGINT, 0), (signal.SIGTERM, 5)])
+def test_a_signal_before_the_engine_listens_ends_the_runtime_of_the_main_model(tmp_path, stopping_signal, drain_seconds):
+    engine = StandaloneEngine(tmp_path)
+    engine.runtime_folder.mkdir()
+    server, started = engine.runtime_folder / "server", engine.runtime_folder / "started"
+    server.write_text(WRITES_ITS_NUMBER)
+    server.chmod(0o755)
+    engine.start()
+    try:
+        engine.add_models()
+    finally:
+        engine.stop()
+    engine.write_settings(main_model="chatty", drain_seconds=drain_seconds)
+    with open(engine.log, "w") as log:
+        late = subprocess.Popen([sys.executable, "-c", STARTS_LISTENING_LATE, "--config", str(engine.settings_file)], cwd=REPO,
+                                env=engine.environment, stdout=log, stderr=subprocess.STDOUT)
+    try:
+        wait_until(lambda: started.exists() and started.read_text())
+        late.send_signal(stopping_signal)
+        late.wait(START_TIMEOUT_SECONDS)
+        left = is_running(int(started.read_text()))
+    finally:
+        late.kill()
+        late.wait()
+        if started.exists() and is_running(int(started.read_text())):
+            os.kill(int(started.read_text()), signal.SIGKILL)
+    assert not left and late.returncode == 0, engine.log.read_text()
+
+
 class SlowToStop:
     def __init__(self, arguments, **_):
         self.pid, self.returncode, self.asked = 1, None, threading.Event()
