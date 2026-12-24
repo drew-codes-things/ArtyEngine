@@ -67,6 +67,8 @@ Results of real runs are in [tested-on.md](tested-on.md).
 [`prompt_on_disk`](configuration.md#the-fixed-prompt-on-disk). The restore happens in the load, so `restore_seconds` comes on top
 of the first word from disk. `problem` says why there is nothing to compare.
 
+All measurements that need the card can run in one planned session: [bench-session.md](bench-session.md).
+
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It
 stops without benching when that port already answers before the start, when the unit is not running, or when the
