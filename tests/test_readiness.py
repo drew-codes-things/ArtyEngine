@@ -82,6 +82,31 @@ def test_the_check_names_the_system_package_of_a_library_the_runtime_misses(engi
     assert line.startswith("missing") and "sudo apt install libgomp1" in line and "--replace" not in line
 
 
+GLIBC_MISSES = "server: error while loading shared libraries: {library}: cannot open shared object file: No such file or directory"
+MUSL_MISSES = "Error loading shared library {library}: No such file or directory (needed by server)"
+
+
+@pytest.mark.parametrize("said", [f"/{'long/' * 60}{GLIBC_MISSES}", MUSL_MISSES,
+                                  f"{MUSL_MISSES}\nError relocating server: GOMP_parallel: symbol not found"],
+                         ids=["behind a long path", "musl", "musl with more lines"])
+@pytest.mark.parametrize(("library", "commands"), [
+    ("libgomp.so.1", "on Debian and Ubuntu with sudo apt install libgomp1, on Fedora with sudo dnf install libgomp, "
+                     "on Arch with sudo pacman -S gcc-libs, on Alpine with apk add libgomp"),
+    ("libvulkan.so.1", "on Debian and Ubuntu with sudo apt install libvulkan1, on Fedora with sudo dnf install vulkan-loader, "
+                       "on Arch with sudo pacman -S vulkan-icd-loader, on Alpine with apk add vulkan-loader")])
+def test_the_check_names_the_package_of_a_missing_library_for_each_system(engine, said, library, commands):
+    put_a_server(engine, f"#!/bin/sh\ncat <<'EOF'\n{said.format(library=library)}\nEOF\nexit 127\n")
+    line = lines_of(engine.check())["runtime"]
+    assert line.endswith(f"; install {library} on this system, {commands}")
+
+
+@pytest.mark.parametrize("said", [GLIBC_MISSES, MUSL_MISSES], ids=["glibc", "musl"])
+def test_the_check_names_a_library_without_a_known_package_and_shows_a_short_answer(engine, said):
+    put_a_server(engine, f"#!/bin/sh\ncat <<'EOF'\n/{'long/' * 60}{said.format(library='libother.so.2')}\nEOF\nexit 127\n")
+    line = lines_of(engine.check())["runtime"]
+    assert "add the folder of libother.so.2 to library_path" in line and "long/" * 40 not in line
+
+
 def test_the_check_gives_the_runtime_the_question_alone_and_the_folders_of_a_launch(engine):
     put_a_server(engine, '#!/bin/sh\necho "version 7 asked with $* in $LD_LIBRARY_PATH"\n')
     engine.write_settings(library_path=["/one", "/two"])
