@@ -38,3 +38,9 @@ def test_the_first_question_waits_for_the_service_to_listen(page):
 def test_the_page_for_any_program_says_how_to_stop_and_remove_the_engine():
     page = (REPO / "docs" / "any-program.md").read_text()
     assert "Ctrl+C" in page and "rm -r ~/arty-engine\n" in page
+
+
+def test_the_amd_check_page_names_the_models_before_it_starts_the_check():
+    block = next(block for block in SHELL_BLOCK.findall((REPO / "docs" / "amd-check.md").read_text()) if "--dry-run" in block)
+    before_the_check = block.split("tools/amd-check.sh")[0]
+    assert all(f"export AMD_CHECK_{kind}_MODEL=hf.co/" in before_the_check for kind in ("CHAT", "EMBED", "VISION"))

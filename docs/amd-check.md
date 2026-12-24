@@ -71,6 +71,9 @@ The check itself never uses sudo.
 ```bash
 git clone <your copy of the ArtyEngine repository> arty-engine
 cd arty-engine
+export AMD_CHECK_CHAT_MODEL=hf.co/Qwen/Qwen3-0.6B-GGUF:Q8_0
+export AMD_CHECK_EMBED_MODEL=hf.co/nomic-ai/nomic-embed-text-v1.5-GGUF:F16
+export AMD_CHECK_VISION_MODEL=hf.co/Qwen/Qwen3-VL-2B-Instruct-GGUF:Q4_K_M
 tools/amd-check.sh --dry-run
 tools/amd-check.sh
 cat amd-check-report.txt
