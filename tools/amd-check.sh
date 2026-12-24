@@ -19,6 +19,7 @@ DEV=${AMD_CHECK_DEV:-/dev}
 KFD=${AMD_CHECK_KFD:-/sys/class/kfd/kfd/topology/nodes}
 WORK_PARENT=${TMPDIR:-/var/tmp}
 ENGINE_START_SECONDS=60
+ENGINE_LOG_VERBOSITY=4
 STOP_SECONDS=30
 TOOL_SECONDS=12
 VERSION_SECONDS=8
@@ -730,7 +731,7 @@ write_config() {
 
 start_engine() {
   local detail chosen status
-  (cd "$REPO" && XDG_CACHE_HOME="$WORK/cache" exec python3 -m arty_engine --config "$WORK/engine.json" --verbose) >"$WORK/engine.log" 2>&1 &
+  (cd "$REPO" && XDG_CACHE_HOME="$WORK/cache" LLAMA_ARG_LOG_VERBOSITY=$ENGINE_LOG_VERBOSITY exec python3 -m arty_engine --config "$WORK/engine.json" --verbose) >"$WORK/engine.log" 2>&1 &
   ENGINE_PID=$!
   LOGS=$WORK/state/logs
   detail=$(limited python3 "$STEPS" wait --url "$ENGINE_URL" --seconds $ENGINE_START_SECONDS) || {

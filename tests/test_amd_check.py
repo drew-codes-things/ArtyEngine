@@ -133,6 +133,7 @@ class Rig:
         self.runtime_digest = self.build_runtime()
         self.environment["AMD_CHECK_RUNTIME_SHA256"] = self.runtime_digest
         self.environment.pop("HSA_OVERRIDE_GFX_VERSION", None)
+        self.environment.pop("LLAMA_ARG_LOG_VERBOSITY", None)
         program(self.bin, "curl", FAKE_CURL)
         program(self.bin, "ldd", FAKE_LDD)
         program(self.bin, "df", FAKE_DF)
@@ -776,8 +777,10 @@ def test_the_test_hook_that_replaces_the_pin_is_documented():
 BIG_MODEL = "hf.co/Someone/Big-GGUF:Q8_0"
 ALL_ON_THE_CARD = {"card": 30, "cpu": 0, "big": 20}
 LIBRARY_ORDER = "library-order"
+RUNTIME_VERBOSITY = "runtime-verbosity"
 RECORDING_LDD = FAKE_LDD.replace("#!/bin/bash\n", "#!/bin/bash\n" f'echo "ldd $LD_LIBRARY_PATH" >> "$FAKE_ROOT/{LIBRARY_ORDER}"\n')
 RECORDING_SERVER = ("#!/bin/bash\n" f'echo "server $LD_LIBRARY_PATH shown=${{ROCR_VISIBLE_DEVICES-all}}" >> "$FAKE_ROOT/{LIBRARY_ORDER}"\n'
+                    f'echo "${{LLAMA_ARG_LOG_VERBOSITY-unset}}" >> "$FAKE_ROOT/{RUNTIME_VERBOSITY}"\n'
                     + FAKE_SERVER.removeprefix("#!/bin/bash\n"))
 ENGINE_ON_THE_FAKE_MACHINE = f"""
 import os, sys
@@ -1004,6 +1007,23 @@ def test_a_whole_run_through_wsl_passes_and_measures_nothing_unless_asked(rig):
     assert finished.returncode == 0, finished.stdout
     assert result_line(rig) == "result: PASS" and rig.steps()["offload-chat"] == "PASS 30/30 layers on the card"
     assert not {"speed-card", "speed-cpu", "tune", "big-model", "pull-big"} & set(rig.steps())
+
+
+@pytest.mark.parametrize("set_by_hand", [{}, {"LLAMA_ARG_LOG_VERBOSITY": "1"}], ids=["unset", "too low"])
+def test_the_check_sets_the_log_level_that_tells_where_the_layers_ran_on_its_own_engine_only(rig, set_by_hand):
+    finished = full_run(rig, **set_by_hand)
+    assert finished.returncode == 0, finished.stdout
+    assert rig.steps()["offload-chat"] == "PASS 30/30 layers on the card"
+    seen = (rig.root / RUNTIME_VERBOSITY).read_text().splitlines()
+    assert set(seen) == {set_by_hand.get("LLAMA_ARG_LOG_VERBOSITY", "unset")}
+
+
+def test_a_missing_layers_line_says_the_log_did_not_tell_rather_than_that_the_cpu_ran_it(rig):
+    finished = full_run(rig, layers={"card": None})
+    assert finished.returncode == EXIT_FAILED, finished.stdout
+    said = rig.steps()["offload-chat"]
+    assert said.startswith("FAIL the log did not tell where the model ran")
+    assert "which is not the same as running on the CPU" in said
 
 
 def test_some_layers_on_the_card_is_partly_and_the_speed_line_says_what_ran_where(rig):

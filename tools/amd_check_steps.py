@@ -475,8 +475,8 @@ def offload(logs: Path, since: Path, expect: str, numbers: Path | None = None, e
     text = new_log_text(logs, since)
     loads = layers_logged(text)
     if not loads:
-        raise CheckFailed("the runtime logged no 'offloaded N/M layers to GPU' line for this step, so where the model "
-                          "ran is unknown")
+        raise CheckFailed("the log did not tell where the model ran: the runtime logged no 'offloaded N/M layers to GPU' "
+                          "line for this step, which is not the same as running on the CPU")
     described = ", ".join(f"{on_card}/{total} layers on the card" for on_card, total in loads)
     if expect in (ON_THE_CARD, SPLIT) and not all(on_card > 0 for on_card, _ in loads):
         raise CheckFailed(f"{described}: the model ran on the CPU, not on the card")

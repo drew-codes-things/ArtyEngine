@@ -6,6 +6,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 MIB = 1024 * 1024
+LAYER_LINE_VERBOSITY = 4
 SECOND = 1_000_000_000
 LAYERS = json.loads(os.environ["FAKE_ENGINE_LAYERS"])
 SLOW_PATH = os.environ.get("FAKE_ENGINE_SLOW", "")
@@ -29,7 +30,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_load(self, kind: str) -> None:
         with open(self.logs / "model.log", "a") as log:
-            log.write(f"load_tensors: offloaded {LAYERS[kind]}/30 layers to GPU\n")
+            if LAYERS[kind] is not None and int(os.environ.get("LLAMA_ARG_LOG_VERBOSITY", "3")) >= LAYER_LINE_VERBOSITY:
+                log.write(f"load_tensors: offloaded {LAYERS[kind]}/30 layers to GPU\n")
             log.write(f"load_tensors:   CPU_Mapped model buffer size = {LAYERS.get('cpu_mb', 100)}.50 MiB\n")
 
     def do_GET(self) -> None:
