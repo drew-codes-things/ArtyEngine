@@ -14,14 +14,14 @@ SAVED_WITHOUT_THE_PART = "refused"
 
 PLAIN_LACK = re.compile(r"out.?of[\w ]*(?:memory|vram)|(?<![a-z])oom(?![a-z])"
                         r"|(?:not enough|insufficient)[\w ]* (?:memory|vram|room|space)\b"
-                        r"|(?:\bnot|\bcannot|n't) fit\b|\btoo (?:large|big)\b", re.IGNORECASE)
-PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|\bnot (?:yet )?(?:supported|implemented|compatible)\b"
-                           r"|(?:\bnot|n['\u2019]t) (?:support|work)\b|\bnot available with\b"
-                           r"|\bcannot (?:be )?(?:used?|combined?)\b|\bonly (?:supported|available|implemented) with\b"
+                        r"|(?:\bnot|\bcannot|n['\u2019]t) fit\b|\btoo (?:large|big)\b", re.IGNORECASE)
+PLAIN_REFUSAL = re.compile(r"unsupported|incompatible|mutually exclusive"
+                           r"|(?:\bnot|n['\u2019]t) (?:(?:yet )?(?:supported|implemented|compatible|allowed)|support|work|available with)\b"
+                           r"|\bcan(?:not|['\u2019]t) (?:be )?(?:used?|combined?)\b|\bonly (?:supported|available|implemented) with\b"
                            r"|\b(?:requires?|needs?) (?:--)?split", re.IGNORECASE)
 CANNOT_DO = re.compile(r"\bnot\b|\bcannot\b", re.IGNORECASE)
 ABOUT_MEMORY = re.compile(r"\bmemory\b(?! types?\b)|alloc|vram|reserv|buffer|\bbytes\b|\d\s*[kmgt]i?b\b", re.IGNORECASE)
-NAMES_EXPERT_CACHE = re.compile(r"(?:(?<![a-z])moe|experts?)[ _-]cache|(?<!kv )\bcache (?:for|of) [\w ]*experts", re.IGNORECASE)
+NAMES_EXPERT_CACHE = re.compile(r"(?:(?<![a-z])moe|experts?)[ _-](?:(?!kv)\w+[ _-])?cache|(?<!kv )\bcache (?:for|of) [\w ]*experts", re.IGNORECASE)
 NAMES_KV_CACHE = re.compile(r"kv|cache.*(?:type|quanti)|(?:type|quanti).*cache", re.IGNORECASE)
 NAMES_A_TYPE = re.compile(r"types?\b|quanti", re.IGNORECASE)
 NAMES_ANOTHER_CACHE = re.compile(r"unified|offload|shift|reuse|prompt", re.IGNORECASE)
