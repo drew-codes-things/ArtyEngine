@@ -530,6 +530,35 @@ def test_the_time_and_the_level_before_a_line_are_no_words_of_it(before):
     assert refused_part(f"{before}{MADE_UP_REFUSAL.decode()}") == CACHE_TYPE
 
 
+OF_THE_ARGUMENTS = [("error: --cache-type-k q8_0 cannot be used with --split-mode tensor", CACHE_TYPE),
+                    ("error: --moe-cache-mib cannot be combined with --split-mode tensor", EXPERT_CACHE),
+                    ("0.00.012.345 E error: --split-mode tensor is not supported by this build", SPLIT_MODE)]
+
+
+@pytest.mark.parametrize("refusal, part", OF_THE_ARGUMENTS)
+@pytest.mark.parametrize("around", ["{}\nfreeing 3 buffers", "buffers of 512 tokens\n{}\n0 buffers left",
+                                    "load_backend: loaded CUDA backend\nbuffers: 2\n{}\nfailed to allocate a buffer"])
+def test_a_refusal_of_the_arguments_before_any_loading_is_kept_beside_lines_about_buffers(refusal, part, around):
+    assert refused_part(around.format(refusal)) == part
+
+
+@pytest.mark.parametrize("refusal, part", OF_THE_ARGUMENTS)
+@pytest.mark.parametrize("around", ["loading model\n{}\nfreeing 3 buffers", "failed to allocate 3 buffers\n{}", "CUDA0 buffer size = 12 MiB\n{}",
+                                    "......\n{}\nfreeing 3 buffers", "load_tensors: 3 buffers\n\n\nstopped\nstopped\n{}\nfreeing 3 buffers",
+                                    "{}: 3 buffers", "warning: {}\nfreeing 3 buffers"])
+def test_a_refusal_of_the_arguments_that_is_not_alone_or_comes_after_loading_began_stays_in_doubt(refusal, part, around):
+    assert refused_part(around.format(refusal)) == ""
+
+
+def test_a_refusal_of_the_arguments_beside_buffers_is_not_asked_again_after_a_restart(tmp_path):
+    says = f"{OF_THE_ARGUMENTS[0][0]}\nfreeing 3 buffers\n".encode()
+    for tried in ([("tensor", "q8_0"), ("layer", "q8_0")], [("layer", "q8_0")]):
+        pool, launcher = split_pool(tmp_path, SplitRuntime(says=says), **BY_TENSOR)
+        load_once(pool)
+        assert launcher.tried == tried
+        pool.shutdown()
+
+
 @pytest.mark.parametrize("line, part, names_one", [
     ("SPLIT_MODE_TENSOR and KV cache quantization not implemented for architecture 'rwkv7'", CACHE_TYPE, True),
     ("split mode tensor: kv cache type q8_0 is not supported for arch rwkv7", CACHE_TYPE, True),

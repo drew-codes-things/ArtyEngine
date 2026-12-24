@@ -15,6 +15,8 @@ SAVED_WITHOUT_THE_PART = "refused"
 LINES_AROUND = 2
 PROGRESS_LINE = re.compile(r"^[ \t]*\.{3,}[ \t\r]*$", re.MULTILINE)
 LOG_START = re.compile(r"^(?:\d+(?:\.\d+)+ )?(?:[DIWE] )?")
+REFUSES_AN_ARGUMENT = re.compile(r"^error: .*--split-mode\b", re.IGNORECASE)
+SPEAKS_OF_LOADING = re.compile(r"^(?!load_backend:).*(?:load|alloc|buffer size)", re.IGNORECASE)
 WORD_OR_SIGN = re.compile(r"[\w'\u2019-]+|[^\s\w'\u2019:;,.\"()`-]")
 QUOTES_AND_DASHES = "'\u2019-"
 BETWEEN_PARTS_OF_A_WORD = re.compile(r"[_-]")
@@ -62,11 +64,16 @@ def speaks_only_of_a_refusal(line: str, architecture: str) -> bool:
 
 def clear_refusals(runtime_log: str, architecture: str = "") -> list[tuple[str, str]]:
     found = []
+    loading_began = False
     for stretch in PROGRESS_LINE.split(runtime_log):
         lines = [LOG_START.sub("", line) for line in stretch.splitlines() if line.strip()]
         is_clear = [speaks_only_of_a_refusal(line, architecture) for line in lines]
-        found += [(part_refused_on(line), line) for position, line in enumerate(lines)
-                  if all(is_clear[max(position - LINES_AROUND, 0):position + LINES_AROUND + 1])]
+        for position, line in enumerate(lines):
+            loading_began = loading_began or bool(SPEAKS_OF_LOADING.search(line))
+            of_the_arguments = is_clear[position] and not loading_began and REFUSES_AN_ARGUMENT.search(line)
+            if of_the_arguments or all(is_clear[max(position - LINES_AROUND, 0):position + LINES_AROUND + 1]):
+                found.append((part_refused_on(line), line))
+        loading_began = True
     return found
 
 
