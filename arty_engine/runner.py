@@ -69,7 +69,7 @@ TUNING_FILE = "tuning.json"
 TUNING_FOLDER = "tuning"
 MEASURE_POLL_SECONDS = 0.1
 FIRST_ANSWER_TIMEOUT_SECONDS = 120
-WARM, TEST = "warm", "test"
+WARM, TEST, HELD = "warm", "test", "held"
 LOAD_TEST, GUESS_TEST, TUNING = "load test", "guess test", "tuning"
 UNRESTRICTED = ""
 LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
@@ -925,17 +925,29 @@ class RunnerPool:
             return False
         return max(retired.held_until.values(), default=0) > time.monotonic()
 
+    def _has_room_beside_the_others(self, plan: LaunchPlan) -> bool:
+        needed_mb = self.estimate_mb(plan)
+        if not self._is_held_to_its_cards(plan, needed_mb):
+            return True
+        room = self._room_mb(plan.card_shares)
+        return room is None or room >= self._least_on_card_mb(plan, needed_mb)
+
     def _bring_back(self, retired: Runner | None) -> None:
         if not self._is_still_held(retired):
             return
         log.warning("%s did not load with other settings and is still held, so it is loaded again as it was", retired.name)
         try:
-            runner = self._load_and_record(replace(retired.plan, workers=(), purpose=""), self._load)
+            if not self._has_room_beside_the_others(retired.plan):
+                raise LoadError("the room it left on its chosen cards is taken")
+            runner = self._load_and_record(retired.plan, partial(self._load_as_planned, purpose=HELD))
+        except LoadError as error:
+            log.warning("%s did not load again as it was: %s", retired.name, error)
+            return
         except Exception:
             log.exception("%s did not load again as it was", retired.name)
             return
         with self.state:
-            is_wanted = self._is_still_held(retired) and not runner.unload_requested
+            is_wanted = self._is_still_held(retired) and not runner.abandoned
             if is_wanted:
                 runner.held_until = retired.held_until
                 held_seconds = max(runner.held_until.values()) - time.monotonic()
@@ -2132,7 +2144,7 @@ class RunnerPool:
         if runner.plan.asker_left and runner.plan.asker_left():
             raise LoadAborted(f"the client that asked for the {TUNING} went away")
         purpose = runner.plan.purpose
-        if not purpose:
+        if purpose in ("", HELD):
             return
         with self.state:
             wanted = any(count and (purpose == TEST or name != runner.name) for name, count in self.waiting.items())

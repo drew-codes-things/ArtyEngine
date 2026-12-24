@@ -518,6 +518,22 @@ def test_a_held_model_comes_back_when_loading_it_with_another_context_fails(shar
     assert seconds_held(shared) == held if held else (runners[0].expires_at, runners[0].expires_wall) == (None, None)
 
 
+@pytest.mark.parametrize("budget_mb", [1, 100_000])
+def test_a_held_model_comes_back_beside_the_others_and_before_waiting_requests(shared, budget_mb):
+    ask(shared, "/api/embed", OTHER, {"model": EMBEDDER, "input": "hi", "keep_alive": "1h"})
+    ask_for_context(shared, OTHER, 4096, keep_alive="1h")
+    pool = shared.engine.pool
+
+    def fail_when(arguments):
+        if loads_with(2048)(arguments):
+            pool.config.vram_budget_mb = budget_mb
+            pool.waiting["another:latest"] = 1
+        return loads_with(2048)(arguments)
+    shared.launcher.fail_when = fail_when
+    assert ask_for_context(shared, PLAIN, 2048)[0] == 500
+    assert sorted(runner.name for runner in pool.loaded()) == [EMBEDDER, CHAT] and seconds_held(shared) == [3600, 3600]
+
+
 def test_a_model_that_does_not_load_again_either_leaves_the_first_error(shared):
     ask_for_context(shared, OTHER, 4096, keep_alive="1h")
     shared.launcher.fail_when = lambda arguments: True

@@ -52,8 +52,8 @@ The key in `owner_key_file` is accepted in both headers without an entry in `api
   it on, since the slot may hold another caller's chat.
 - It can have a model it may use loaded again for everybody, by asking for another `num_ctx` or other load options, and a
   load can unload an idle model to make room. Both wait for the answers in progress. When it does not load that way, a
-  model somebody still holds is loaded again as it was, without its cached chats. Give such a key a `models` list to keep it
-  to the models it needs.
+  model somebody still holds is loaded again as it was, without its cached chats, unless another program took its
+  room on a chosen card. Give such a key a `models` list to keep it to the models it needs.
 - It reads `/api/ps`, `/api/status`, `/api/workers` and `/metrics` for the whole engine, with the models its `models` list
   leaves out, so hand out keys only to people who may know which models the others run and how busy they are.
 - Of what the runtime itself reports it gets only listed fields, so no text of another caller: from `GET /slots` the number,
