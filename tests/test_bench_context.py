@@ -215,6 +215,20 @@ def test_a_model_that_does_not_load_is_reported(server):
     assert "the model did not load (HTTPError: HTTP Error 404" in result["longest_useful_prompt"]["reason"]
 
 
+def test_without_a_context_the_one_the_engine_chose_is_used(server, monkeypatch):
+    server.loaded = [MODEL]
+    asked, call = [], bench.call
+
+    def noted(base, path, body=None, timeout=bench.TIMEOUT_SECONDS):
+        asked.append((path, body))
+        return {"models": [{"name": MODEL, "context_length": 3500}]} if path == "/api/ps" else call(base, path, body, timeout)
+    monkeypatch.setattr(bench, "call", noted)
+    result = measured(server, [1000, 4000], context=bench.ENGINE_S_CHOICE)
+    assert asked[0] == ("/api/generate", {"model": MODEL, "keep_alive": -1})
+    assert result["num_ctx"] == 3500 and {body["options"]["num_ctx"] for body in server.requests} == {3500}
+    assert lengths_run(result) == [1000] and "in a context of 3500 tokens" in result["ended"]
+
+
 def test_a_server_that_counts_no_tokens_gets_the_length_asked_for(server):
     server.counts_tokens = False
     result = measured(server, [1000])

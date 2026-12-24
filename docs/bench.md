@@ -58,6 +58,8 @@ same texts and questions.
 - Every request uses the one `--num-ctx`, so set it to the largest context that fits, and give the part its own
   `--output`: the file holds one `num_ctx` for all its parts.
 
+- `--context-from-engine` asks with the context the engine itself chooses for the model instead of `--num-ctx`.
+
 Results of real runs are in [tested-on.md](tested-on.md).
 
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address

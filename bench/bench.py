@@ -57,6 +57,7 @@ LEAST_RECALL = 0.9
 MOST_FIRST_WORD_SECONDS = 30
 CONTEXT_ANSWER_TOKENS = 256
 COLD_CACHED_SHARE = 0.1
+ENGINE_S_CHOICE = 0
 OUT_OF_TIME = "the set time ran out"
 STOP_ASKED = "the stop file appeared"
 CODE_SYSTEM = ("You are a coding assistant working in a project. Change files only with edit_file: copy old_text exactly from the "
@@ -284,20 +285,25 @@ def ask_at_length(base: str, request: dict, length: int, cases: list, tools: lis
             "ended": ended, "results": results}
 
 
+def load_with_context(base: str, model: str, context: int, timeout: float = TIMEOUT_SECONDS) -> int:
+    chosen = {"options": {"num_ctx": context}} if context != ENGINE_S_CHOICE else {}
+    call(base, "/api/generate", {"model": model, "keep_alive": -1, **chosen}, timeout=timeout)
+    return context or call(base, "/api/ps")["models"][0]["context_length"]
+
+
 def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths: list[int], seed: int, most_seconds: float,
                  least_recall: float, most_first_word: float, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
                  show_inputs: bool = False) -> dict:
     started = time.monotonic()
     deadline = started + most_seconds
-    request = {"model": model, "think": False, "keep_alive": -1, "truncate": False,
-               "options": {"temperature": 0, "seed": seed, "num_ctx": context, "num_predict": CONTEXT_ANSWER_TOKENS}}
     rows, ended, characters_per_token = [], "", CHARACTERS_PER_TOKEN
     try:
         unload_all(base, deadline)
-        call(base, "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": context}},
-             timeout=min(TIMEOUT_SECONDS, seconds_left(deadline)))
+        context = load_with_context(base, model, context, min(TIMEOUT_SECONDS, seconds_left(deadline)))
     except Exception as error:
         lengths, ended = [], f"the model did not load ({type(error).__name__}: {error})"
+    request = {"model": model, "think": False, "keep_alive": -1, "truncate": False,
+               "options": {"temperature": 0, "seed": seed, "num_ctx": context, "num_predict": CONTEXT_ANSWER_TOKENS}}
     for length in lengths:
         cases = cases_of(seed, length, system_prompt)
         largest = max(characters(case.messages, tools if case.setting == TOOL_CHAT else []) for case in cases)
@@ -523,6 +529,8 @@ def main() -> int:
     parser.add_argument("--least-recall", type=share, default=LEAST_RECALL, help="share of right answers a useful length needs")
     parser.add_argument("--most-first-word-seconds", type=seconds_above_zero, default=MOST_FIRST_WORD_SECONDS,
                         help="longest wait for the first word at a useful length")
+    parser.add_argument("--context-from-engine", action="store_true",
+                        help="the context part asks with the context the engine itself chooses for the model, not --num-ctx")
     parser.add_argument("--support", required=True, help="folder with eval_scoring.py, e2e_battery.py and eval_images/")
     parser.add_argument("--system-prompt", required=True)
     parser.add_argument("--tools", required=True, help="the brain's native tool definitions (JSON list)")
@@ -556,7 +564,8 @@ def main() -> int:
                                           arguments.show_inputs)) for model in arguments.cpu_models.split(",")]
     if "context" in parts:
         jobs += [(f"context:{model}", partial(context_eval, base, model, system_prompt, tools, arguments.context_lengths, arguments.context_seed,
-                                              arguments.context_seconds, arguments.least_recall, arguments.most_first_word_seconds, context, stop,
+                                              arguments.context_seconds, arguments.least_recall, arguments.most_first_word_seconds,
+                                              ENGINE_S_CHOICE if arguments.context_from_engine else context, stop,
                                               arguments.show_inputs)) for model in arguments.context_models.split(",")]
     if "chat" in parts:
         jobs.append((f"chat:{arguments.model}", partial(chat_eval, base, arguments.model, system_prompt, tools, context, stop)))
