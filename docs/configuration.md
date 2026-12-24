@@ -501,7 +501,8 @@ names `kv_cache_type`, so take that line out to have it tuned.
 
 The context size is chosen as before. When less memory is free than during the tuning, more expert layers stay in RAM, or
 the settings that take memory are left out of that launch. They are also left out when the model fits on the cards
-without them and would partly run from RAM with them. A saved expert cache is left out first. The engine log says why.
+without them and would partly run from RAM with them. A saved expert cache is left out first. The engine log says why. When
+the runtime has no option for a saved expert cache, `why` under `tuned` in `/api/ps` says that instead.
 
 A load decides in this order: whether the model guesses ahead, then the [automatic slots](#slots-the-queue-and-priority),
 then the winner for exactly that guess and number of slots. The context of all slots together is counted in the memory a

@@ -1667,17 +1667,20 @@ class RunnerPool:
             if not settings:
                 return TunedChoice(refusal)
         why = tuning.WINNER_USED
-        if EXPERT_CACHE_MB in settings and self._expert_cache_option(plan)[1]:
-            settings = tuning.without_knobs(settings, {EXPERT_CACHE})
-        if refusal := self._expert_cache_refusal(replace(plan, tuned=TunedChoice(settings=settings))):
-            log.warning("%s loads without the expert cache of its saved tuning: %s", plan.model.name, refusal)
-            settings, why = tuning.without_knobs(settings, {EXPERT_CACHE}), f"{tuning.WINNER_WITHOUT_ITS_CACHE}: {refusal}"
+        if problem := self._saved_expert_cache_problem(plan, settings):
+            log.warning("%s loads without the expert cache of its saved tuning: %s", plan.model.name, problem)
+            settings, why = tuning.without_knobs(settings, {EXPERT_CACHE}), f"{tuning.WINNER_WITHOUT_ITS_CACHE}: {problem}"
             if not settings:
-                return TunedChoice(f"{tuning.WINNER_ONLY_A_CACHE}: {refusal}")
+                return TunedChoice(f"{tuning.WINNER_ONLY_A_CACHE}: {problem}")
         settings = self._within_free_memory(plan, settings)
         if "threads" in settings and not self._thread_choice(replace(plan, tuned=TunedChoice(settings=settings))).threads:
             settings = tuning.without_knobs(settings, {THREADS})
         return TunedChoice(why if settings else tuning.WINNER_LEFT_OUT, settings)
+
+    def _saved_expert_cache_problem(self, plan: LaunchPlan, settings: dict) -> str:
+        if EXPERT_CACHE_MB not in settings:
+            return ""
+        return self._expert_cache_option(plan)[1] or self._expert_cache_refusal(replace(plan, tuned=TunedChoice(settings=settings)))
 
     def _within_free_memory(self, plan: LaunchPlan, settings: dict) -> dict:
         if not MEMORY_KEYS & set(settings):

@@ -199,6 +199,18 @@ def test_a_saved_cache_that_no_longer_works_is_left_out_and_the_split_stays(tmp_
     pool.shutdown()
 
 
+@pytest.mark.parametrize("winner, begins", [({CACHE: 64}, tuning.WINNER_ONLY_A_CACHE),
+                                            ({CACHE: 64, "batch": 1024, "ubatch": 256}, tuning.WINNER_WITHOUT_ITS_CACHE)])
+@pytest.mark.parametrize("script, reason", [(says(HELP_WITHOUT), expertcache.CANNOT), ("echo broken; exit 3", "it ended with code 3")])
+def test_a_saved_cache_the_runtime_has_no_option_for_says_so(tmp_path, known, script, reason, winner, begins):
+    pool, _ = pool_with(tmp_path)
+    install(tmp_path / PINNED, script)
+    save(pool, winner)
+    choice = load_once(pool).plan.tuned
+    assert choice.why.startswith(begins) and reason in choice.why and CACHE not in choice.settings
+    pool.shutdown()
+
+
 def test_a_size_set_by_hand_wins_over_the_saved_one(tmp_path, known):
     pool, launcher = pool_with(tmp_path, by_hand={CACHE: 64, "cpu_moe": True})
     save(pool, {CACHE: 128})
