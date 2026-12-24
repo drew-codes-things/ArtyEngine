@@ -51,6 +51,7 @@ from .warm import WarmKeeper
 log = logging.getLogger("arty-engine")
 
 VERSION = "0.1.0"
+SETTINGS_ERRORS = (OSError, ValueError, LookupError, TypeError)
 UPSTREAM_TIMEOUT_SECONDS = 3600
 TRAINER_BUSY_TIMEOUT_SECONDS = 180
 TRAINER_DONE_TIMEOUT_SECONDS = 5
@@ -1558,14 +1559,21 @@ def read_short_names(path: str) -> dict:
     return load_short_names(Path(path))
 
 
+def read_settings(path: str | None) -> tuple[Config, dict, NameBook]:
+    config = load_config(path)
+    return config, read_short_names(config.short_names_file), NameBook(Path(config.state_dir), config.alias_targets())
+
+
+def refuse_settings(error: Exception) -> int:
+    print(f"config is not good: {error}", file=sys.stderr)
+    return 1
+
+
 def check_config(path: str | None) -> int:
     try:
-        config = load_config(path)
-        short_names = read_short_names(config.short_names_file)
-        names = NameBook(Path(config.state_dir), config.alias_targets())
-    except (OSError, ValueError, LookupError, TypeError) as error:
-        print(f"config is not good: {error}", file=sys.stderr)
-        return 1
+        config, short_names, names = read_settings(path)
+    except SETTINGS_ERRORS as error:
+        return refuse_settings(error)
     print(f"config is good: {path or 'built-in defaults'}; {len(short_names)} short names to pull by, "
           f"{len(names.aliases())} old names, store {config.store}")
     backend = resolve_backend(config)
@@ -1631,7 +1639,7 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
                                             "arty-engine formats --help, arty-engine tune --help, arty-engine gpu-layout --help, "
-                                            "arty-engine key --help, arty-engine extras --help")
+                                             "arty-engine key --help, arty-engine extras --help, arty-engine check --help")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")
