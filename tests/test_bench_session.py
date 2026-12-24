@@ -51,13 +51,11 @@ pytestmark = pytest.mark.time_limit(500)
 
 
 DISK_THAT_FILLS_UP = """import collections, os, pathlib, shutil
-real = shutil.disk_usage
 def disk_usage(path):
     told = pathlib.Path(os.environ["STAND_IN_CARD"], "disk.txt")
     place, free_mb = told.read_text().split() if told.exists() else ("", 0)
-    if str(path) != place:
-        return real(path)
-    return collections.namedtuple("usage", "total used free")(10**15, 0, int(free_mb) * 1024 * 1024)
+    free = int(free_mb) * 1024 * 1024 if str(path) == place else 10**14
+    return collections.namedtuple("usage", "total used free")(10**15, 0, free)
 shutil.disk_usage = disk_usage
 """
 
@@ -105,6 +103,7 @@ class Bench:
         self.started = []
         self.start_code = ""
         self.at_start_of_python(SETTLES_AT_ONCE)
+        self.at_start_of_python(DISK_THAT_FILLS_UP)
 
     def settings(self, **changed) -> None:
         self.live_config.write_text(json.dumps({
@@ -119,7 +118,6 @@ class Bench:
         self._write(stand_in_card.RUNTIME, behaviour)
 
     def disk(self, place: Path, free_mb: int) -> None:
-        self.at_start_of_python(DISK_THAT_FILLS_UP)
         told = self.card_folder / "disk.partial"
         told.write_text(f"{place} {free_mb}")
         told.replace(self.card_folder / "disk.txt")
