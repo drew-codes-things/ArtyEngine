@@ -469,7 +469,7 @@ current settings come first, then each setting in this order, on top of the best
 | `guessing_ahead`: `spec_type` | `ngram-mod` | A model without a projector that uses a card, unless [`guess_ahead`](#guessing-ahead) is `on` or `off`, a valid measurement has decided it, or the model has several automatic slots. A draft model is never picked for you |
 | `expert_cache`: `expert_cache_mb` | The card memory left beside the best so far, in steps of 64 MiB; unless the split is set by hand also with all expert layers in RAM | The runtime has [an option for it](#often-used-experts-on-the-card) and the model does not fit on the cards |
 
-No known runtime of today has such an option, so `expert_cache` is not tried and the result says so under `skipped`.
+Where the runtime has no such option, `expert_cache` is not tried and the result says so under `skipped`.
 
 Speeds are weighed as one request: the seconds a prompt of 1,000 tokens with a reply of 250 would take. A value replaces
 the best so far only when that is at least 5% less. How much guessing ahead helps depends on the text, so its gain in
@@ -523,11 +523,12 @@ of the most used ones on the card could win some of that back. `expert_cache_mb`
 card memory for these copies, a whole number of MiB. It is off unless it is set or a [tuning](#tuning-a-model-for-this-machine)
 found it clearly faster.
 
-**No known runtime of today has an option for this**, so for now the setting is always refused.
-The names the engine knows are in one table, `KNOWN_OPTIONS` in `arty_engine/expertcache.py`, and it is empty. A name
-belongs there only when a runtime's own help text shows it and its value is a number of MiB.
+The release `runtime-b12232-ptq` lists an option for this, `--moe-cache-mib`; other releases may not have it. **No speed was
+measured with it yet**, so let the tuning decide. The names the engine knows are in one table, `KNOWN_OPTIONS` in
+`arty_engine/expertcache.py`. A name belongs there only when a runtime's own help text shows it and its value is a number
+of MiB.
 
-Once the table holds a name, the engine asks the runtime for its `--help`, for at most 10 seconds and 1 MiB of text, and
+When the setting is used, the engine asks the runtime for its `--help`, for at most 10 seconds and 1 MiB of text, and
 asks again only after the runtime has changed. The load is refused, before any model is unloaded, with the reason when:
 
 - the help does not list the option, or could not be read;

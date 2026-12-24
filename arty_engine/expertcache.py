@@ -5,7 +5,7 @@ from .config import Runtime
 from .guessahead import installed_server
 from .runtimequestion import ask_runtime
 
-KNOWN_OPTIONS: tuple[str, ...] = ()
+KNOWN_OPTIONS: tuple[str, ...] = ("--moe-cache-mib",)
 HELP_QUESTION = "--help"
 HELP_TIMEOUT_SECONDS = 10
 MOST_HELP_BYTES = 1_048_576

@@ -7,6 +7,14 @@ from arty_engine.config import Runtime
 
 OPTION = "--made-up-expert-cache"
 HELP = f"usage: server\n\n-c, --ctx-size N    size of the context\n-mec, {OPTION} MIB    card memory for often used experts\n"
+HELP_OF_THE_RELEASE = """\
+-cmoe, --cpu-moe                        keep all Mixture of Experts (MoE) weights in the CPU
+-ncmoe, --n-cpu-moe N                   keep the Mixture of Experts (MoE) weights of the first N layers in the
+                                        CPU
+--moe-cache-mib N                       GPU cache size in MiB for the MoE experts kept in the CPU. with
+                                        multiple GPUs, it is split among them like the layers (--tensor-split)
+                                        (default: 0, disabled)
+"""
 HELP_WITHOUT = "usage: server\n\n-c, --ctx-size N    size of the context\n"
 
 
@@ -63,7 +71,16 @@ def test_the_runtime_is_asked_once_until_it_changes(tmp_path, known):
     assert options.option_of(runtime, []) == ("", expertcache.CANNOT) and len(asked.read_text().splitlines()) == 2
 
 
-def test_the_shipped_table_names_no_option_so_no_runtime_is_asked(tmp_path):
+def test_the_option_of_the_shipped_release_is_found_in_its_own_help(tmp_path):
+    assert option_of(install(tmp_path, says(HELP_OF_THE_RELEASE))) == ("--moe-cache-mib", "")
+
+
+def test_an_older_release_without_the_option_has_none(tmp_path):
+    without = "".join(line for line in HELP_OF_THE_RELEASE.splitlines(True) if "--moe-cache-mib" not in line)
+    assert option_of(install(tmp_path, says(without))) == ("", expertcache.CANNOT)
+
+
+def test_an_empty_table_asks_no_runtime(tmp_path, monkeypatch):
+    monkeypatch.setattr(expertcache, "KNOWN_OPTIONS", ())
     asked = tmp_path / "asked"
-    assert expertcache.KNOWN_OPTIONS == ()
     assert option_of(install(tmp_path, says(HELP, asked))) == ("", expertcache.CANNOT) and not asked.exists()

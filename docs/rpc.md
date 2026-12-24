@@ -86,7 +86,7 @@ Other per-model settings: `parallel`, `kv_cache_type`, `flash_attn`, `batch`, `u
 `prompt_threads` ([both chosen by the engine](configuration.md#models-on-the-processor) when left out), `cache_reuse`,
 `load_mode` (`auto`, `none`, `mmap`, `mlock`, `mmap+mlock`, `dio`), `kv_offload`, `numa`, `rope_scaling`,
 `rope_scale`, `rope_freq_base`, `rope_freq_scale`, `yarn_orig_ctx`, `expert_cache_mb`
-([refused for now, as no known runtime has it](configuration.md#often-used-experts-on-the-card)), `lora` (a list of `{"path", "scale"}`), `ctx` and
+([refused where the runtime has no option for it](configuration.md#often-used-experts-on-the-card)), `lora` (a list of `{"path", "scale"}`), `ctx` and
 `max_ctx`. A model's context size is the request's `num_ctx`, else its `ctx`, else the `num_ctx` in the model's own
 parameters, else the automatic size ([configuration.md](configuration.md#automatic-context-size)), else `default_ctx`; `max_ctx` then caps the result, and the model's trained length caps it again. A cap is
 logged when a request is held to it, and `ctx` above `max_ctx` is warned about at start. Both are whole numbers of 1 or
