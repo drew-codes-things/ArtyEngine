@@ -25,6 +25,7 @@ RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
 SMALL, BIG, EXPERTS = "small:1b", "big:14b", "mix:30b"
 TOTAL_MB, IDLE_MB = 12288, 300
 WAIT_SECONDS = 240
+MOST_SECONDS_WITHOUT_A_STEP = 60
 SCORING = """from dataclasses import dataclass
 @dataclass
 class Outcome:
@@ -160,8 +161,8 @@ class Bench:
         process = self.start(*options, models=models)
         return self.finish(process)
 
-    def finish(self, process: subprocess.Popen) -> tuple[int, str]:
-        said = process.communicate(timeout=WAIT_SECONDS)[0]
+    def finish(self, process: subprocess.Popen, seconds: float = WAIT_SECONDS) -> tuple[int, str]:
+        said = process.communicate(timeout=seconds)[0]
         return process.returncode, said
 
     def records(self) -> dict:
@@ -377,6 +378,7 @@ def test_a_wait_for_a_cooler_card_can_be_stopped(bench):
     assert code == 3 and "stopped by hand (SIGINT)" in said and bench.launches() == []
 
 
+@pytest.mark.time_limit(60)
 def test_a_card_that_does_not_cool_ends_the_session(bench, monkeypatch, capsys):
     for name, value in bench.environment.items():
         monkeypatch.setenv(name, value)
@@ -387,6 +389,18 @@ def test_a_card_that_does_not_cool_ends_the_session(bench, monkeypatch, capsys):
     limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000, start_c=60)
     assert session.Session(bench.folder, [session.Step("sizes:x", "sizes", "x")], {}, limits, 60).run() == session.STOPPED_EARLY
     assert "still at 61 C" in capsys.readouterr().err
+
+
+def test_the_limits_hold_while_the_card_cools(bench, monkeypatch, capsys):
+    for name, value in bench.environment.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(session, "MOST_COOLING_SECONDS", 2)
+    monkeypatch.setattr(session.signal, "signal", lambda number, handler: None)
+    bench.card(temperature=81)
+    bench.folder.mkdir()
+    limits = session.Limits("cuda", "http://127.0.0.1:9", 80, 1000, start_c=60)
+    assert session.Session(bench.folder, [session.Step("sizes:x", "sizes", "x")], {}, limits, 60).run() == session.STOPPED_EARLY
+    assert "the card is at 81 C and the limit is 80 C (while the card cooled)" in capsys.readouterr().err
 
 
 def test_a_long_session_offers_a_short_form_with_fewer_sizes_and_as_many_runs(bench):
@@ -462,7 +476,7 @@ def test_no_step_starts_while_something_speaks_against_it(bench, reason):
     else:
         http_json(f"{bench.live.url}/api/generate", {"model": "qwen3:14b"})
         wanted = "the live service has qwen3:14b loaded"
-    code, said = bench.run("--steps", "sizes")
+    code, said = bench.finish(bench.start("--steps", "sizes"), MOST_SECONDS_WITHOUT_A_STEP)
     assert code == 3 and wanted in said, said
     assert bench.launches() == [] and bench.is_as_it_was()
 

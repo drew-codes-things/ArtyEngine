@@ -90,6 +90,13 @@ def test_one_answer_without_a_first_word_leaves_nothing_timed(served, monkeypatc
     assert found["disk"] == "unavailable" and found["read"] != "unavailable"
 
 
+def test_a_setup_that_was_not_read_afresh_is_no_measurement(served, monkeypatch):
+    stream = bench.stream
+    monkeypatch.setattr(bench, "stream", lambda base, body: {**stream(base, body), "prompt_eval_cached_count": 1000})
+    found = measured(served[0])
+    assert found["problem"] == "the setup was not read afresh" and found["order"] == ["read"]
+
+
 def test_a_setup_that_is_too_short_to_save_says_so(served):
     found = measured(served[0], "Be brief.")
     assert "fewer than 1024" in found["problem"] and found["first_word_seconds"]["disk"] == "unavailable"
