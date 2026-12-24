@@ -26,7 +26,8 @@ It needs Linux, and the models have to be installed in the live service's store.
      --folder /srv/ai/arty-engine/runs/session --until 06:30
    ```
 
-4. Read `table.md` in the folder. A folder inside the live service's store or state is refused.
+4. Read `table.md` in the folder. A folder inside the live service's store or state is refused, and so is one
+   in which a file or folder of the session is a link. State folders are removed only when `made-folders.json` says a session made them.
    `results.json` holds every number, and `logs/` what each step said.
 
 With `api_keys` on the live service, put a key in `ARTY_ENGINE_KEY`; it is only used to ask whether the service is in use.

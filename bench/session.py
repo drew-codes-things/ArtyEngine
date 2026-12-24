@@ -35,6 +35,9 @@ MOST_REASON_CHARACTERS = 300
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 ALL_DONE, SOME_FAILED, NOT_STARTED, STOPPED_EARLY, CARD_NOT_FREE = 0, 1, 2, 3, 4
 RESULTS, TABLE, LOCK, LOGS, STATE_PREFIX = "results.json", "table.md", "session.lock", "logs", "session-state-"
+MADE_FOLDERS = "made-folders.json"
+WRITTEN_BY_THE_SESSION = (LOCK, LOGS, *[f"{name}{ending}" for name in (RESULTS, TABLE, MADE_FOLDERS) for ending in ("", ".partial")])
+LOCK_MODE = 0o644
 
 
 class SessionStopped(Exception):
@@ -78,6 +81,46 @@ def read_records(folder: Path) -> dict:
         raise ValueError(f"{folder / RESULTS} cannot be read ({error}); move it away or name another --folder") from error
 
 
+def mark_of(folder: Path) -> list[int] | None:
+    try:
+        found = folder.lstat()
+    except FileNotFoundError:
+        return None
+    return [found.st_dev, found.st_ino]
+
+
+class StateFolders:
+    def __init__(self, folder: Path):
+        self.folder = folder
+        self.written_down = folder / MADE_FOLDERS
+
+    def _marks(self) -> dict:
+        try:
+            marks = json.loads(self.written_down.read_text())
+        except (OSError, ValueError):
+            return {}
+        return marks if isinstance(marks, dict) else {}
+
+    def _was_made_here(self, name: str, mark) -> bool:
+        is_inside = name.startswith(STATE_PREFIX) and Path(name).name == name
+        return is_inside and mark is not None and mark_of(self.folder / name) == mark
+
+    def make(self) -> Path:
+        made = Path(tempfile.mkdtemp(prefix=STATE_PREFIX, dir=self.folder))
+        write_json(self.written_down, {**self._marks(), made.name: mark_of(made)})
+        return made
+
+    def remove(self, name: str) -> None:
+        marks = self._marks()
+        if self._was_made_here(name, marks.get(name)):
+            shutil.rmtree(self.folder / name, ignore_errors=True)
+        write_json(self.written_down, {known: mark for known, mark in marks.items() if self._was_made_here(known, mark)})
+
+    def remove_left_behind(self) -> None:
+        for name in self._marks():
+            self.remove(name)
+
+
 def was_done(records: dict, step: Step) -> bool:
     known = records.get(step.id, {})
     return known.get("status") == DONE and known.get("asked") == step.asked
@@ -86,6 +129,7 @@ def was_done(records: dict, step: Step) -> bool:
 class Session:
     def __init__(self, folder: Path, steps: list[Step], records: dict, limits: Limits, most_step_seconds: float):
         self.folder = folder
+        self.states = StateFolders(folder)
         self.steps = steps
         self.limits = limits
         self.most_step_seconds = most_step_seconds
@@ -108,8 +152,7 @@ class Session:
     def run(self) -> int:
         guard = Guard(self.token)
         try:
-            for left_by_a_killed_session in self.folder.glob(f"{STATE_PREFIX}*"):
-                shutil.rmtree(left_by_a_killed_session)
+            self.states.remove_left_behind()
             for step in self.steps:
                 if was_done(self.records, step):
                     print(f"{step.id}: done before", flush=True)
@@ -155,7 +198,7 @@ class Session:
 
     def _measure(self, step: Step) -> dict:
         name = step.id.replace(":", "_").replace("/", "_")
-        state, logs = Path(tempfile.mkdtemp(prefix=STATE_PREFIX, dir=self.folder)), self.folder / LOGS
+        state, logs = self.states.make(), self.folder / LOGS
         (state / OWN_STORE).mkdir()
         logs.mkdir(exist_ok=True)
         engine_log, child_log, output = logs / f"{name}.engine.log", logs / f"{name}.log", state / "answer.json"
@@ -178,10 +221,12 @@ class Session:
             raise StepFailed(f"no answer that can be read ({type(error).__name__}: {error})") from error
         finally:
             self._end(children)
-            shutil.rmtree(state, ignore_errors=True)
+            self.states.remove(state.name)
 
     def _launch(self, command: list[str], output: Path, errors: Path) -> subprocess.Popen:
-        with open(output, "wb") as out, open(errors, "ab" if errors == output else "wb") as err:
+        for log in {output, errors}:
+            log.unlink(missing_ok=True)
+        with open(output, "xb") as out, open(errors, "ab" if errors == output else "xb") as err:
             return subprocess.Popen(command, cwd=REPOSITORY, env=own_environment(self.token), stdin=subprocess.DEVNULL, stdout=out,
                                     stderr=err, start_new_session=True)
 
@@ -276,6 +321,8 @@ def live_address(listen: str) -> str:
 
 
 def folder_problem(folder: Path, live) -> str:
+    if linked := next((folder / name for name in WRITTEN_BY_THE_SESSION if (folder / name).is_symlink()), None):
+        return f"{linked} is a link, and the session only writes in its own folder"
     asked, own = folder.resolve(), [Path(place).resolve() for place in (*live.roots, live.state_dir)]
     return f"{folder} belongs to the live service, name another --folder" if any(place in (asked, *asked.parents) for place in own) else ""
 
@@ -348,7 +395,7 @@ def main() -> int:
         print_plan(steps, records, limits)
         return ALL_DONE
     folder.mkdir(parents=True, exist_ok=True)
-    with open(folder / LOCK, "w") as lock:
+    with os.fdopen(os.open(folder / LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, LOCK_MODE), "r+") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:

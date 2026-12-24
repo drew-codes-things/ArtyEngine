@@ -499,6 +499,75 @@ def test_a_folder_inside_the_live_service_s_own_is_refused(bench, place):
     assert not (bench.folder / "session.lock").exists()
 
 
+@pytest.mark.parametrize("name", ["session.lock", "results.json", "results.json.partial", "table.md", "table.md.partial", "made-folders.json",
+                                  "made-folders.json.partial"])
+def test_a_linked_file_in_the_folder_is_refused_and_its_target_kept(bench, name):
+    target = bench.tmp_path / "precious"
+    target.write_text("{}")
+    bench.folder.mkdir()
+    (bench.folder / name).symlink_to(target)
+    code, said = bench.run("--steps", "sizes")
+    assert code == 2 and f"{bench.folder / name} is a link" in said, said
+    assert target.read_text() == "{}" and bench.launches() == []
+
+
+def test_a_hard_link_as_the_lock_keeps_its_contents(bench):
+    target = bench.tmp_path / "precious"
+    target.write_text("kept")
+    bench.folder.mkdir()
+    os.link(target, bench.folder / "session.lock")
+    assert bench.run("--steps", "sizes")[0] == 0 and target.read_text() == "kept"
+
+
+def test_a_linked_logs_folder_is_refused_and_nothing_is_written_outside(bench):
+    outside = bench.tmp_path / "outside"
+    outside.mkdir()
+    bench.folder.mkdir()
+    (bench.folder / "logs").symlink_to(outside)
+    code, said = bench.run("--steps", "sizes")
+    assert code == 2 and "logs is a link" in said and list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("make_link", [os.symlink, os.link])
+def test_a_log_that_is_a_link_is_replaced_and_its_target_kept(bench, make_link):
+    (bench.folder / "logs").mkdir(parents=True)
+    target = bench.tmp_path / "precious"
+    target.write_text("kept")
+    names = [f"sizes_{SMALL.replace(':', '_')}{ending}" for ending in ("", ".1", ".engine", ".1.engine")]
+    for name in names:
+        make_link(target, bench.folder / "logs" / f"{name}.log")
+    assert bench.run("--steps", "sizes")[0] == 0 and target.read_text() == "kept"
+
+
+def test_only_folders_the_session_wrote_down_are_removed(bench):
+    foreign, own, swapped = (bench.folder / f"session-state-{name}" for name in ("foreign", "own", "swapped"))
+    for folder in (foreign, own, swapped):
+        folder.mkdir(parents=True)
+        (folder / "file").write_text("x")
+    outside = bench.tmp_path / "session-state-outside"
+    outside.mkdir()
+    marks = {folder.name: [folder.stat().st_dev, folder.stat().st_ino] for folder in (own, swapped)}
+    marks[f"../{outside.name}"] = [outside.stat().st_dev, outside.stat().st_ino]
+    swapped.rename(bench.folder / "moved")
+    swapped.mkdir()
+    (bench.folder / "made-folders.json").write_text(json.dumps(marks))
+    assert bench.run("--steps", "sizes")[0] == 0
+    assert foreign.exists() and swapped.exists() and outside.exists() and not own.exists()
+    assert json.loads((bench.folder / "made-folders.json").read_text()) == {}
+
+
+def test_the_folder_a_killed_session_left_is_removed_by_the_next_one(bench):
+    bench.runtime(waits=100)
+    process = bench.start("--steps", "sizes")
+    bench.wait_for_launch()
+    process.kill()
+    bench.finish(process)
+    left = list(bench.folder.glob("session-state-*"))
+    assert len(left) == 1
+    bench.runtime()
+    assert bench.run("--steps", "sizes")[0] == 0 and bench.is_as_it_was()
+
+
 def test_results_that_cannot_be_read_are_not_overwritten(bench):
     bench.folder.mkdir()
     (bench.folder / "results.json").write_text("{")
