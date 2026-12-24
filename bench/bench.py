@@ -2,6 +2,7 @@ import argparse
 import ast
 import base64
 import json
+import math
 import operator
 import subprocess
 import sys
@@ -17,7 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arty_engine import gpu
 from coding_tasks import TASKS
-from throughput import generated_rate, median_rate, median_seconds, prompt_rate, shown, token_total, unavailable_count
+from long_context import (CHARACTERS_PER_TOKEN, CLEARLY_FAILED, SHORTEST_LENGTH, TOOL_CHAT, cases_of, characters, clearly_failed, is_right,
+                          longest_useful_prompt)
+from throughput import (UNAVAILABLE, generated_rate, is_amount, median_rate, median_seconds, prompt_rate, shown, token_total,
+                        unavailable_count)
 
 TIMEOUT_SECONDS = 900
 DEFAULT_CONTEXT_TOKENS = 24576
@@ -45,6 +49,14 @@ else:
 VRAM_SETTLE_SECONDS = 30
 SPEED_REPEATS = 2
 STORY_TOKENS = 400
+CONTEXT_LENGTHS = [2000, 4000, 8000, 16000, 32000, 64000, 128000]
+CONTEXT_SECONDS = 1200
+LEAST_RECALL = 0.9
+MOST_FIRST_WORD_SECONDS = 30
+CONTEXT_ANSWER_TOKENS = 256
+COLD_CACHED_SHARE = 0.1
+OUT_OF_TIME = "the set time ran out"
+STOP_ASKED = "the stop file appeared"
 CODE_SYSTEM = ("You are a coding assistant working in a project. Change files only with edit_file: copy old_text exactly from the "
                "file as shown (without line numbers), with 2 or 3 lines around the change, and put the whole replacement in new_text. "
                "Make every change the request needs, then reply with one short sentence.")
@@ -68,14 +80,16 @@ def call(base: str, path: str, body: dict | None = None, timeout: int = TIMEOUT_
         return json.loads(response.read() or b"{}")
 
 
-def stream(base: str, body: dict) -> dict:
+def stream(base: str, body: dict, deadline: float = math.inf) -> dict:
     request = urllib.request.Request(f"{base}/api/chat", data=json.dumps({**body, "stream": True}).encode(),
                                      headers={"Content-Type": "application/json"})
     started = time.monotonic()
     first = None
-    content, last = [], {}
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    content, tools_used, last = [], [], {}
+    with urllib.request.urlopen(request, timeout=min(TIMEOUT_SECONDS, deadline - started)) as response:
         for line in response:
+            if time.monotonic() > deadline:
+                raise TimeoutError(OUT_OF_TIME)
             if not line.strip():
                 continue
             last = json.loads(line)
@@ -85,7 +99,8 @@ def stream(base: str, body: dict) -> dict:
             if first is None and (piece.get("content") or piece.get("thinking")):
                 first = time.monotonic() - started
             content.append(piece.get("content") or "")
-    return {**last, "first_token_seconds": first, "wall_seconds": time.monotonic() - started, "content": "".join(content)}
+            tools_used += [(tool_call.get("function") or {}).get("name", "") for tool_call in piece.get("tool_calls") or []]
+    return {**last, "tools_used": tools_used, "first_token_seconds": first, "wall_seconds": time.monotonic() - started, "content": "".join(content)}
 
 
 def vram_used_mb() -> int | None:
@@ -175,6 +190,104 @@ def cpu_speed(base: str, model: str, system_prompt: str, tools: list, counts: li
                         "generate_tokens_per_second": shown(median_rate(speeds), replies, "eval_count", "eval_duration", show_inputs),
                         "unavailable_speeds": unavailable_count(prompt_speeds + speeds)})
     return {"machine": call(base, "/api/status").get("processor"), "results": results, "stopped_early": stopped_early}
+
+
+def context_lengths(text: str) -> list[int]:
+    lengths = sorted({int(part) for part in text.split(",")})
+    if lengths[0] < SHORTEST_LENGTH:
+        raise argparse.ArgumentTypeError(f"a length is a whole number of tokens of {SHORTEST_LENGTH} or more")
+    return lengths
+
+
+def share(text: str) -> float:
+    value = float(text)
+    if not 0 < value <= 1:
+        raise argparse.ArgumentTypeError("a share is over 0 and at most 1")
+    return value
+
+
+def seconds_above_zero(text: str) -> float:
+    value = float(text)
+    if not 0 < value < math.inf:
+        raise argparse.ArgumentTypeError("a time is a number of seconds over 0")
+    return value
+
+
+def was_read_cold(reply: dict) -> bool:
+    cached, count = reply.get("prompt_eval_cached_count"), reply.get("prompt_eval_count")
+    return not is_amount(cached) or not is_amount(count) or cached <= COLD_CACHED_SHARE * count
+
+
+def without_cached_tokens(reply: dict) -> dict:
+    cached, count = reply.get("prompt_eval_cached_count"), reply.get("prompt_eval_count")
+    return {**reply, "prompt_eval_count": count - cached} if is_amount(cached) and is_amount(count) else reply
+
+
+def ask_at_length(base: str, request: dict, length: int, cases: list, tools: list, least_recall: float, deadline: float,
+                  stop: Callable[[], bool], show_inputs: bool) -> dict:
+    results, first_replies, right, ended = [], {}, 0, ""
+    for case in cases:
+        if stop():
+            ended = STOP_ASKED
+            break
+        if time.monotonic() >= deadline:
+            ended = OUT_OF_TIME
+            break
+        try:
+            reply = stream(base, {**request, "messages": case.messages, **({"tools": tools} if case.setting == TOOL_CHAT else {})}, deadline)
+        except Exception as error:
+            ended = OUT_OF_TIME if time.monotonic() >= deadline else f"{type(error).__name__}: {error}"
+            break
+        first_replies.setdefault(case.setting, reply)
+        passed = is_right(case.question, reply["content"])
+        right += passed
+        results.append({"setting": case.setting, "kind": case.question.kind, "depths": case.question.depths, "question": case.question.text,
+                        "expected": case.question.answer, "answer": reply["content"][:200], "tools_used": reply["tools_used"], "right": passed,
+                        "first_word_seconds": median_seconds([reply["first_token_seconds"]])})
+        if clearly_failed(right, len(cases) - len(results), len(cases), least_recall):
+            ended = CLEARLY_FAILED
+            break
+    cold = [reply for reply in first_replies.values() if was_read_cold(reply)]
+    fresh = [without_cached_tokens(reply) for reply in cold]
+    counts = {setting: token_total([reply], "prompt_eval_count") for setting, reply in first_replies.items()}
+    return {"length": length, "questions": len(cases), "asked": len(results), "right": right,
+            "prompt_tokens": min(counts.values()) if counts and UNAVAILABLE not in counts.values() else UNAVAILABLE,
+            "prompt_tokens_by_setting": counts,
+            "first_word_seconds": max((round(reply["first_token_seconds"] or reply["wall_seconds"], 3) for reply in cold), default=UNAVAILABLE),
+            "reading_tokens_per_second": shown(prompt_rate(fresh), fresh, "prompt_eval_count", "prompt_eval_duration", show_inputs),
+            "ended": ended, "results": results}
+
+
+def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths: list[int], seed: int, most_seconds: float,
+                 least_recall: float, most_first_word: float, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
+                 show_inputs: bool = False) -> dict:
+    started = time.monotonic()
+    deadline = started + most_seconds
+    request = {"model": model, "think": False, "keep_alive": -1, "truncate": False,
+               "options": {"temperature": 0, "seed": seed, "num_ctx": context, "num_predict": CONTEXT_ANSWER_TOKENS}}
+    rows, ended, characters_per_token = [], "", CHARACTERS_PER_TOKEN
+    try:
+        unload_all(base)
+        call(base, "/api/generate", {"model": model, "keep_alive": -1, "options": {"num_ctx": context}},
+             timeout=max(1, min(TIMEOUT_SECONDS, deadline - time.monotonic())))
+    except Exception as error:
+        lengths, ended = [], f"the model did not load ({type(error).__name__}: {error})"
+    for length in lengths:
+        cases = cases_of(seed, length, system_prompt)
+        largest = max(characters(case.messages, tools if case.setting == TOOL_CHAT else []) for case in cases)
+        if largest / characters_per_token + CONTEXT_ANSWER_TOKENS > context:
+            ended = f"length {length}: does not fit with the tools in a context of {context} tokens"
+            break
+        row = ask_at_length(base, request, length, cases, tools, least_recall, deadline, stop, show_inputs)
+        rows.append(row)
+        print(f"context {model}", json.dumps({**row, "results": len(row["results"])}), file=sys.stderr, flush=True)
+        if row["ended"] or (is_amount(row["first_word_seconds"]) and row["first_word_seconds"] > most_first_word):
+            break
+        if is_amount(row["prompt_tokens"]) and row["prompt_tokens"]:
+            characters_per_token = min(characters(case.messages, []) for case in cases) / row["prompt_tokens"]
+    return {"longest_useful_prompt": longest_useful_prompt(rows, ended, least_recall, most_first_word), "seed": seed, "num_ctx": context,
+            "lengths": rows, "ended": ended, "seconds": round(time.monotonic() - started, 1),
+            "stopped_early": any(row["ended"] == STOP_ASKED for row in rows)}
 
 
 def safe_arithmetic(expression: str) -> str:
@@ -374,6 +487,13 @@ def main() -> int:
     parser.add_argument("--cpu-models", default="qwen3-0.6b-q8:latest", help="models the cpu part runs without a GPU")
     parser.add_argument("--thread-counts", type=thread_counts, default=[0],
                         help="thread counts the cpu part compares, such as 0,4,6 (0 leaves the choice to the engine)")
+    parser.add_argument("--context-models", default="qwen3:14b", help="models the context part looks for the longest useful prompt of")
+    parser.add_argument("--context-lengths", type=context_lengths, default=CONTEXT_LENGTHS, help="text lengths in tokens, such as 2000,8000,32000")
+    parser.add_argument("--context-seed", type=int, default=1, help="the same seed gives the same texts and questions")
+    parser.add_argument("--context-seconds", type=seconds_above_zero, default=CONTEXT_SECONDS, help="the most time the context part takes per model")
+    parser.add_argument("--least-recall", type=share, default=LEAST_RECALL, help="share of right answers a useful length needs")
+    parser.add_argument("--most-first-word-seconds", type=seconds_above_zero, default=MOST_FIRST_WORD_SECONDS,
+                        help="longest wait for the first word at a useful length")
     parser.add_argument("--support", required=True, help="folder with eval_scoring.py, e2e_battery.py and eval_images/")
     parser.add_argument("--system-prompt", required=True)
     parser.add_argument("--tools", required=True, help="the brain's native tool definitions (JSON list)")
@@ -405,6 +525,10 @@ def main() -> int:
     if "cpu" in parts:
         jobs += [(f"cpu:{model}", partial(cpu_speed, base, model, system_prompt, tools, arguments.thread_counts, context, stop,
                                           arguments.show_inputs)) for model in arguments.cpu_models.split(",")]
+    if "context" in parts:
+        jobs += [(f"context:{model}", partial(context_eval, base, model, system_prompt, tools, arguments.context_lengths, arguments.context_seed,
+                                              arguments.context_seconds, arguments.least_recall, arguments.most_first_word_seconds, context, stop,
+                                              arguments.show_inputs)) for model in arguments.context_models.split(",")]
     if "chat" in parts:
         jobs.append((f"chat:{arguments.model}", partial(chat_eval, base, arguments.model, system_prompt, tools, context, stop)))
     if "code" in parts:
