@@ -578,8 +578,33 @@ REFUSALS = [(MADE_UP_REFUSAL.decode().strip(), CACHE_TYPE), ("moe cache is not s
 @pytest.mark.parametrize("refusal, part", REFUSALS)
 @pytest.mark.parametrize("around", ["{}\nneeded 2048 MiB", "card 1 has 300 MiB free\n{}", "{}\n\nneeded 2048 MiB", "{}\n\n \n\nneeded 2048 MiB", "{}\nstopped\nout of device mem",
                                     "failed to allocate a buffer\nstopped\n{}"])
-def test_a_line_beside_the_refusal_that_speaks_of_memory_puts_it_in_doubt(refusal, part, around):
-    assert refused_part(around.format(refusal)) == ""
+def test_a_line_beside_the_refusal_that_speaks_of_memory_does_not_hide_it(refusal, part, around):
+    assert refused_part(around.format(refusal)) == part
+
+
+MODEL_PATHS = ["/x.gguf", "/models/" + "a long name/" * 400 + "x.gguf", "/models/split mode tensor/kv cache/x.gguf", "/models/tensor-split_12B (Q4 K).gguf",
+               "/models/unsupported split mode tensor.gguf", "/models/moe cache is not supported with split mode tensor.gguf",
+               "C:\\models\\x.gguf", "/mod\u00e8les/\u6a21\u578b's \"x\" ....gguf", "/models/out of memory/100 %.gguf"]
+NAMES_THE_PATH = ["failed to create context with model '{}'", "0.00.123.456 E failed to load model, {}", "error: {}"]
+
+
+@pytest.mark.parametrize("refusal, part", REFUSALS)
+@pytest.mark.parametrize("path", MODEL_PATHS, ids=range(len(MODEL_PATHS)))
+def test_a_model_path_beside_a_refusal_neither_hides_it_nor_is_one(refusal, part, path):
+    for names_the_path in (line.format(path) for line in NAMES_THE_PATH):
+        assert refused_part(names_the_path) == ""
+        for lines in ([refusal, names_the_path], [names_the_path, refusal], [names_the_path, refusal, names_the_path], [refusal, "", "stopped", names_the_path]):
+            assert refused_part("\n".join(lines)) == part
+
+
+def test_a_refusal_beside_the_path_of_the_model_is_not_asked_again_after_a_restart(tmp_path):
+    says = (b"runtime_init_from_model: simultaneous use of SPLIT_MODE_TENSOR and KV cache quantization not implemented\n"
+            b"failed to create context with model '/x.gguf'\n")
+    for tried in ([("tensor", "q8_0"), ("layer", "q8_0")], [("layer", "q8_0")]):
+        pool, launcher = split_pool(tmp_path, SplitRuntime(says=says), **BY_TENSOR)
+        load_once(pool)
+        assert launcher.tried == tried
+        pool.shutdown()
 
 
 @pytest.mark.parametrize("refusal, part", REFUSALS)
@@ -594,10 +619,10 @@ def test_memory_spoken_of_elsewhere_in_the_log_leaves_the_refusal_clear(refusal,
 @pytest.mark.parametrize("words", ["12 megs short", "the card has nothing left", "try a smaller context", "3 of 4 tiles placed", "needs 2 GB more",
                                    "\u043d\u0435 \u0445\u0432\u0430\u0442\u0430\u0435\u0442", "100 %", "?", "stopped 1.5 again"])
 @pytest.mark.parametrize("refusal, part", REFUSALS)
-def test_words_nobody_listed_put_a_refusal_in_doubt(refusal, part, words):
-    assert refused_part(refusal) == part
-    for doubtful in (f"{refusal}: {words}", f"{refusal}\n{words}", f"{words}\nstopped\n{refusal}"):
-        assert refused_part(doubtful) == ""
+def test_words_nobody_listed_put_a_refusal_in_doubt_only_on_its_own_line(refusal, part, words):
+    assert refused_part(f"{refusal}: {words}") == ""
+    for clear in (refusal, f"{refusal}\n{words}", f"{words}\nstopped\n{refusal}"):
+        assert refused_part(clear) == part
 
 
 @pytest.mark.parametrize("before", ["0.00.123.456 E ", "E ", "W ", "I ", "D ", "0.00.123.456 "])
@@ -612,18 +637,17 @@ OF_THE_ARGUMENTS = [("error: --cache-type-k q8_0 cannot be used with --split-mod
 
 @pytest.mark.parametrize("refusal, part", OF_THE_ARGUMENTS)
 @pytest.mark.parametrize("around", ["{}\nfreeing 3 buffers", "buffers of 512 tokens\n{}\n0 buffers left",
-                                    "load_backend: loaded CUDA backend\nbuffers: 2\n{}\nfailed to allocate a buffer"])
-def test_a_refusal_of_the_arguments_before_any_loading_is_kept_beside_lines_about_buffers(refusal, part, around):
+                                    "load_backend: loaded CUDA backend\nbuffers: 2\n{}\nfailed to allocate a buffer",
+                                    "loading model\n{}\nfreeing 3 buffers", "failed to allocate 3 buffers\n{}", "CUDA0 buffer size = 12 MiB\n{}",
+                                    "......\n{}\nfreeing 3 buffers", "load_tensors: 3 buffers\n\n\nstopped\nstopped\n{}\nfreeing 3 buffers",
+                                    "Loading model\n{}\nfreeing 3 buffers", "main: load_backend: 3\n{}\nfreeing 3 buffers"])
+def test_a_refusal_of_the_arguments_is_kept_beside_lines_about_buffers(refusal, part, around):
     assert refused_part(around.format(refusal)) == part
 
 
 @pytest.mark.parametrize("refusal, part", OF_THE_ARGUMENTS)
-@pytest.mark.parametrize("around", ["loading model\n{}\nfreeing 3 buffers", "failed to allocate 3 buffers\n{}", "CUDA0 buffer size = 12 MiB\n{}",
-                                    "......\n{}\nfreeing 3 buffers", "load_tensors: 3 buffers\n\n\nstopped\nstopped\n{}\nfreeing 3 buffers",
-                                    "{}: 3 buffers", "main: {}\nfreeing 3 buffers", "Loading model\n{}\nfreeing 3 buffers",
-                                    "main: load_backend: 3\n{}\nfreeing 3 buffers"])
-def test_a_refusal_of_the_arguments_that_is_not_alone_or_comes_after_loading_began_stays_in_doubt(refusal, part, around):
-    assert refused_part(around.format(refusal)) == ""
+def test_a_refusal_of_the_arguments_that_is_not_alone_on_its_line_stays_in_doubt(refusal, part):
+    assert refused_part(f"{refusal}: 3 buffers") == ""
 
 
 def test_a_refusal_of_the_arguments_beside_buffers_is_not_asked_again_after_a_restart(tmp_path):
@@ -671,8 +695,8 @@ def test_an_architecture_that_ends_like_the_expert_cache_does_not_name_one():
 
 
 @pytest.mark.parametrize("dots", ["..", "... 3", "x...", "... stopped"])
-def test_dots_that_are_no_progress_do_not_part_a_log(dots):
-    assert refused_part(f"needed 2048 MiB\n{dots}\n{MADE_UP_REFUSAL.decode()}") == ""
+def test_dots_beside_a_refusal_do_not_hide_it(dots):
+    assert refused_part(f"needed 2048 MiB\n{dots}\n{MADE_UP_REFUSAL.decode()}") == CACHE_TYPE
 
 
 def test_a_lack_of_memory_is_tried_again_after_a_restart(tmp_path):
@@ -753,10 +777,10 @@ def test_a_refusal_at_the_place_where_a_log_is_cut_off_is_in_doubt(tmp_path, ref
     log = tmp_path / "model.log"
     log.write_text("out of memory\n" + "stopped\n" * (64 * 1024 // 8) + refusal)
     assert refused_part(splits.last_part_of(log, 0)) == CACHE_TYPE
-    for rest_of_the_line_before in ("", "ped\n"):
+    for rest_of_the_line_before, part in (("", ""), ("ped\n", CACHE_TYPE)):
         kept = rest_of_the_line_before + refusal
         log.write_text("out of memory\nstop" + kept.ljust(64 * 1024, "\n"))
-        assert refused_part(splits.last_part_of(log, 0)) == ""
+        assert refused_part(splits.last_part_of(log, 0)) == part
 
 
 def test_a_refused_start_reads_no_more_than_the_last_part_of_its_log(tmp_path):
