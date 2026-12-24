@@ -1,4 +1,5 @@
 import json
+from dataclasses import replace
 
 import pytest
 
@@ -121,6 +122,34 @@ def test_a_split_refused_for_one_kind_of_model_is_still_tried_for_another(tmp_pa
     assert "split_mode tensor for mix models" in load_once(pool).plan.split_note
     assert load_once(pool, OTHER).plan.split_note == ""
     assert [last_split(command) for command in launcher.commands] == ["tensor", "layer", "layer", "tensor"]
+    pool.shutdown()
+
+
+CACHE_TYPE_NOT_FOR_THIS_KIND = b"error: SPLIT_MODE_TENSOR and KV cache quantization not implemented for architecture 'mix'\n"
+EXPERT_CACHE_NOT_FOR_THIS_KIND = b"error: moe cache is not supported with split mode tensor for architecture 'mix'\n"
+
+
+def test_a_cache_type_refused_for_one_kind_of_model_is_still_tried_for_another(tmp_path):
+    settings = {"model_settings": {"mix": {"split_mode": "tensor"}, OTHER: {"split_mode": "tensor"}}}
+    pool, launcher = split_pool(tmp_path, SplitRuntime(says=CACHE_TYPE_NOT_FOR_THIS_KIND), **settings)
+    load_once(pool)
+    pool.shutdown()
+    pool, launcher = split_pool(tmp_path, SplitRuntime(refused=()), **settings)
+    assert "cache type q8_0" in load_once(pool).plan.split_note
+    assert load_once(pool, OTHER).plan.split_note == ""
+    assert [last_split(command) for command in launcher.commands] == ["layer", "tensor"]
+    pool.shutdown()
+
+
+def test_an_expert_cache_refused_for_one_kind_of_model_is_still_tried_for_another(tmp_path, known):
+    launcher = NoCacheWithASplit()
+    launcher.says = EXPERT_CACHE_NOT_FOR_THIS_KIND
+    pool, launcher = pool_with_cache(tmp_path, launcher, model_settings={"mix": BY_HAND})
+    assert "split_mode tensor and an expert cache" in ps_entry(load_once(pool))["expert_cache_note"]
+    assert launcher.tried == [("tensor", "64"), ("tensor", None)]
+    plan = pool.plan(pool.store.get(MODEL), None)
+    another = replace(plan, model=pool.store.get(OTHER))
+    assert pool._expert_cache_refusal(plan) != "" and pool._expert_cache_refusal(another) == ""
     pool.shutdown()
 
 

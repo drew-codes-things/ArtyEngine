@@ -30,6 +30,7 @@ NAMES_ANOTHER_CACHE = re.compile(r"unified|offload|shift|reuse|prompt", re.IGNOR
 NAMES_SPLIT_MODE = re.compile(r"split[ _-]?mode", re.IGNORECASE)
 NAMES_A_CONDITION = re.compile(r"cache|kv|\b(?:with|without|when|while|unless|if|and|together|only|requires?|needs?|devices?|gpus?|cards?"
                                r"|(?:this|the) model)\b", re.IGNORECASE)
+NAMES_A_KIND_OF_MODEL = re.compile(r"\b(?:arch(?:itectures?)?|models?|mixtures?)\b", re.IGNORECASE)
 
 
 def part_refused_on(line: str) -> str:
@@ -49,9 +50,19 @@ def messages_in(runtime_log: str) -> Iterator[tuple[str, str]]:
             yield line, "\n".join(lines[max(position - LINES_AROUND, 0):position + LINES_AROUND + 1])
 
 
+def clear_refusals(runtime_log: str) -> list[tuple[str, str]]:
+    return [(part_refused_on(line), line) for line, message in messages_in(runtime_log) if not SPEAKS_OF_ROOM.search(message)]
+
+
 def refused_part(runtime_log: str) -> str:
-    refused = {part_refused_on(line) for line, message in messages_in(runtime_log) if not SPEAKS_OF_ROOM.search(message)}
+    refused = {part for part, _ in clear_refusals(runtime_log)}
     return next((part for part in (EXPERT_CACHE, CACHE_TYPE, SPLIT_MODE) if part in refused), "")
+
+
+def names_one_kind_of_model(runtime_log: str, part: str, architecture: str) -> bool:
+    named = re.compile(rf"(?<![a-z0-9]){re.escape(architecture)}(?![a-z0-9])", re.IGNORECASE) if architecture else NAMES_A_KIND_OF_MODEL
+    return all(NAMES_A_KIND_OF_MODEL.search(line) or named.search(line)
+               for refused, line in clear_refusals(runtime_log) if refused == part)
 
 
 class SplitRefusals:

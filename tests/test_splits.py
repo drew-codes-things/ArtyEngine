@@ -10,7 +10,7 @@ from arty_engine.gpu import Card, GpuMemory
 from arty_engine.model_settings import SPLIT_MODE
 from arty_engine.runner import SPLIT_MODE_VARIABLE, LoadError
 from arty_engine.server import ps_entry
-from arty_engine.splits import SplitRefusals, refused_part
+from arty_engine.splits import SplitRefusals, names_one_kind_of_model, refused_part
 from arty_engine.tuning import CACHE_TYPE, EXPERT_CACHE
 from test_tuning import (CARD_THAT_HOLDS_IT, PINNED, TimedRuntime, load_once, make_pool, save_winner, tried_values, tuned, value_of,
                          why_skipped)
@@ -505,6 +505,22 @@ def test_a_line_beside_the_refusal_that_speaks_of_memory_puts_it_in_doubt(refusa
                                     "needed 2048 MiB\n{0}\nfailed\nstopped\nstarted again\n{0}"])
 def test_memory_spoken_of_elsewhere_in_the_log_leaves_the_refusal_clear(refusal, part, around):
     assert refused_part(around.format(refusal)) == part
+
+
+@pytest.mark.parametrize("line, part, names_one", [
+    ("SPLIT_MODE_TENSOR and KV cache quantization not implemented for architecture 'rwkv7'", CACHE_TYPE, True),
+    ("split mode tensor: kv cache type q8_0 is not supported for arch rwkv7", CACHE_TYPE, True),
+    ("split mode tensor: kv cache type q8_0 is not supported by this model", CACHE_TYPE, True),
+    ("split mode tensor: kv cache type q8_0 is not supported with rwkv7", CACHE_TYPE, True),
+    ("kv cache type q8_0 is not supported with split mode tensor for a mixture of experts", CACHE_TYPE, True),
+    ("moe cache is not supported with split mode tensor for architecture 'rwkv7'", EXPERT_CACHE, True),
+    ("moe cache is not supported with split mode tensor", EXPERT_CACHE, False),
+    ("runtime_init_from_model: simultaneous use of SPLIT_MODE_TENSOR and KV cache quantization not implemented", CACHE_TYPE, False),
+    ("moe cache is not supported with split mode tensor\nkv cache type q8_0 is not supported with split mode tensor by this model",
+     EXPERT_CACHE, False),
+])
+def test_a_refusal_that_names_a_kind_of_model_is_told_from_one_for_all(line, part, names_one):
+    assert refused_part(line) == part and names_one_kind_of_model(line, part, "rwkv7") == names_one
 
 
 def test_a_lack_of_memory_is_tried_again_after_a_restart(tmp_path):

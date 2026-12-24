@@ -44,7 +44,7 @@ from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_libr
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
-from .splits import SplitRefusals, refused_part
+from .splits import SplitRefusals, names_one_kind_of_model, refused_part
 from .store import Model, ModelNotFound, ModelStore, parse_name
 from .timedask import ask_within, seconds_left
 from .translate import THINKING_SWITCH, now_iso
@@ -1778,16 +1778,23 @@ class RunnerPool:
         runtime, mode, cache_types = pair
         if self.refused_splits.holds(runtime, mode, [plan.model.architecture], SPLIT_MODE):
             return whole_split_refusal(mode, plan.model.architecture)
-        return split_refusal(mode, cache_types) if self.refused_splits.holds(*pair) else ""
+        return split_refusal(mode, cache_types) if self._is_refused(plan, pair, CACHE_TYPE) else ""
+
+    def _is_refused(self, plan: LaunchPlan, pair: tuple[str, str, list[str]], part: str) -> bool:
+        runtime, mode, cache_types = pair
+        details = cache_types if part == CACHE_TYPE else []
+        return any(self.refused_splits.holds(runtime, mode, asked, part) for asked in (details, [*details, plan.model.architecture]))
 
     def _expert_cache_refusal(self, plan: LaunchPlan) -> str:
         pair = self._split_pair(plan, split_mode_of(plan)) if self._uses_expert_cache(plan) else None
-        return expert_cache_refusal(pair[1]) if pair and self.refused_splits.holds(*pair[:2], [], EXPERT_CACHE) else ""
+        return expert_cache_refusal(pair[1]) if pair and self._is_refused(plan, pair, EXPERT_CACHE) else ""
 
-    def _note_refusal(self, plan: LaunchPlan, pair: tuple[str, str, list[str]], part: str) -> None:
+    def _note_refusal(self, plan: LaunchPlan, pair: tuple[str, str, list[str]], part: str, runtime_log: str) -> None:
         runtime, mode, cache_types = pair
-        details = {CACHE_TYPE: cache_types, EXPERT_CACHE: [], SPLIT_MODE: [plan.model.architecture]}
-        self.refused_splits.note(runtime, mode, details[part], part)
+        details = cache_types if part == CACHE_TYPE else []
+        if part == SPLIT_MODE or names_one_kind_of_model(runtime_log, part, plan.model.architecture):
+            details = [*details, plan.model.architecture]
+        self.refused_splits.note(runtime, mode, details, part)
 
     def _without_what_is_refused(self, plan: LaunchPlan) -> LaunchPlan:
         return self._without_refused_expert_cache(self._by_layers_if_refused(plan))
@@ -2453,9 +2460,10 @@ class RunnerPool:
                 slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError as error:
                 self._stop(runner)
-                part = refused_part(text_from(log_path, log_offset)) if split_pair and isinstance(error, RunnerExited) else ""
+                runtime_log = text_from(log_path, log_offset) if split_pair and isinstance(error, RunnerExited) else ""
+                part = refused_part(runtime_log)
                 if part:
-                    self._note_refusal(plan, split_pair, part)
+                    self._note_refusal(plan, split_pair, part, runtime_log)
                 if part == EXPERT_CACHE and self._uses_expert_cache(plan):
                     raise ExpertCacheRefused(str(error)) from error
                 raise
