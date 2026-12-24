@@ -572,7 +572,8 @@ follow the projects' own pages and were never tried with the real programs.
   goes through a file only the engine's user can read, deleted when loading ends; `extra-1` and `extra-2` take the key only
   as an argument, so other users of the machine can see it in the list of processes. The engine log hides it. The program
   counts as ready when `/v1/models` answers with the key, another address of the machine gets no connection, a request
-  without the key is refused and one very short chat is answered. Stopping it ends every process it started.
+  without the key is refused and one very short chat is answered. These checks have two minutes together, however slowly
+  an answer comes in, and an answer over 16 MiB is refused. Stopping it ends every process it started.
 - **Going back.** When an extra runtime does not start, does not answer a first short chat after loading, or stops
   answering during a request, the model goes back to the normal runtime, the request is answered there when no part of
   the answer was sent yet, and the engine log says so once. The list keeps the reason under `went_back`; the model stays

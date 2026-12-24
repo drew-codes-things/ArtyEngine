@@ -11,7 +11,6 @@ import subprocess
 import threading
 import time
 import urllib.error
-import urllib.request
 from collections import Counter
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -43,6 +42,7 @@ from .processgroup import ProcessGroup
 from .promptdisk import PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
 from .store import Model, ModelNotFound, ModelStore, parse_name
+from .timedask import ask_within, seconds_left
 from .translate import THINKING_SWITCH, now_iso
 from .tuning import (BATCH, CACHE_TYPE, GUESSING, MEMORY_KEYS, SPEC_TYPE, SPLIT, THREADS, Findings, Limits, Speeds, Stage,
                      TryFailed, TryInterrupted, TunedChoice, TuningRecords)
@@ -999,18 +999,19 @@ class RunnerPool:
 
     def _check_it_answers(self, runner: Runner) -> None:
         body = {"model": runner.name, "messages": [{"role": "user", "content": "hello"}], "max_tokens": 1}
+        ends = time.monotonic() + FIRST_ANSWER_TIMEOUT_SECONDS
         with self.state:
             self.loading[id(runner)] = runner
         try:
-            check_it_is_closed_to_others(runner, body)
-            answer = json.loads(ask_runner(runner, CHAT_ROUTE, body, FIRST_ANSWER_TIMEOUT_SECONDS))
+            check_it_is_closed_to_others(runner, body, ends)
+            answer = json.loads(ask_runner(runner, CHAT_ROUTE, body, seconds_left(ends)))
             if not isinstance(answer, dict) or not answer.get("choices"):
                 raise ValueError("its answer holds no reply")
             self._check_abandoned(runner)
         except LoadAborted:
             self._stop(runner)
             raise
-        except (OSError, ValueError, http.client.HTTPException) as error:
+        except (OSError, ValueError, RecursionError, http.client.HTTPException) as error:
             self._stop(runner)
             self._check_abandoned(runner)
             raise LoadError(f"it started but did not answer: {error}") from error
@@ -2266,10 +2267,9 @@ class RunnerPool:
     @staticmethod
     def answers(runner: Runner) -> bool:
         try:
-            request = urllib.request.Request(f"{runner.base_url}{runner.ready_route}", headers=runner.headers)
-            with urllib.request.urlopen(request, timeout=HEALTH_TIMEOUT_SECONDS) as response:
-                return response.status == 200
-        except (urllib.error.URLError, OSError):
+            ask_within(HEALTH_TIMEOUT_SECONDS, runner.port, runner.ready_route, runner.headers)
+            return True
+        except (OSError, ValueError, http.client.HTTPException):
             return False
 
     def _wait_until_ready(self, runner: Runner, log_path: Path) -> None:
@@ -2416,13 +2416,13 @@ def ask_for_a_first_answer(runner: Runner) -> None:
     ask_runner(runner, path, body, FIRST_ANSWER_TIMEOUT_SECONDS)
 
 
-def check_it_is_closed_to_others(runner: Runner, body: dict) -> None:
+def check_it_is_closed_to_others(runner: Runner, body: dict, ends: float) -> None:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         probe.settimeout(OPEN_PORT_TIMEOUT_SECONDS)
         if probe.connect_ex((ANOTHER_OWN_ADDRESS, runner.port)) == 0:
             raise ValueError("it can be reached from outside this machine")
     try:
-        ask_runner(replace(runner, api_key=""), CHAT_ROUTE, body, FIRST_ANSWER_TIMEOUT_SECONDS)
+        ask_runner(replace(runner, api_key=""), CHAT_ROUTE, body, seconds_left(ends))
     except urllib.error.HTTPError as error:
         if error.code in KEY_REFUSED:
             return
@@ -2431,10 +2431,7 @@ def check_it_is_closed_to_others(runner: Runner, body: dict) -> None:
 
 
 def ask_runner(runner: Runner, path: str, body: dict, timeout: float) -> bytes:
-    request = urllib.request.Request(f"{runner.base_url}{path}", data=json.dumps(body).encode(), headers=runner.headers,
-                                     method="POST")
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read()
+    return ask_within(timeout, runner.port, path, runner.headers, json.dumps(body).encode())
 
 
 def safe_file_name(name: str) -> str:

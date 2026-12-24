@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RECORD, FAULT = "STAND_IN_RECORD", "STAND_IN_FAULT"
 NO_KEY, NEVER_READY, NO_CHAT = "no key", "never ready", "no chat"
+DRIPS, DRIPS_WHEN_ASKED_IF_READY, NESTED = "drips", "drips when asked if ready", "nested"
+DRIP_SECONDS = 0.2
 CHILD = "child"
 
 
@@ -78,6 +80,18 @@ def handler_for(start: dict, fault: str):
             self.end_headers()
             self.wfile.write(data)
 
+        def drip(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            while True:
+                self.wfile.write(b" ")
+                time.sleep(DRIP_SECONDS)
+
+        def answer_nested(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"[" * 1_000_000)
+
         def is_refused(self) -> bool:
             if fault == NO_KEY or self.headers.get("Authorization") == f"Bearer {start['key']}":
                 return False
@@ -86,12 +100,19 @@ def handler_for(start: dict, fault: str):
 
         def do_GET(self):
             if not self.is_refused():
+                if fault == DRIPS_WHEN_ASKED_IF_READY:
+                    self.drip()
                 is_ready = self.path == "/v1/models" and fault != NEVER_READY
                 self.answer(200 if is_ready else 404, {"data": []})
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
             if not self.is_refused():
+                if fault == DRIPS:
+                    self.drip()
+                if fault == NESTED:
+                    self.answer_nested()
+                    return
                 has_chat = self.path == "/v1/chat/completions" and fault != NO_CHAT
                 self.answer(200 if has_chat else 404, {"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
     return Handler
@@ -100,7 +121,7 @@ def handler_for(start: dict, fault: str):
 def main(arguments: list[str]) -> None:
     start = read_start(arguments)
     with open(os.environ[RECORD], "w") as record:
-        json.dump({**start, "arguments": arguments, "child_port": start_child()}, record)
+        json.dump({**start, "arguments": arguments, "pid": os.getpid(), "child_port": start_child()}, record)
     print(f"started with the key {start['key']}", flush=True)
     ThreadingHTTPServer((start["host"], start["port"]), handler_for(start, os.environ.get(FAULT, ""))).serve_forever()
 

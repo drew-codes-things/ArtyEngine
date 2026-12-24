@@ -1,8 +1,10 @@
 import json
 import logging
 import os
+import signal
 import subprocess
 import sys
+import threading
 from dataclasses import replace
 from pathlib import Path
 
@@ -117,6 +119,7 @@ def test_each_recipe_starts_its_program_here_only_with_a_fresh_key_and_ends_all_
 @pytest.mark.parametrize("fault, changes, message", [
     (stand_in_runtime.NO_KEY, {}, "answers without its key"),
     (stand_in_runtime.NO_CHAT, {}, "404"),
+    (stand_in_runtime.NESTED, {}, "did not answer"),
     (stand_in_runtime.NEVER_READY, {"load_timeout_seconds": 4}, "did not finish loading within 4s"),
 ])
 def test_a_program_that_breaks_a_rule_is_ended_and_the_normal_runtime_takes_over(tmp_path, monkeypatch, caplog, fault, changes, message):
@@ -124,6 +127,24 @@ def test_a_program_that_breaks_a_rule_is_ended_and_the_normal_runtime_takes_over
     assert stand_in.load().plan.runtime_name == "default" and message in stand_in.why_it_went_back
     assert is_gone(stand_in.start["port"]) and is_gone(stand_in.start["child_port"])
     assert caplog.text.count("went back to the normal runtime") == 1
+    stand_in.pool.shutdown()
+
+
+@pytest.mark.parametrize("fault", [stand_in_runtime.DRIPS, stand_in_runtime.DRIPS_WHEN_ASKED_IF_READY])
+def test_an_answer_that_never_ends_does_not_keep_the_other_loads_waiting(tmp_path, monkeypatch, fault):
+    monkeypatch.setattr(runner, "FIRST_ANSWER_TIMEOUT_SECONDS", 1)
+    monkeypatch.setattr(runner, "HEALTH_TIMEOUT_SECONDS", 1)
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2", fault, load_timeout_seconds=4)
+    loading = threading.Thread(target=stand_in.load, daemon=True)
+    loading.start()
+    loading.join(12)
+    is_free = stand_in.pool.load_lock.acquire(timeout=0)
+    if not is_free:
+        os.kill(stand_in.start["pid"], signal.SIGKILL)
+        loading.join(12)
+    assert is_free and [loaded.plan.runtime_name for loaded in stand_in.pool.loaded()] == ["default"]
+    assert is_gone(stand_in.start["port"]) and is_gone(stand_in.start["child_port"])
+    stand_in.pool.load_lock.release()
     stand_in.pool.shutdown()
 
 
