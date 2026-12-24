@@ -309,6 +309,10 @@ class LaunchPlan:
         return [path for path in (self.model.model_path, self.model.projector_path, self.draft_path) if path]
 
 
+def without_expert_cache(settings: dict) -> dict:
+    return {key: value for key, value in settings.items() if key != EXPERT_CACHE_MB}
+
+
 def library_folders(plan: LaunchPlan) -> list[str]:
     own_folder = str(Path(plan.runtime.runner_binary).resolve().parent)
     if plan.uses_named_runtime:
@@ -618,14 +622,15 @@ class RunnerPool:
         settings = self.config.settings_for(model.name, self.resolve_name)
         resolve = self.resolve_name
         speculative = SpeculativeSettings() if model.is_embedding or cpu_only else self.config.speculative_for(model.name, resolve)
-        chosen = self._choose_context(model, ctx, settings, speculative, cpu_only, dict(load_options or {}))
+        runtime_name = self.extras.chosen_for(model, cpu_only, resolve) or settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+        sized_by = without_expert_cache(settings) if self.extras.is_extra(runtime_name) else settings
+        chosen = self._choose_context(model, ctx, sized_by, speculative, cpu_only, dict(load_options or {}))
         ctx = chosen.ctx
         load_options = dict(load_options or {})
         if card_shares(settings):
             load_options.pop("main_gpu", None)
         if load_options.get("batch", 0) > ctx:
             load_options["batch"] = ctx
-        runtime_name = self.extras.chosen_for(model, cpu_only, resolve) or settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
         plan = LaunchPlan(model=model, ctx=ctx, speculative=speculative, runtime=self._configured_runtime(runtime_name),
                           runtime_name=runtime_name, cpu_only=cpu_only, settings=settings, load_options=load_options,
                           slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name),
@@ -982,7 +987,8 @@ class RunnerPool:
         kv = self._cache_mb(plan, plan.model)
         if plan.draft_path:
             kv += self._cache_mb(plan, self.store.get(self.resolve_name(plan.speculative.draft)))
-        return int(files / gpu.MIB) + kv + plan.expert_cache_mb + self.config.load_overhead_mb
+        expert_cache_mb = plan.expert_cache_mb if self._uses_expert_cache(plan) else 0
+        return int(files / gpu.MIB) + kv + expert_cache_mb + self.config.load_overhead_mb
 
     def estimate_mb(self, plan: LaunchPlan) -> int:
         if plan.cpu_only:
