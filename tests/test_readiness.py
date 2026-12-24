@@ -207,6 +207,23 @@ def test_the_check_notes_a_cuda_runtime_without_its_libraries(tmp_path, monkeypa
     assert [finding.state for finding in readiness.cuda_library_findings(backend)] == noted
 
 
+def test_the_check_wants_no_cuda_libraries_for_a_runtime_that_is_not_there(tmp_path, monkeypatch):
+    monkeypatch.setattr(readiness.ctypes.util, "find_library", lambda name: None)
+    backend = Backend(name="cuda", reason="test", runner_binary=str(tmp_path / "server"), library_path=())
+    assert readiness.cuda_library_findings(backend) == []
+
+
+def test_the_check_finds_the_cuda_libraries_in_the_runtime_s_own_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(readiness.ctypes.util, "find_library", lambda name: None)
+    release = tmp_path / "release"
+    release.mkdir()
+    for name in ("arty-runtime-server", "libcudart.so.12"):
+        (release / name).touch()
+    (tmp_path / "server").symlink_to(release / "arty-runtime-server")
+    backend = Backend(name="cuda", reason="test", runner_binary=str(tmp_path / "server"), library_path=())
+    assert readiness.cuda_library_findings(backend) == []
+
+
 @pytest.mark.parametrize("card", ["cuda", "vulkan"])
 def test_the_check_says_when_a_card_has_the_processor_s_build(engine, card):
     engine.install_stand_in()
@@ -215,6 +232,22 @@ def test_the_check_says_when_a_card_has_the_processor_s_build(engine, card):
     line = lines_of(finished)["runtime"]
     assert line.startswith("note") and "is the linux-x64 build, for the processor only" in line and f"--platform linux-{card}" in line
     assert "library_path" not in lines_of(finished) and "CUDA runtime" not in finished.stdout
+
+
+def test_the_check_names_the_folder_to_install_into_as_a_shell_takes_it(engine):
+    folder = engine.folder / "my runtime"
+    engine.write_settings(runner_binary=str(folder / "server"))
+    assert f"--dir '{folder}'," in lines_of(engine.check())["runtime"]
+    folder.mkdir()
+    engine.write_settings(runner_binary=str(folder))
+    assert f"--dir '{folder}'," in lines_of(engine.check())["runtime"]
+
+
+@pytest.mark.parametrize("setting", ["store", "state_dir"])
+def test_the_check_says_when_a_folder_is_a_file(tmp_path, setting):
+    (tmp_path / "file").touch(mode=0o755)
+    config = Config(**{"store": str(tmp_path), "state_dir": str(tmp_path), setting: str(tmp_path / "file")})
+    assert [(finding.state, finding.about) for finding in readiness.folder_findings(config)] == [("missing", setting)]
 
 
 def test_the_check_says_what_is_wrong_with_the_settings(engine):

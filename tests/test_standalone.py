@@ -75,6 +75,7 @@ def test_a_missing_runtime_is_said_plainly_and_without_its_path(engine):
     assert status == 500 and "the model runtime could not be started" in message and "arty_engine check" in message
     assert str(engine.folder) not in message and "Errno" not in message
     log = engine.log.read_text()
+    assert f"the model runtime {engine.runtime_folder / 'server'} could not be started: No such file or directory" in log
     assert str(engine.runtime_folder / "server") in log and "Traceback" not in log
 
 
