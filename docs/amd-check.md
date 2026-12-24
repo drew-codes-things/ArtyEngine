@@ -134,7 +134,7 @@ partly on the card, 64 a wrong option, 130 interrupted.
 | `speed-card`, `speed-cpu` (`--speed`) | a prompt of about 1,200 tokens with a reply of up to 128, after one to warm up; three times on the card, once on the CPU | speeds came back, and the line says how many layers ran on the card and on the CPU; `offload-speed-card` and `offload-speed-cpu` check where the layers were |
 | `tune` (`--tune`) | `/api/tune` for the chat model | the tuning was saved, also when nothing was faster (not started with under two minutes left of `--max-minutes`); `offload-tune` wants every layer on the card in every try |
 | `pull-big`, `big-model` (`--big-model`) | pulls the model and asks for the capital of France | it is bigger than the card's memory and the answer says Paris; `offload-big-model` wants some layers on the card and the rest in normal memory |
-| `loaded` | the engine's `/api/ps` | (information) |
+| `loaded` | the engine's `/api/ps` | (information) what is loaded at that moment: after `chat-cpu-only` the chat model is still the copy loaded for the CPU, so its `size_vram` reads 0 |
 | `memory` | the free card memory the engine reads now | (information) |
 | `cleanup` | stops the engine and its runtimes, removes the temporary folder | |
 
