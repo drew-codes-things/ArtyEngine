@@ -2,6 +2,7 @@ from contextlib import suppress
 
 import pytest
 
+import test_guessahead
 import test_tuning
 from arty_engine import expertcache, tuning
 from arty_engine.config import Config
@@ -231,6 +232,17 @@ def test_no_load_waits_while_a_runtime_is_asked(tmp_path, known, monkeypatch, st
     with suppress(LoadTestRefused):
         start(pool)
     assert held == [False]
+    pool.shutdown()
+
+
+def test_the_guess_test_measures_with_the_expert_cache(tmp_path, known):
+    pool, launcher = pool_with(tmp_path, launcher=test_guessahead.GuessingLauncher(test_guessahead.Answers()),
+                               by_hand={CACHE: 64, "cpu_moe": True})
+    test_guessahead.fake_the_machine(pool)
+    measure(pool, pool.store.get(MODEL))
+    commands = [process.arguments for process in launcher.launched]
+    assert {value_of(command, OPTION) for command in commands} == {"64"}
+    assert {test_guessahead.GUESSING in command for command in commands} == {True, False}
     pool.shutdown()
 
 
