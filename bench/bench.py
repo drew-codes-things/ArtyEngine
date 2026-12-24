@@ -58,6 +58,9 @@ MOST_FIRST_WORD_SECONDS = 30
 CONTEXT_ANSWER_TOKENS = 256
 COLD_CACHED_SHARE = 0.1
 ENGINE_S_CHOICE = 0
+SAVE_WAIT_SECONDS = 300
+SAVE_POLL_SECONDS = 2
+FIRST_WORD_TOKENS = 16
 OUT_OF_TIME = "the set time ran out"
 STOP_ASKED = "the stop file appeared"
 CODE_SYSTEM = ("You are a coding assistant working in a project. Change files only with edit_file: copy old_text exactly from the "
@@ -322,6 +325,54 @@ def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths
             "stopped_early": any(row["ended"] == STOP_ASKED for row in rows)}
 
 
+def saved_prompt(base: str, model: str) -> tuple[dict, str]:
+    kept = call(base, "/api/status")["saved_prompts"]
+    entry = next((entry for entry in kept["saved"] if entry["model"] == model), {})
+    return entry, kept["problems"].get(model, "")
+
+
+def wait_for_saved_prompt(base: str, model: str, most_seconds: float, stop: Callable[[], bool]) -> str:
+    ends = time.monotonic() + most_seconds
+    while time.monotonic() < ends and not stop():
+        entry, problem = saved_prompt(base, model)
+        if entry or problem:
+            return problem
+        time.sleep(SAVE_POLL_SECONDS)
+    return "nothing was saved in time"
+
+
+def prompt_eval(base: str, model: str, system_prompt: str, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
+                save_wait: float = SAVE_WAIT_SECONDS) -> dict:
+    def ask(question: str) -> dict:
+        return stream(base, {"model": model, "think": False, "keep_alive": -1, "fixed_prompt": {"messages": 1},
+                             "options": {"temperature": 0, "num_ctx": context, "num_predict": FIRST_WORD_TOKENS},
+                             "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": question}]})
+
+    read, remembered, restored, restore_seconds = [], [], [], []
+    for attempt in range(SPEED_REPEATS):
+        unload_all(base)
+        load_with_context(base, model, context)
+        read.append(ask(f"say hi ({attempt})"))
+        remembered.append(ask(f"say bye ({attempt})"))
+    problem = "" if all(map(was_read_cold, read)) else "the setup was not read afresh"
+    problem = problem or wait_for_saved_prompt(base, model, save_wait, stop)
+    for attempt in range(0 if problem else SPEED_REPEATS):
+        unload_all(base)
+        load_with_context(base, model, context)
+        entry, problem = saved_prompt(base, model)
+        if problem or not entry.get("restored_at"):
+            problem = problem or "the saved setup was not restored"
+            break
+        restore_seconds.append(entry["restore_seconds"])
+        restored.append(ask(f"say thanks ({attempt})"))
+    entry = saved_prompt(base, model)[0]
+    first_words = {name: median_seconds(reply["first_token_seconds"] for reply in replies)
+                   for name, replies in (("read", read), ("memory", remembered), ("disk", restored))}
+    return {"tokens": entry.get("tokens"), "size_bytes": entry.get("size_bytes"), "read_seconds": entry.get("read_seconds"),
+            "restore_seconds": median_seconds(restore_seconds), "first_word_seconds": first_words, "problem": problem,
+            "stopped_early": stop()}
+
+
 def safe_arithmetic(expression: str) -> str:
     def evaluate(node):
         if isinstance(node, ast.Expression):
@@ -531,6 +582,8 @@ def main() -> int:
                         help="longest wait for the first word at a useful length")
     parser.add_argument("--context-from-engine", action="store_true",
                         help="the context part asks with the context the engine itself chooses for the model, not --num-ctx")
+    parser.add_argument("--prompt-models", default="qwen3:14b",
+                        help="models the prompt part reads the system prompt with, afresh, from memory and from disk")
     parser.add_argument("--support", required=True, help="folder with eval_scoring.py, e2e_battery.py and eval_images/")
     parser.add_argument("--system-prompt", required=True)
     parser.add_argument("--tools", required=True, help="the brain's native tool definitions (JSON list)")
@@ -567,6 +620,8 @@ def main() -> int:
                                               arguments.context_seconds, arguments.least_recall, arguments.most_first_word_seconds,
                                               ENGINE_S_CHOICE if arguments.context_from_engine else context, stop,
                                               arguments.show_inputs)) for model in arguments.context_models.split(",")]
+    if "prompt" in parts:
+        jobs += [(f"prompt:{model}", partial(prompt_eval, base, model, system_prompt, context, stop)) for model in arguments.prompt_models.split(",")]
     if "chat" in parts:
         jobs.append((f"chat:{arguments.model}", partial(chat_eval, base, arguments.model, system_prompt, tools, context, stop)))
     if "code" in parts:

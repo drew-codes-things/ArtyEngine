@@ -62,6 +62,11 @@ same texts and questions.
 
 Results of real runs are in [tested-on.md](tested-on.md).
 
+`--parts prompt` (not run unless asked for) times the first word of a chat with the `--system-prompt`, for each model in
+`--prompt-models`: read afresh, from memory, and after a new load that took the saved state back from disk. The model needs
+[`prompt_on_disk`](configuration.md#the-fixed-prompt-on-disk). The restore happens in the load, so `restore_seconds` comes on top
+of the first word from disk. `problem` says why there is nothing to compare.
+
 `slice-engine.sh` starts the bench engine as `arty-engine-test` through `engine-restart.sh` and benches the address
 in that config's `listen` (`127.0.0.1:11439` in `engine-test.json`, so the live engine on 11438 keeps serving). It
 stops without benching when that port already answers before the start, when the unit is not running, or when the
