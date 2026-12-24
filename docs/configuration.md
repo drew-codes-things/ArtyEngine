@@ -582,7 +582,9 @@ follow the projects' own pages and were never tried with the real programs.
   the answer was sent yet, and the engine log says so once. The list keeps the reason under `went_back`; the model stays
   on the normal runtime until you pick the extra one again. A runtime that hangs while loading is given
   `load_timeout_seconds` first. An error answer to a single request does not count as a failure of the runtime.
-- Only plain chat models can use one: no embeddings, no image projector, no adapters. `model_settings` such as
+- Only plain chat models can use one: no embeddings, no image projector, no adapters. Only chats are answered
+  (`/api/chat`, `/api/generate` without `raw` or `suffix`, `/v1/chat/completions`); everything else that needs the
+  model's runtime, such as raw prompts, `/v1/completions` or `/tokenize`, answers 501. `model_settings` such as
   `gpu_layers` and `extra_args` are not passed on.
 
 The list is `arty_engine/extra_runtimes.json`. Every requirement there names the page of the official project it comes

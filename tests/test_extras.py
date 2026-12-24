@@ -381,6 +381,22 @@ def test_a_runtime_that_stops_answering_during_a_chat_is_replaced_and_the_chat_i
     assert "stopped answering" in went_back(engine.engine.pool)[MODEL]
 
 
+@pytest.mark.parametrize("route, body", [
+    ("/api/generate", {"prompt": "x", "raw": True, "stream": False}), ("/api/generate", {"prompt": "x", "raw": True}),
+    ("/api/generate", {"prompt": "x", "suffix": "y", "stream": False}),
+    ("/api/chat", {"messages": [{"role": "user", "content": "x"}], "_debug_render_only": True}),
+    ("/v1/completions", {"prompt": "x"}), ("/completion", {"prompt": "x"}), ("/infill", {"input_prefix": "x"}),
+    ("/tokenize", {"content": "x"}), ("/v1/responses", {"input": "x"}),
+])
+def test_a_request_that_is_no_chat_is_refused_on_an_extra_runtime_and_not_sent_to_it(engine, route, body):
+    change(engine, action="install", id="extra-1", agreed=True)
+    change(engine, action="use", id="extra-1", model=MODEL)
+    status, answer = error_of(lambda: http_json(f"{engine.url}{route}", {"model": MODEL, **body}))
+    assert status == 501 and "only answers chats" in json.dumps(answer)
+    assert {request["path"] for request in engine.launcher.launched[-1].server.requests} == {"/v1/chat/completions"}
+    assert went_back(engine.engine.pool) == {}
+
+
 def config_file(tmp_path, **changes):
     path = tmp_path / "engine.json"
     path.write_text(json.dumps(settings(tmp_path, **changes)))

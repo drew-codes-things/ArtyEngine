@@ -479,6 +479,12 @@ def open_upstream(url: str, body: dict, headers: dict | None, timeout: int, turn
     return urllib.request.urlopen(urllib.request.Request(url, data=data, headers=headers, method="POST"), timeout=timeout)
 
 
+def runner_address(runner: Runner, route: str) -> str:
+    if refusal := runner.refusal_of(route):
+        raise ApiError(NOT_IMPLEMENTED, refusal)
+    return f"{runner.base_url}{route}"
+
+
 def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, headers: dict | None = None,
               turn: Turn | None = None) -> dict:
     try:
@@ -1182,7 +1188,7 @@ def make_handler(engine: Engine):
             body = translate.render_body(request, model, engine.refuse_unserved_chat(model, request))
             options = translate.merged_options(model.params, request.get("options"))
             rendered = engine.with_runner(model, options, keep_alive, lambda runner, load_seconds: post_json(
-                f"{runner.base_url}/apply-template", body, headers=runner.headers), holder=self._holder())
+                runner_address(runner, "/apply-template"), body, headers=runner.headers), holder=self._holder())
             info = {"rendered_template": rendered.get("prompt", "")}
             images = translate.image_count(request.get("messages"))
             if images:
@@ -1231,7 +1237,7 @@ def make_handler(engine: Engine):
             started = time.monotonic()
 
             def run(runner: Runner, load_seconds: float):
-                url = f"{runner.base_url}{'/infill' if fill_in else '/completion'}"
+                url = runner_address(runner, "/infill" if fill_in else "/completion")
                 if not stream:
                     self._send_json(200, translate.raw_reply(
                         model.name, post_json(url, body, headers=runner.headers, turn=turn), load_seconds, started))

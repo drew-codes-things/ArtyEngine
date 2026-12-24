@@ -377,6 +377,11 @@ class Runner:
     slots: int = 1
     is_extra: bool = False
 
+    def refusal_of(self, route: str) -> str:
+        if not self.is_extra or route == CHAT_ROUTE:
+            return ""
+        return f"{self.name} runs on {self.plan.runtime_name}, which only answers chats; {route} needs the normal runtime"
+
     @property
     def ready_route(self) -> str:
         return MODELS_ROUTE if self.is_extra else HEALTH_ROUTE

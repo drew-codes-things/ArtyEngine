@@ -269,6 +269,8 @@ def runner_message(error: urllib.error.HTTPError) -> str:
 
 
 def runner_call(runner, path: str, body=None, method: str | None = None, turn=None):
+    if refusal := runner.refusal_of(path):
+        raise RelayError(HTTPStatus.NOT_IMPLEMENTED, refusal)
     data = json.dumps(body).encode() if body is not None else None
     request = urllib.request.Request(f"{runner.base_url}{path}", data=data, method=method or ("POST" if data is not None else "GET"),
                                      headers=runner.headers)
