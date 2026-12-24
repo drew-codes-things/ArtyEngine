@@ -35,6 +35,7 @@ FINDS_PROGRAMS = "env"
 ENVIRONMENT_FILE, BASE_FOLDER = "pyvenv.cfg", "home"
 ACCOUNT_SOURCES = Path("/etc/nsswitch.conf")
 FULLY_LISTED_SOURCES = {"files", "compat", "systemd"}
+MERGES_GROUPS = "[SUCCESS=merge]"
 ACCESS_LISTS = {"system.posix_acl_access", "system.nfs4_acl"}
 
 
@@ -114,7 +115,7 @@ def windows_sddl(path: Path) -> str:
 
 def every_account_is_listed() -> bool:
     lines = (line.partition("#")[0].partition(":") for line in ACCOUNT_SOURCES.read_text(errors="replace").splitlines())
-    sources = {name.strip(): set(words.split()) for name, _, words in lines}
+    sources = {name.strip(): set(words.replace(MERGES_GROUPS, " ").split()) for name, _, words in lines}
     sources.setdefault("initgroups", sources.get("group"))
     return all(sources.get(kind) and sources[kind] <= FULLY_LISTED_SOURCES for kind in ("passwd", "group", "initgroups"))
 
