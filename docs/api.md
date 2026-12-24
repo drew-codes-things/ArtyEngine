@@ -77,6 +77,7 @@ file and the chat template the engine uses for it:
 | `context_length` | The longest context it was made for, `null` when the file does not say |
 | `quantization` | The format of its weights, `null` when the file does not say |
 | `chat_template` | Whether the engine has a chat template for it |
+| `prediction_layers` | How many extra layers that predict further tokens the file carries, `0` for none ([what they are for](configuration.md#guessing-ahead)) |
 
 The engine then answers 400, before loading anything, to a request the model cannot serve: pictures, sound or tools to
 a model without them, text requests to an embedding, reranking or speech model, and embeddings from a reranking model.

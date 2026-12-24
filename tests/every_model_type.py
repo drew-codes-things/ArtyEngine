@@ -18,7 +18,7 @@ SOUND_PROJECTOR = {"general.architecture": "clip", "clip.has_audio_encoder": Tru
 PICTURE_AND_SOUND_PROJECTOR = {**PICTURE_PROJECTOR, **SOUND_PROJECTOR}
 
 NOTHING = {"type": "dense", "vision": False, "tools": False, "thinking": False, "embedding": False, "reranker": False,
-           "speech": False, "context_length": 8192, "quantization": "Q8_0", "chat_template": True}
+           "speech": False, "context_length": 8192, "quantization": "Q8_0", "chat_template": True, "prediction_layers": 0}
 EXPECTED_RECORDS = {
     "plain:1": NOTHING,
     "bare:1": {**NOTHING, "chat_template": False},

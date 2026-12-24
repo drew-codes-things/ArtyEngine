@@ -18,6 +18,7 @@ LARGEST_WHOLE_NUMBER = 2 ** 63
 INLINE_VISION_PREFIXES = ("v.", "mm.")
 PER_LAYER_EMBEDDING_MARKER = "per_layer_token_embd"
 EXPERT_MARKER = "_exps"
+PREDICTION_LAYER_MARKER = ".nextn."
 DEFAULT_ALIGNMENT = 32
 TENSOR_TYPE_BYTES = 4
 TENSOR_TYPE_AND_OFFSET_BYTES = TENSOR_TYPE_BYTES + 8
@@ -46,6 +47,7 @@ class GgufInfo:
     has_inline_vision: bool = False
     per_layer_embedding_bytes: int = 0
     expert_bytes: int = 0
+    has_prediction_tensors: bool = False
 
     @property
     def architecture(self) -> str:
@@ -56,6 +58,10 @@ class GgufInfo:
 
     def arch_number(self, suffix: str) -> int:
         return whole_number(self.arch_value(suffix))
+
+    @property
+    def prediction_layers(self) -> int:
+        return max(self.arch_number("nextn_predict_layers"), 0) if self.has_prediction_tensors else 0
 
     @property
     def chat_template(self) -> str:
@@ -177,6 +183,7 @@ def _read_header(path: Path, handle: BinaryIO) -> GgufInfo:
     for _ in range(tensor_count):
         name = reader.string("tensor name", MOST_KEY_BYTES)
         info.has_inline_vision = info.has_inline_vision or name.startswith(INLINE_VISION_PREFIXES)
+        info.has_prediction_tensors = info.has_prediction_tensors or PREDICTION_LAYER_MARKER in name
         dimensions = reader.scalar(UINT32)
         if dimensions > MOST_TENSOR_DIMENSIONS:
             raise GgufError(f"a tensor in the GGUF header has {dimensions} dimensions; "
