@@ -266,6 +266,19 @@ def test_fewer_slots_stay_on_layers_and_say_why(tmp_path):
     pool.shutdown()
 
 
+@pytest.mark.parametrize("winner, starts", [({}, [("tensor", UNTUNED)]), (SMALL_BATCH, [("tensor", "256"), ("tensor", UNTUNED)])])
+def test_a_load_that_takes_too_long_never_falls_back_to_layers(tmp_path, winner, starts):
+    pool, launcher = split_pool(tmp_path, TimedRuntime(loading_when=lambda arguments: last_split(arguments) == "tensor"),
+                                load_timeout_seconds=1, **BY_TENSOR)
+    if winner:
+        save_winner(pool, winner)
+    with pytest.raises(LoadError, match="did not finish loading within 1s"):
+        load_once(pool)
+    assert [(last_split(command), value_of(command, "-ub")) for command in launcher.commands] == starts
+    assert not (tmp_path / REFUSED_FILE).exists()
+    pool.shutdown()
+
+
 def test_one_chosen_card_of_two_is_the_only_one(tmp_path):
     pool, launcher = split_pool(tmp_path, TimedRuntime(fails=lambda arguments: True), extra_args={"mix": ["-sm", "tensor"]},
                                 model_settings={"mix": {"gpu": "GPU-aa"}})
