@@ -21,6 +21,8 @@
 | `queue_limit` | `256` | How many requests may wait for a slot, over all models; one more answers 429. Waiting background requests don't count against a voice or chat request |
 | `background_wait_seconds` | `600` | After waiting this long a request moves up one step (background to chat, chat to voice) |
 | `stop_background_for_urgent` | `false` | Stop a background answer when a voice or chat request needs its slot ([below](#slots-the-queue-and-priority)) |
+| `carry_on_wait_seconds` | `3600` | How long an answer with `carry_on` may wait in all before it ends with an error ([below](#guests)) |
+| `guests` | `{}` | A door of its own for guests, off while empty ([below](#the-guests-door)) |
 | `voice_callers` | `[]` | Addresses or networks (`"192.0.2.7"`, `"192.0.2.0/24"`) whose requests may claim `voice` ([below](#slots-the-queue-and-priority)) |
 | `owner_key_file` | empty | A file holding only the owner's key, readable by its owner alone (`chmod 600`); a request that carries the key may claim `voice`, and with `api_keys` set the key opens every route ([how](security.md#which-key-counts)) |
 | `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
@@ -850,6 +852,51 @@ background answer, stops that answer ([what the caller sees](api.md#priority-and
 answer goes first. A background request that has moved up a step is not stopped. Embeddings and reranking are never
 stopped. An answer is stopped between two pieces of text, so while the runtime is still reading a long prompt of a
 streamed answer the stop takes effect at the first piece.
+
+### Guests
+
+A guest is a background request that asks for [`carry_on`](api.md#answers-that-carry-on), or any request through the
+guests' door. Guests get what nobody else needs:
+
+- Every other request goes first, background work too. One that finds the slots full stops the guest's answer, whatever
+  `stop_background_for_urgent` says, also while the runtime still reads the guest's prompt. A guest starts or goes on
+  once nobody else has waited or finished for a second, so a chat with short pauses is not made to wait between its
+  requests.
+- The stopped answer keeps its text and goes on from there by itself. It is ahead of guests that have not begun yet.
+  The runtime keeps the prompt cache as it does for any request (`cache_ram_mb`), so usually only a little is read again.
+- A guest never moves up a step, so `background_wait_seconds` does not count for it. Instead it gives up: when it has
+  waited `carry_on_wait_seconds` in all, its answer ends with an error (503) that says so. After an hour of steady use
+  by the owner, with the default, a guest has therefore got an error and not a turn; the owner has not waited for it.
+
+With more than one slot, a guest runs beside other requests as long as a slot is free.
+
+### The guests' door
+
+`guests` opens a second address for programs of other people. It serves `GET /v1/models` and
+`POST /v1/chat/completions` and nothing else:
+
+```json
+"guests": {"listen": "127.0.0.1:11439", "models": ["qwen3:14b"], "key_file": "/srv/ai/arty-engine/guests.key"}
+```
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `listen` | needed | Address and port of the door, not those of `listen` |
+| `models` | needed | The installed models guests may use; no others are listed or named. A model that isn't loaded makes the engine swap, so name the one that is loaded anyway |
+| `key_file` or `key_env` | one is needed | A file with the guests' key, readable by its owner alone (`chmod 600`), or a variable with it. At least 16 characters. The file is read for every request, so a new key counts at once. A key in the config itself is refused |
+| `max_body_bytes` | `1048576` | Largest request |
+| `max_tokens` | `4096` | Longest answer, thinking included; a request for more gets this much |
+| `max_per_caller` | `4` | Requests from one address at the same time, waiting ones included |
+| `max_requests` | `8` | Requests of all guests at the same time |
+| `max_seconds` | `870` | Longest time for an answer, waiting included; after it the answer ends with a 503 |
+
+A request through the door is always a guest, whatever it claims. The engine builds the request anew from the fields it
+knows and answers 400 to the others, such as grammars, slots, cache settings, files and pictures. The answer holds the
+text, the thinking, the tool calls and the three token counts, without timings, and errors in general words only.
+Instructions that belong to a model itself go to guests' requests too, so name no model whose instructions are private.
+[Security notes](security.md#the-guests-door) says what the door does not protect against. If the door can't open, for
+want of a key or because the port is taken, the engine logs it and runs without; `/api/status` says why, and
+`--check-config` looks at the key.
 
 `"parallel": "auto"` picks the slots when a model loads: as many as fit in the free memory with the engine's own
 memory estimate, at most 4, each with the context one slot would have had (the runtime is given that context times

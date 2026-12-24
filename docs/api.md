@@ -3,7 +3,7 @@
 | Endpoint | In the engine |
 |---|---|
 | `GET /`, `HEAD /` | Answers that the engine is running |
-| `GET /api/version` | The engine's own version |
+| `GET /api/version` | The engine's own version; `carries_on` is true when it knows [`carry_on`](#answers-that-carry-on) |
 | `GET /api/tags` | Every model in the store and in `model_roots`, minus `internal_models`, then the `remote/` models of `remote_models` |
 | `GET /api/ps` | Loaded models, their context and VRAM, and the runtime each one runs on: `runtime` (`default`, or the name `named_runtimes` gives it) and `runtime_release` (the release folder it was installed into, or `external`); `context_origin` (`request`, `setting`, `model`, `auto` or `default`), `context_free_mb`, `context_placement` and `context_note` say how `context_length` (the context of one chat) was chosen; `slots` and `slots_note` say how many requests it answers at once ([configuration.md](configuration.md#automatic-context-size)); `split_note` says when and why a model is split by layers against its `split_mode`, `expert_cache_note` when it runs without its `expert_cache_mb` ([configuration.md](configuration.md#how-a-model-is-split-over-cards)); `processor` holds the thread counts, the processor library and why ([configuration.md](configuration.md#models-on-the-processor)) |
 | `POST /api/show` | Details, parameters, template, capabilities, model info, and `runnable` |
@@ -175,6 +175,29 @@ With `stop_background_for_urgent`, a stopped background answer says so, and the 
 - A streamed `/completion`, `/v1/responses` or `/v1/messages` answer ends with an `event: error` whose message starts
   with `preempted`.
 - An answer that is not streamed is a 503 whose error message starts with `preempted`; no part of it is delivered.
+
+### Answers that carry on
+
+A `background` request to `/api/chat`, `/api/generate` or `/v1/chat/completions` may add `"carry_on": true`. It then is a
+[guest](configuration.md#guests): any other request that needs its slot stops it, and the answer goes on by itself from
+the text it had. The caller gets one whole answer, streamed or not. `max_tokens` and `num_predict` count over the whole
+answer, and so does the usage. Without `"priority": "background"` the field has no effect. With `n` above 1, `logprobs`,
+a `raw` prompt or on another route it answers 400.
+
+- While a streamed answer waits, `/api/chat` and `/api/generate` send a line without text and with `"paused": true` at
+  once and every 10 seconds, then one with `"paused": false`. `/v1/chat/completions` sends the comments `: waiting` and
+  `: going on`, which clients skip. An answer that isn't streamed just takes longer.
+- Tool calls are streamed whole. A half-written call is written again from its beginning.
+- Some answers can't go on from the middle: those with a `response_format`, a required tool call, pictures or
+  fields the engine doesn't know, and those of models that mark their thinking or tool calls in another way than
+  `<think>` and `<tool_call>`. The engine begins them again. To keep words from arriving twice, such an answer is
+  streamed only once it is complete.
+- When the answer has waited `carry_on_wait_seconds` in all, or the engine stops, it ends with a 503, or with an
+  error in the stream if that has begun.
+
+`guests` in `/api/status` has `door` (`state` is `off`, `open` or `closed`, then with `why`; and the number of `requests`
+inside) and `answers`, one entry per guest: `state` (`running`, `waiting` or `stopped`), `model`, `seconds` since it was
+asked, `waited_seconds`, how many `stops` it had and how often it was `begun_again`. It never holds any text.
 
 `/api/status` has `queue`: `running` and `waiting` counted by kind, `longest_wait_seconds` and `queue_limit`, with
 nothing from the requests themselves.

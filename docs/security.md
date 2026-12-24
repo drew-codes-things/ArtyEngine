@@ -77,6 +77,18 @@ never logged. With `api_keys` set the owner's key counts here from either header
 Naming a loopback address lets every program on the machine claim it, and every proxy or tunnel on it that adds no
 `Forwarded`, `X-Forwarded-*`, `X-Real-IP` or `Via` header.
 
+## The guests' door
+
+The [door](configuration.md#the-guests-door) has a key of its own, compared in constant time and never logged. That key
+opens nothing on the engine's own address, but an engine without `api_keys` needs no key there at all, so keep that
+address out of guests' reach. The door speaks plain HTTP: put it on this machine or a network you trust, or behind
+something that adds TLS. Requests with the `Origin` of another web page, and on a loopback address those for another
+`Host`, are refused as on the engine's own address.
+
+Everyone with the key is one group: the limit per caller goes by address, so callers behind one address share it. What
+guests write goes to the same runtime process as everything else, and guests can tell from the speed of answers
+whether the machine is in use.
+
 ## Extra runtimes
 
 An [extra runtime](configuration.md#extra-runtimes) is another project's program, and it runs with the engine's rights.
