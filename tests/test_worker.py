@@ -1,6 +1,7 @@
 import argparse
 import json
 import logging
+import os
 import signal
 import socket
 import struct
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from arty_engine import worker
+from arty_engine.stopping import StopSignals
 from arty_engine.worker import CACHE_VARIABLE, WorkerConfig, is_allowed, load_worker_config, networks, run, worker_arguments
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -231,6 +233,70 @@ def test_ctrl_c_stops_the_worker_command_without_a_traceback(fake_worker):
         if worker_command.poll() is None:
             worker_command.kill()
     assert worker_command.returncode == 0 and "Traceback" not in output
+
+
+def is_running(pid: int) -> bool:
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[0] != "Z"
+    except OSError:
+        return False
+
+
+@pytest.mark.parametrize("later_signals", [1, 2])
+@pytest.mark.parametrize("stopping_signal", [signal.SIGTERM, signal.SIGINT])
+def test_a_second_signal_ends_a_worker_that_is_slow_to_stop(tmp_path, fake_worker, stopping_signal, later_signals):
+    asked = tmp_path / "asked-to-stop"
+    fake_worker.write_text(FAKE_WORKER.replace("listener.listen(8)\n", "listener.listen(8)\nimport signal\n"
+                           f"signal.signal(signal.SIGTERM, lambda *_: open({str(asked)!r}, 'w').write(str(os.getpid())))\n"))
+    port = free_port()
+    command = subprocess.Popen([sys.executable, "-m", "arty_engine", "worker", "--listen", f"127.0.0.1:{port}",
+                                "--worker-binary", str(fake_worker)], cwd=REPOSITORY, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    try:
+        assert "rpc worker on" in command.stdout.readline()
+        wait_until(lambda: port_answers(port))
+        command.send_signal(stopping_signal)
+        wait_until(lambda: asked.exists() and asked.read_text())
+        began = time.monotonic()
+        for _ in range(later_signals):
+            command.send_signal(stopping_signal)
+            time.sleep(0.02)
+        command.wait(timeout=20)
+        took = time.monotonic() - began
+        left = is_running(int(asked.read_text()))
+    finally:
+        command.kill()
+        command.stdout.close()
+        if asked.exists() and is_running(int(asked.read_text())):
+            os.kill(int(asked.read_text()), signal.SIGKILL)
+    assert not left and command.returncode == 0 and took < worker.STOP_GRACE_SECONDS / 2
+
+
+def test_a_signal_while_the_worker_is_being_started_leaves_nothing(tmp_path, fake_worker):
+    signals, launched = StopSignals(), []
+
+    def launcher(arguments, **options):
+        launched.append(subprocess.Popen(arguments, **options))
+        signals.take()
+        return launched[0]
+    try:
+        with pytest.raises(SystemExit):
+            run(WorkerConfig(listen=f"127.0.0.1:{free_port()}", worker_binary=str(fake_worker)), launcher=launcher, signals=signals)
+        assert launched[0].poll() is not None
+    finally:
+        launched[0].kill()
+        launched[0].wait()
+
+
+def port_answers(port: int) -> bool:
+    with socket.socket() as probe:
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
+def wait_until(is_true, seconds: float = 20) -> None:
+    ends = time.monotonic() + seconds
+    while not is_true():
+        assert time.monotonic() < ends
+        time.sleep(0.02)
 
 
 class EchoServer:

@@ -3,7 +3,6 @@ import ipaddress
 import json
 import logging
 import os
-import signal
 import socket
 import subprocess
 import sys
@@ -16,6 +15,7 @@ from . import wsl
 from .rpc import check_address, split_address
 from .runtime import WORKER, locate_binary
 from .scrub import LIBRARY_WORD
+from .stopping import StopSignals, end_process
 
 log = logging.getLogger("arty-engine.worker")
 
@@ -286,17 +286,6 @@ def wait_for_port(port: int, process: subprocess.Popen) -> None:
     raise RuntimeError(f"the runtime worker did not open port {port} within {START_SECONDS} s")
 
 
-def stop(process: subprocess.Popen) -> None:
-    if process.poll() is not None:
-        return
-    process.terminate()
-    try:
-        process.wait(timeout=STOP_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait()
-
-
 def refuse_unless_meant(config: WorkerConfig) -> None:
     if config.open_to_the_network and not config.open:
         raise RuntimeError(OPEN_REFUSAL.format(listen=config.listen))
@@ -309,7 +298,8 @@ def warn_when_open(config: WorkerConfig) -> None:
         log.warning(NO_AUTHENTICATION_WARNING.format(listen=config.listen))
 
 
-def run(config: WorkerConfig, launcher=subprocess.Popen, ready=None) -> int:
+def run(config: WorkerConfig, launcher=subprocess.Popen, ready=None, signals: StopSignals | None = None) -> int:
+    signals = signals or StopSignals()
     binary = locate_binary(config.worker_binary, WORKER)
     if not Path(binary).is_file():
         raise RuntimeError(f"no runtime worker at {config.worker_binary}; install the runtime (python3 -m arty_engine runtime install) "
@@ -318,9 +308,10 @@ def run(config: WorkerConfig, launcher=subprocess.Popen, ready=None) -> int:
     warn_when_open(config)
     gated = bool(config.allowed_clients)
     host, port = (LOOPBACK, free_loopback_port()) if gated else (config.host, config.port)
-    process = launcher(worker_arguments(binary, host, port, config), env=worker_environment(binary, config))
-    gate = None
+    process = gate = None
     try:
+        with signals.held():
+            process = launcher(worker_arguments(binary, host, port, config), env=worker_environment(binary, config))
         if gated:
             wait_for_port(port, process)
             gate = Gate(config.host, config.port, port, networks(config.allowed_clients))
@@ -334,9 +325,11 @@ def run(config: WorkerConfig, launcher=subprocess.Popen, ready=None) -> int:
             ready(gate)
         return wait_for_either(process, gate)
     finally:
+        signals.is_stopping = True
         if gate:
             gate.close()
-        stop(process)
+        if process and process.poll() is None:
+            end_process(process, STOP_GRACE_SECONDS, signals)
 
 
 def wait_for_either(process: subprocess.Popen, gate: Gate | None) -> int:
@@ -368,10 +361,6 @@ def with_flags(config: WorkerConfig, arguments: argparse.Namespace) -> WorkerCon
     return replace(config, **changes)
 
 
-def exit_on_terminate(*_) -> None:
-    raise SystemExit(0)
-
-
 def main(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="arty-engine worker",
                                      description="Share this machine's GPU and memory with an ArtyEngine over RPC")
@@ -393,10 +382,10 @@ def main(argv: list[str]) -> int:
     except (OSError, ValueError) as error:
         print(f"worker not started: {error}", file=sys.stderr)
         return 2
-    signal.signal(signal.SIGTERM, exit_on_terminate)
-    signal.signal(signal.SIGINT, exit_on_terminate)
+    signals = StopSignals()
+    signals.listen()
     try:
-        return run(config)
+        return run(config, signals=signals)
     except (RuntimeError, OSError) as error:
         log.error("%s", error)
         return 1
