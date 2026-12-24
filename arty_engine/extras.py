@@ -283,6 +283,10 @@ class ExtraRuntimes:
             return ""
         return choice["runtime"]
 
+    def has_gone_back(self, model_name: str, resolve) -> bool:
+        choice = configured_for(self.choices, model_name, resolve)
+        return self.is_on and bool(choice) and bool(choice["went_back"])
+
     def go_back(self, model_name: str, runtime_id: str, why: str, resolve) -> None:
         with self.lock:
             choice = configured_for(self.choices, model_name, resolve)

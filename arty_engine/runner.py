@@ -875,7 +875,12 @@ class RunnerPool:
         if not self._uses_expert_cache(plan):
             return plan
         flag, problem = self._expert_cache_option(plan)
-        if problem := problem or self._expert_cache_obstacle(plan):
+        problem = problem or self._expert_cache_obstacle(plan)
+        if problem and self.extras.has_gone_back(plan.model.name, self.resolve_name):
+            log.warning("%s went back to the normal runtime and loads there without %s %d: %s", plan.model.name, EXPERT_CACHE_MB,
+                        plan.expert_cache_mb, problem)
+            return replace(plan, settings=without_expert_cache(plan.settings))
+        if problem:
             raise LoadError(f"{plan.model.name} cannot be loaded with {EXPERT_CACHE_MB} {plan.expert_cache_mb} in model_settings: "
                             f"{problem}")
         return replace(plan, expert_cache_flag=flag)

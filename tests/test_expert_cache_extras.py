@@ -1,11 +1,14 @@
+import logging
+
 import pytest
 
+from arty_engine import expertcache, tuning
 from fake_runner import FakeLauncher
-from test_expert_cache import CACHE, pool_with
+from test_expert_cache import CACHE, pool_with, times_asked
 from test_expert_cache_options import HELP, HELP_WITHOUT, OPTION, known
 from test_extras import (CHAT, extras_on, folders_need_no_sync, is_extra_launch, new_files_are_closed_to_others,
                          went_back)
-from test_tuning import MIX, MODEL, OTHER, load_once
+from test_tuning import MIX, MODEL, OTHER, load_once, value_of
 
 __all__ = ["folders_need_no_sync", "known", "new_files_are_closed_to_others"]
 
@@ -52,3 +55,29 @@ def test_an_extra_runtime_gets_the_automatic_context_it_would_get_without_the_ca
         sizes.append(pool.plan(pool.store.get(MODEL), None).ctx)
         pool.shutdown()
     assert sizes[0] == sizes[1]
+
+
+@pytest.mark.parametrize("help_text, by_hand, why", [
+    (HELP_WITHOUT, {CACHE: 64, "cpu_moe": True}, expertcache.CANNOT), (HELP, {CACHE: 5000}, tuning.NO_ROOM_FOR_EXPERTS)])
+def test_a_model_that_goes_back_loads_without_a_cache_that_cannot_work_and_says_so(tmp_path, known, caplog, help_text, by_hand, why):
+    pool, launcher = extra_pool(tmp_path, help_text, is_extra_launch, by_hand=by_hand)
+    for _ in range(2):
+        with caplog.at_level(logging.WARNING):
+            runner = load_once(pool)
+        assert runner.plan.runtime_name == "default" and runner.plan.expert_cache_mb == 0
+        assert [CACHE in message and why in message for message in caplog.messages if "without" in message] == [True]
+        caplog.clear()
+        pool.unload(MODEL)
+    assert [is_extra_launch(command) for command in commands(launcher)] == [True, False, False]
+    assert not any(OPTION in command for command in commands(launcher)) and MODEL in went_back(pool)
+    pool.shutdown()
+
+
+def test_a_model_that_goes_back_keeps_a_cache_the_normal_runtime_has(tmp_path, known, monkeypatch):
+    pool, launcher = extra_pool(tmp_path, HELP, is_extra_launch, by_hand={CACHE: 64, "cpu_moe": True})
+    ask, held = expertcache.ask_runtime, []
+    monkeypatch.setattr(expertcache, "ask_runtime",
+                        lambda *arguments: held.append(pool.load_lock._is_owned()) or ask(*arguments))
+    load_once(pool)
+    assert value_of(commands(launcher)[-1], OPTION) == "64" and held == [False] and len(times_asked(tmp_path)) == 1
+    pool.shutdown()
