@@ -18,6 +18,7 @@ PROPS_ROUTE = "/props"
 CALL_OPEN, CALL_CLOSE = "<tool_call>", "</tool_call>"
 CALL_FORM = "<args-json-object>"
 STOP = "stop"
+CUT_BY_LENGTH = ("limit", LENGTH_STOP)
 LIMIT_FIELDS = ("n_predict", "max_completion_tokens", "max_tokens")
 PASSED_ON = (*OPTION_FIELDS.values(), "n_keep", "cache_prompt", *NO_GUESSES)
 SHAPES_NOTHING_LATER = ("model", "messages", "stream", "stream_options", "tools", "tool_choice", "parallel_tool_calls",
@@ -162,8 +163,10 @@ class PlainText:
             deltas += [delta for delta in found if any(delta.values())]
         return deltas
 
-    def finish(self) -> list[dict]:
+    def finish(self, is_cut: bool = False) -> list[dict]:
         rest, self.pending = (CALL_OPEN if self.in_call else "") + self.pending, ""
+        if is_cut and not self.is_thinking and self.has_calls:
+            rest = "" if self.in_call else rest[:len(rest) - beginning_of(rest, CALL_OPEN)]
         if not rest.strip() and (self.is_thinking or self.after_thinking):
             return []
         return [{"reasoning_content" if self.is_thinking else "content": rest}] if rest else []
@@ -380,10 +383,10 @@ class Part:
                 deltas = text.feed(event.get("content") or "")
                 if event.get("stop"):
                     stopped_by = event.get("stop_type") or (LENGTH_STOP if event.get("stopped_limit") else STOP)
-                    deltas += text.finish()
+                    deltas += text.finish(is_cut=stopped_by in CUT_BY_LENGTH)
                 elif limit is not None and before + count >= limit:
                     stopped_by = LENGTH_STOP
-                    deltas += text.finish()
+                    deltas += text.finish(is_cut=True)
                 for delta in deltas:
                     self.written.add(delta, before + count)
                     yield self._chunk(delta, None)
@@ -398,7 +401,7 @@ class Part:
             stopped_by = "limit"
         self.written.tokens = before + count
         self.spent.add(timings, self.written.tokens)
-        yield from self._ending(LENGTH_STOP if stopped_by in ("limit", LENGTH_STOP) else TOOL_STOP if self.written.calls else STOP)
+        yield from self._ending(LENGTH_STOP if stopped_by in CUT_BY_LENGTH else TOOL_STOP if self.written.calls else STOP)
 
     def _chunk(self, delta: dict, finish) -> dict:
         return {**self.head, "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}

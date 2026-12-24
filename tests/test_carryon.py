@@ -169,6 +169,19 @@ def test_an_answer_that_cannot_be_taken_up_midway_is_not_given_twice(start, body
     assert max(state["begun_again"] for state in seen()) == 1
 
 
+@pytest.mark.parametrize("path, stream", WAYS)
+@pytest.mark.parametrize("limit", [11, 12, 14, 18])
+def test_an_answer_cut_by_its_length_after_going_on_shows_no_piece_of_a_call(start, path, stream, limit):
+    engine, model = start()
+    model.hold("calling", 9)
+    asked = {"options": {"num_predict": limit}} if path == NATIVE else {"max_tokens": limit}
+    call = guest(engine, "calling", path, stream, tools=[WEATHER], **asked)
+    model.written_at("calling")
+    owner(engine).done()
+    found = gathered(call, path, stream)
+    assert found["text"].strip() == "I look both up."[:len(found["text"].strip())] and found["ending"][0] == "length"
+
+
 def watch_states(engine):
     found, ending = [], threading.Event()
 
@@ -459,3 +472,10 @@ def test_a_broken_call_is_handed_on_as_text():
     text = PlainText(Form(has_calls=True), Written(content="so"))
     assert text.feed(' <tool_call>{"name": </tool_call>') == [{"content": '<tool_call>{"name": </tool_call>'}]
     assert text.feed("<tool_call>{") == [] and text.finish() == [{"content": "<tool_call>{"}]
+
+
+@pytest.mark.parametrize("piece, kept", [("<tool_call>{", []), ("<tool_", []), (" far <tool_", [{"content": " "}]), (" far", [])])
+def test_a_call_cut_by_the_length_of_the_answer_is_left_out(piece, kept):
+    text = PlainText(Form(has_calls=True), Written(content="so"))
+    text.feed(piece)
+    assert text.finish(is_cut=True) == kept
