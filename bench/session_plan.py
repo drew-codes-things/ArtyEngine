@@ -44,7 +44,8 @@ SPEED_PART_TOKENS = 1000
 CHAT_CASES, QUALITY_ANSWER_TOKENS = 30, 200
 CONTEXT_QUESTIONS, CONTEXT_REPLY_TOKENS = 18, 10
 SAVE_SECONDS = 70
-PROMPT_LOADS = 4
+PROMPT_LOADS, PROMPT_READINGS = 5, 4
+PROMPT_TOOLS, TOKENS_PER_TOOL = 40, 150
 TUNING_TRIES = 12
 LONGEST_SHARED_GUESS_SECONDS = 3600
 
@@ -248,8 +249,18 @@ class Plan:
                           {"settings": settings, "compared_with": without}, settings, label)
 
     def prompt(self, model: Model) -> list[Step]:
-        seconds = PROMPT_LOADS * self._load_seconds(model) + SAVE_SECONDS + self._talk_seconds([model], 3 * self.setup_tokens, 100)
-        return [self._step(model, PROMPT, self._bench("prompt", "--prompt-models", model.name), seconds, settings={PROMPT_ON_DISK: True})]
+        if not self.live.prompt_disk_mb:
+            return [Step(f"{PROMPT}:{model.name}", PROMPT, model.name, skip="prompt_disk_mb is 0 on the live service")]
+        tokens = len(Path(self.arguments.system_prompt).read_text()) // CHARACTERS_PER_TOKEN
+        plain = self._prompt_step(model, tokens)
+        if "tools" not in model.capabilities:
+            return [plain, Step(f"{PROMPT}:{model.name}:tools", PROMPT, model.name, skip="the model takes no tools")]
+        return [plain, self._prompt_step(model, tokens + PROMPT_TOOLS * TOKENS_PER_TOOL, ":tools", "--prompt-tools", str(PROMPT_TOOLS))]
+
+    def _prompt_step(self, model: Model, tokens: int, label: str = "", *options: str) -> Step:
+        seconds = PROMPT_LOADS * self._load_seconds(model) + SAVE_SECONDS + self._talk_seconds([model], PROMPT_READINGS * tokens, 100)
+        return self._step(model, PROMPT, self._bench("prompt", "--prompt-models", model.name, *options), seconds, settings={PROMPT_ON_DISK: True},
+                          label=label)
 
     def sizes(self, model: Model) -> list[Step]:
         answers = CHAT_CASES + 2 * len(TASKS)

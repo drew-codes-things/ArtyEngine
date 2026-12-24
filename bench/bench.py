@@ -61,6 +61,8 @@ ENGINE_S_CHOICE = 0
 SAVE_WAIT_SECONDS = 300
 SAVE_POLL_SECONDS = 2
 FIRST_WORD_TOKENS = 16
+TOOL_VERBS = ("find", "list", "add", "move", "remove", "count", "compare", "describe")
+TOOL_THINGS = ("lamps", "books", "plants", "keys", "recipes", "photos", "letters", "tools")
 OUT_OF_TIME = "the set time ran out"
 STOP_ASKED = "the stop file appeared"
 CODE_SYSTEM = ("You are a coding assistant working in a project. Change files only with edit_file: copy old_text exactly from the "
@@ -344,36 +346,76 @@ def wait_for_saved_prompt(base: str, model: str, most_seconds: float, stop: Call
     return "nothing was saved in time"
 
 
-def prompt_eval(base: str, model: str, system_prompt: str, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
-                save_wait: float = SAVE_WAIT_SECONDS) -> dict:
-    def ask(question: str) -> dict:
-        return stream(base, {"model": model, "think": False, "keep_alive": -1, "fixed_prompt": {"messages": 1},
-                             "options": {"temperature": 0, "num_ctx": context, "num_predict": FIRST_WORD_TOKENS},
-                             "messages": [{"role": "system", "content": system_prompt}, {"role": "user", "content": question}]})
+def made_up_tools(count: int) -> list[dict]:
+    def described(what: str) -> dict:
+        return {"type": "string", "description": f"{what}, in plain words as the user said it"}
+    made = []
+    for number in range(count):
+        verb, thing = TOOL_VERBS[number % len(TOOL_VERBS)], TOOL_THINGS[number // len(TOOL_VERBS) % len(TOOL_THINGS)]
+        about = f"{verb.capitalize()} the {thing} of one place in the house. Use it when the user asks for it, not to answer from memory."
+        fields = {"place": described(f"the room or shelf whose {thing} it is about"), "reason": described("why the user wants it"),
+                  "limit": {"type": "integer", "description": "how many entries to return (default 5)"}}
+        made.append({"type": "function", "function": {
+            "name": f"{verb}_{thing}_{number}", "description": about,
+            "parameters": {"type": "object", "properties": fields, "required": ["place"]}}})
+    return made
 
+
+def with_another_start(tools: list, attempt: int) -> list:
+    if not tools:
+        return []
+    function = tools[0]["function"]
+    return [{**tools[0], "function": {**function, "name": f"run_{attempt}_{function['name']}"}}, *tools[1:]]
+
+
+def prompt_eval(base: str, model: str, system_prompt: str, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
+                save_wait: float = SAVE_WAIT_SECONDS, tools: list | None = None) -> dict:
+    tools = tools or []
+    mark = {"messages": 1, **({"tools": True} if tools else {})}
     read, remembered, restored, restore_seconds = [], [], [], []
-    for attempt in range(SPEED_REPEATS):
+
+    def ask(question: str, setup: str, given: list, **more) -> dict:
+        return stream(base, {"model": model, "think": False, "keep_alive": -1, **({"tools": given} if given else {}), **more,
+                             "options": {"temperature": 0, "num_ctx": context, "num_predict": FIRST_WORD_TOKENS},
+                             "messages": [{"role": "system", "content": setup}, {"role": "user", "content": question}]})
+
+    def load_afresh() -> None:
         unload_all(base)
         load_with_context(base, model, context)
-        read.append(ask(f"say hi ({attempt})"))
-        remembered.append(ask(f"say bye ({attempt})"))
-    problem = "" if all(map(was_read_cold, read)) else "the setup was not read afresh"
-    problem = problem or wait_for_saved_prompt(base, model, save_wait, stop)
-    for attempt in range(0 if problem else SPEED_REPEATS):
-        unload_all(base)
-        load_with_context(base, model, context)
+
+    def read_afresh(attempt: int) -> str:
+        load_afresh()
+        changed = f"Run {attempt}. {system_prompt}", with_another_start(tools, attempt)
+        read.append(ask(f"say hi ({attempt})", *changed))
+        remembered.append(ask(f"say bye ({attempt})", *changed))
+        return "" if was_read_cold(read[-1]) else "the setup was not read afresh"
+
+    def take_from_disk(attempt: int) -> str:
+        load_afresh()
         entry, problem = saved_prompt(base, model)
         if problem or not entry.get("restored_at"):
-            problem = problem or "the saved setup was not restored"
-            break
+            return problem or "the saved setup was not restored"
         restore_seconds.append(entry["restore_seconds"])
-        restored.append(ask(f"say thanks ({attempt})"))
+        restored.append(ask(f"say thanks ({attempt})", system_prompt, tools, fixed_prompt=mark))
+        return ""
+
+    load_afresh()
+    ask("say hello", system_prompt, tools, fixed_prompt=mark)
+    problem = wait_for_saved_prompt(base, model, save_wait, stop)
+    order = []
+    for attempt in range(SPEED_REPEATS):
+        turns = [("read", read_afresh), ("disk", take_from_disk)]
+        for name, measure in turns if attempt % 2 == 0 else reversed(turns):
+            if problem or stop():
+                break
+            order.append(name)
+            problem = measure(attempt)
     entry = saved_prompt(base, model)[0]
     first_words = {name: median_seconds(reply["first_token_seconds"] for reply in replies)
                    for name, replies in (("read", read), ("memory", remembered), ("disk", restored))}
     return {"tokens": entry.get("tokens"), "size_bytes": entry.get("size_bytes"), "read_seconds": entry.get("read_seconds"),
-            "restore_seconds": median_seconds(restore_seconds), "first_word_seconds": first_words, "problem": problem,
-            "stopped_early": stop()}
+            "restore_seconds": median_seconds(restore_seconds), "first_word_seconds": first_words, "tool_count": len(tools), "order": order,
+            "problem": problem, "stopped_early": stop()}
 
 
 def safe_arithmetic(expression: str) -> str:
@@ -590,6 +632,8 @@ def main() -> int:
                         help="the context part asks with the context the engine itself chooses for the model, not --num-ctx")
     parser.add_argument("--prompt-models", default="qwen3:14b",
                         help="models the prompt part reads the system prompt with, afresh, from memory and from disk")
+    parser.add_argument("--prompt-tools", type=int, default=0,
+                        help="how many made-up tools the prompt part sends, marked as fixed like the system prompt (default: none)")
     parser.add_argument("--support", required=True, help="folder with eval_scoring.py, e2e_battery.py and eval_images/")
     parser.add_argument("--system-prompt", required=True)
     parser.add_argument("--tools", required=True, help="the brain's native tool definitions (JSON list)")
@@ -627,7 +671,8 @@ def main() -> int:
                                               ENGINE_S_CHOICE if arguments.context_from_engine else context, stop,
                                               arguments.show_inputs)) for model in arguments.context_models.split(",")]
     if "prompt" in parts:
-        jobs += [(f"prompt:{model}", partial(prompt_eval, base, model, system_prompt, context, stop)) for model in arguments.prompt_models.split(",")]
+        jobs += [(f"prompt:{model}", partial(prompt_eval, base, model, system_prompt, context, stop,
+                                             tools=made_up_tools(arguments.prompt_tools))) for model in arguments.prompt_models.split(",")]
     if "chat" in parts:
         jobs.append((f"chat:{arguments.model}", partial(chat_eval, base, arguments.model, system_prompt, tools, context, stop)))
     if "code" in parts:

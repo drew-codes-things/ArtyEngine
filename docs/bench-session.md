@@ -44,7 +44,7 @@ what is done, so the work can be spread over several nights.
 | `guess` | Every type of guessing ahead that needs no second model, with thinking on and off | `guess-test` |
 | `pair` | A small model of the same family guessing for the big one, where both fit on the card | `guess-test` |
 | `experts` | Often used experts on the card: off, each of `--expert-sizes`, and a tuning | `bench.py --parts speed`, `tune` |
-| `prompt` | The setup prompt read afresh, from memory and from disk | `bench.py --parts prompt` |
+| `prompt` | The setup prompt read afresh, from memory and from disk; once alone and once with 40 made-up tools marked as fixed | `bench.py --parts prompt` |
 | `sizes` | Speed, chat and code with the same questions for every model | `bench.py --parts speed,chat,code` |
 
 A step that cannot run is listed as left out, with the reason: a model that is not installed, no expert layers, a pair that

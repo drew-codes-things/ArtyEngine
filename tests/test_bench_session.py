@@ -269,6 +269,7 @@ def test_the_expert_cache_is_compared_off_against_the_sizes(bench):
 def test_the_saved_prompt_step_times_reading_memory_and_disk(bench):
     (bench.tmp_path / "prompt.md").write_text(SETUP)
     bench.runtime(keeps_slots=True)
+    bench.settings(prompt_disk_mb=100_000)
     bench.at_start_of_python("from arty_engine import promptdisk\npromptdisk.QUIET_SECONDS = 0.5\npromptdisk.TICK_SECONDS = 0.5\n")
     code, said = bench.run("--steps", "prompt")
     found = bench.records()[f"prompt:{SMALL}"]
@@ -276,7 +277,21 @@ def test_the_saved_prompt_step_times_reading_memory_and_disk(bench):
     answer = found["answer"]
     assert answer["problem"] == "" and answer["tokens"] > 1024 and answer["restore_seconds"] >= 0 and answer["read_seconds"] > 0
     assert set(answer["first_word_seconds"]) == {"read", "memory", "disk"} and "from disk (restore" in found["verdict"]["why"]
+    with_tools = bench.records()[f"prompt:{SMALL}:tools"]["answer"]
+    assert with_tools["tool_count"] == 40 and with_tools["tokens"] > answer["tokens"] and with_tools["problem"] == ""
     assert bench.is_as_it_was()
+
+
+def test_the_prompt_step_has_a_case_with_forty_tools(bench):
+    plain, with_tools = bench.plan("--steps", "prompt").steps()
+    assert [plain.id, with_tools.id] == [f"prompt:{SMALL}", f"prompt:{SMALL}:tools"]
+    assert with_tools.command("", Path())[-4:-2] == ["--prompt-tools", "40"] and "--prompt-tools" not in plain.command("", Path())
+    assert with_tools.seconds > plain.seconds
+
+
+def test_without_room_on_disk_for_a_saved_prompt_the_step_is_left_out(bench):
+    bench.settings(prompt_disk_mb=0)
+    assert ["prompt_disk_mb is 0" in step.skip for step in bench.plan("--steps", "prompt").steps()] == [True]
 
 
 def test_a_session_stopped_halfway_goes_on_with_what_is_not_done(bench):

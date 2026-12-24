@@ -65,7 +65,9 @@ Results of real runs are in [tested-on.md](tested-on.md).
 `--parts prompt` (not run unless asked for) times the first word of a chat with the `--system-prompt`, for each model in
 `--prompt-models`: read afresh, from memory, and after a new load that took the saved state back from disk. The model needs
 [`prompt_on_disk`](configuration.md#the-fixed-prompt-on-disk). The restore happens in the load, so `restore_seconds` comes on top
-of the first word from disk. `problem` says why there is nothing to compare.
+of the first word from disk. Reading and restoring take turns (`order`), each after a new load, and each reading starts with other
+text, so that nothing of it was read before. `--prompt-tools 40` adds that many made-up tools, marked as fixed
+([api.md](api.md#marking-the-fixed-prompt)). `problem` says why there is nothing to compare.
 
 All measurements that need the card can run in one planned session: [bench-session.md](bench-session.md).
 
