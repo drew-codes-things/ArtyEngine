@@ -1,9 +1,17 @@
+import ctypes
+import os
+import signal
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 import stand_in_runtime
-from arty_engine.processgroup import ProcessGroup
-from stand_in_runtime import is_gone
+from arty_engine import processgroup
+from arty_engine.processgroup import JobLimits, ProcessGroup
+from stand_in_runtime import is_gone, is_listening
 
 
 def test_what_a_program_leaves_running_ends_when_it_ends_itself():
@@ -14,3 +22,79 @@ def test_what_a_program_leaves_running_ends_when_it_ends_itself():
     port = int(process.stdout.readline())
     process.stdout.close()
     assert process.wait(30) == 0 and is_gone(port)
+
+
+ON_LINUX = pytest.mark.skipif(os.name == "nt", reason="Windows ends the processes through a job object")
+ENGINE = """
+import subprocess, sys, time
+from arty_engine.processgroup import ProcessGroup
+process = ProcessGroup([sys.executable, sys.argv[1], "child"], stdout=subprocess.PIPE, start_new_session=True)
+print(int(process.stdout.readline()), process.pid, process.guard.pid, flush=True)
+time.sleep(60)
+"""
+
+
+@ON_LINUX
+def test_a_killed_engine_takes_its_runtime_with_it():
+    engine = subprocess.Popen([sys.executable, "-c", ENGINE, stand_in_runtime.__file__], stdout=subprocess.PIPE, text=True,
+                              cwd=Path(processgroup.__file__).parents[1])
+    port, group, _ = map(int, engine.stdout.readline().split())
+    engine.stdout.close()
+    assert is_listening(port)
+    engine.kill()
+    engine.wait(10)
+    try:
+        assert is_gone(port)
+    finally:
+        try:
+            os.killpg(group, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+@ON_LINUX
+def test_the_guard_ends_with_the_process_and_also_when_nothing_could_start(monkeypatch):
+    process = ProcessGroup([sys.executable, "-c", ""], start_new_session=True)
+    assert process.guard.poll() is None and process.wait(30) == 0 and process.guard.returncode is not None
+    guards, start_guard = [], processgroup.start_guard
+    monkeypatch.setattr(processgroup, "start_guard", lambda: guards.append(start_guard()) or guards[-1])
+    with pytest.raises(FileNotFoundError):
+        ProcessGroup(["/there/is/no/such/program"], start_new_session=True)
+    assert guards[0].returncode is not None
+
+
+class StandInKernel:
+    def __init__(self, refused: str = ""):
+        self.refused, self.calls, self.flags = refused, [], None
+
+    def __getattr__(self, name):
+        def call(*arguments):
+            self.calls.append(name)
+            if name == "SetInformationJobObject":
+                assert arguments[1] == 9 and arguments[3] == ctypes.sizeof(JobLimits)
+                self.flags = arguments[2]._obj.basic.flags
+            return 0 if name == self.refused else 7
+        return call
+
+
+def test_a_windows_job_ends_its_processes_when_its_last_handle_closes(monkeypatch):
+    kernel = StandInKernel()
+    monkeypatch.setattr(processgroup, "windows_kernel", lambda: kernel)
+    assert processgroup.new_job(SimpleNamespace(_handle=5)).value == 7 and kernel.flags == 0x2000
+    assert kernel.calls == ["CreateJobObjectW", "SetInformationJobObject", "AssignProcessToJobObject"]
+
+
+@pytest.mark.parametrize("refused", ["SetInformationJobObject", "AssignProcessToJobObject"])
+def test_a_windows_job_that_cannot_be_set_up_is_closed_and_reported(monkeypatch, refused):
+    kernel = StandInKernel(refused)
+    monkeypatch.setattr(processgroup, "windows_kernel", lambda: kernel)
+    monkeypatch.setattr(ctypes, "WinError", OSError, raising=False)
+    monkeypatch.setattr(ctypes, "get_last_error", lambda: 5, raising=False)
+    with pytest.raises(OSError):
+        processgroup.new_job(SimpleNamespace(_handle=5))
+    assert kernel.calls[-1] == "CloseHandle"
+
+
+@pytest.mark.skipif(ctypes.sizeof(ctypes.c_void_p) != 8, reason="the sizes of 64-bit Windows")
+def test_the_job_limits_have_the_layout_windows_expects():
+    assert ctypes.sizeof(JobLimits) == 144 and JobLimits.basic.offset + processgroup.BasicLimits.flags.offset == 16

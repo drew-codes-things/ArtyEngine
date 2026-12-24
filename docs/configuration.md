@@ -574,7 +574,9 @@ follow the projects' own pages and were never tried with the real programs.
   the key is sent to the port, a chat with a made-up key must be refused there. The program
   counts as ready when `/v1/models` answers with the key, another address of the machine gets no connection, a request
   without the key is refused and one very short chat is answered. These checks have two minutes together, however slowly
-  an answer comes in, and an answer over 16 MiB is refused. Stopping it ends every process it started.
+  an answer comes in, and an answer over 16 MiB is refused. Stopping it ends every process it started,
+  and so does an engine that is killed: a small shell process beside the runtime sees to it on Linux and macOS, a job object
+  on Windows (not tried there yet). A process that leaves the group of its runtime is not caught.
 - **Variables.** The program gets only a short list of the engine's environment variables: paths, home and temporary
   folders, language, and the ones that pick a graphics card. `HF_TOKEN` and the keys of remote servers are not passed on.
 - **Going back.** When an extra runtime does not start, does not answer a first short chat after loading, or stops
