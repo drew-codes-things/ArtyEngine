@@ -48,6 +48,28 @@ def test_a_model_that_did_not_load_is_a_broken_answer():
         report.judged(record("context", answer, context_now=1), {})
 
 
+def test_a_server_error_in_a_context_step_is_a_broken_answer_that_says_why():
+    row = {"length": 1000, "prompt_tokens": 1000, "prompt_tokens_by_setting": {"text": 1000}}
+    answer = {"lengths": [row], "longest_useful_prompt": {"tokens": 1000, "reason": ""}, "num_ctx": 8192, "error": "length 2000: HTTP Error 500"}
+    with pytest.raises(report.BrokenAnswer, match="length 2000: HTTP Error 500"):
+        report.judged(record("context", answer, context_now=1), {})
+    assert report.judged(record("context", {**answer, "error": ""}, context_now=1), {})["passes"]
+
+
+@pytest.mark.parametrize("part", ["chat", "code"])
+def test_a_request_that_failed_in_the_sizes_step_is_a_broken_answer(part):
+    answer = {"speed": speed(1000, 20.0), "chat": {"errors": []}, "code": {"errors": []}}
+    assert report.judged(record("sizes", answer), {})["passes"] is None
+    with pytest.raises(report.BrokenAnswer, match="HTTP Error 503"):
+        report.judged(record("sizes", {**answer, part: {"errors": ["HTTP Error 503"]}}), {})
+
+
+def test_a_prompt_step_with_nothing_to_compare_is_a_broken_answer():
+    answer = {"problem": "restoring failed", "first_word_seconds": {}}
+    with pytest.raises(report.BrokenAnswer, match="restoring failed"):
+        report.judged(record("prompt", answer), {})
+
+
 def test_a_guess_that_should_rest_while_thinking_says_so():
     kinds = {"code edit": {"gain": 0.3}, "thinking": {"gain": -0.2}}
     answer = {"interrupted": "", "types": {"draft-mtp": {"helps": True, "why": "used", "kinds": kinds, "rests_while_thinking": True},

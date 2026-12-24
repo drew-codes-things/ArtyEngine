@@ -251,7 +251,7 @@ def without_cached_tokens(reply: dict) -> dict:
 
 def ask_at_length(base: str, request: dict, length: int, cases: list, tools: list, least_recall: float, deadline: float,
                   stop: Callable[[], bool], show_inputs: bool) -> dict:
-    results, first_replies, right, ended = [], {}, 0, ""
+    results, first_replies, right, ended, failure = [], {}, 0, "", ""
     for case in cases:
         if stop():
             ended = STOP_ASKED
@@ -262,7 +262,8 @@ def ask_at_length(base: str, request: dict, length: int, cases: list, tools: lis
         try:
             reply = stream(base, {**request, "messages": case.messages, **({"tools": tools} if case.setting == TOOL_CHAT else {})}, deadline)
         except Exception as error:
-            ended = OUT_OF_TIME if time.monotonic() >= deadline else f"{type(error).__name__}: {error}"
+            failure = "" if time.monotonic() >= deadline else f"{type(error).__name__}: {error}"
+            ended = failure or OUT_OF_TIME
             break
         first_replies.setdefault(case.setting, reply)
         ended = cut_by_the_server(case.messages, reply.get("prompt_eval_count"))
@@ -285,7 +286,7 @@ def ask_at_length(base: str, request: dict, length: int, cases: list, tools: lis
             "prompt_tokens_by_setting": counts,
             "first_word_seconds": max(first_words) if cold and len(cold) == len(first_replies) else UNAVAILABLE,
             "reading_tokens_per_second": shown(prompt_rate(fresh), fresh, "prompt_eval_count", "prompt_eval_duration", show_inputs),
-            "ended": ended, "results": results}
+            "ended": ended, "error": failure, "results": results}
 
 
 def load_with_context(base: str, model: str, context: int, timeout: float = TIMEOUT_SECONDS) -> int:
@@ -299,12 +300,13 @@ def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths
                  show_inputs: bool = False) -> dict:
     started = time.monotonic()
     deadline = started + most_seconds
-    rows, ended, characters_per_token = [], "", CHARACTERS_PER_TOKEN
+    rows, ended, failure, characters_per_token = [], "", "", CHARACTERS_PER_TOKEN
     try:
         unload_all(base, deadline)
         context = load_with_context(base, model, context, min(TIMEOUT_SECONDS, seconds_left(deadline)))
     except Exception as error:
-        lengths, ended = [], f"the model did not load ({type(error).__name__}: {error})"
+        ended = failure = f"the model did not load ({type(error).__name__}: {error})"
+        lengths = []
     request = {"model": model, "think": False, "keep_alive": -1, "truncate": False,
                "options": {"temperature": 0, "seed": seed, "num_ctx": context, "num_predict": CONTEXT_ANSWER_TOKENS}}
     for length in lengths:
@@ -315,13 +317,14 @@ def context_eval(base: str, model: str, system_prompt: str, tools: list, lengths
             break
         row = ask_at_length(base, request, length, cases, tools, least_recall, deadline, stop, show_inputs)
         rows.append(row)
+        failure = f"length {length}: {row['error']}" if row["error"] else ""
         print(f"context {model}", json.dumps({**row, "results": len(row["results"])}), file=sys.stderr, flush=True)
         if row["ended"] or (is_amount(row["first_word_seconds"]) and row["first_word_seconds"] > most_first_word):
             break
         if is_amount(row["prompt_tokens"]) and row["prompt_tokens"]:
             characters_per_token = min(characters(case.messages, []) for case in cases) / row["prompt_tokens"]
     return {"longest_useful_prompt": longest_useful_prompt(rows, ended, least_recall, most_first_word), "seed": seed, "num_ctx": context,
-            "lengths": rows, "ended": ended, "seconds": round(time.monotonic() - started, 1),
+            "lengths": rows, "ended": ended, "error": failure, "seconds": round(time.monotonic() - started, 1),
             "stopped_early": any(row["ended"] == STOP_ASKED for row in rows)}
 
 
@@ -402,7 +405,7 @@ def fake_tool(name: str, arguments) -> str:
     return template.format(text=json.dumps(arguments)[:200])
 
 
-def chat_case(base: str, model: str, system_prompt: str, tools: list, message: str, context: int = DEFAULT_CONTEXT_TOKENS):
+def chat_case(base: str, model: str, system_prompt: str, tools: list, message: str, context: int = DEFAULT_CONTEXT_TOKENS) -> tuple:
     from eval_scoring import Outcome
     history = [{"role": "system", "content": system_prompt}, {"role": "user", "content": message}]
     used, structured, started = [], 0, time.monotonic()
@@ -413,7 +416,7 @@ def chat_case(base: str, model: str, system_prompt: str, tools: list, message: s
             message_out = reply["message"]
             calls = message_out.get("tool_calls") or []
             if not calls:
-                return Outcome(message_out.get("content") or "", tuple(used), time.monotonic() - started), structured
+                return Outcome(message_out.get("content") or "", tuple(used), time.monotonic() - started), structured, ""
             history.append({"role": "assistant", "content": message_out.get("content") or "", "tool_calls": calls})
             for tool_call in calls:
                 function = tool_call.get("function") or {}
@@ -421,9 +424,10 @@ def chat_case(base: str, model: str, system_prompt: str, tools: list, message: s
                 structured += isinstance(function.get("arguments"), dict)
                 history.append({"role": "tool", "content": fake_tool(function.get("name", ""), function.get("arguments")),
                                 "tool_name": function.get("name", "")})
-        return Outcome("", tuple(used), time.monotonic() - started, "ran out of tool rounds"), structured
+        return Outcome("", tuple(used), time.monotonic() - started, "ran out of tool rounds"), structured, ""
     except Exception as error:
-        return Outcome("", tuple(used), time.monotonic() - started, f"{type(error).__name__}: {error}"), structured
+        failure = f"{type(error).__name__}: {error}"
+        return Outcome("", tuple(used), time.monotonic() - started, failure), structured, failure
 
 
 def chat_eval(base: str, model: str, system_prompt: str, tools: list, context: int = DEFAULT_CONTEXT_TOKENS,
@@ -431,7 +435,7 @@ def chat_eval(base: str, model: str, system_prompt: str, tools: list, context: i
     from e2e_battery import CHAT_CASES
     from eval_scoring import score, summarise
     native = {tool["function"]["name"] for tool in tools}
-    results, skipped, structured_calls, stopped_early = [], [], 0, False
+    results, skipped, errors, structured_calls, stopped_early = [], [], [], 0, False
     for case in CHAT_CASES:
         if case.tools and not set(case.tools) & native:
             skipped.append(case.message)
@@ -439,11 +443,12 @@ def chat_eval(base: str, model: str, system_prompt: str, tools: list, context: i
         if stop():
             stopped_early = True
             break
-        outcome, structured = chat_case(base, model, system_prompt, tools, case.message, context)
+        outcome, structured, failure = chat_case(base, model, system_prompt, tools, case.message, context)
+        errors += [failure] if failure else []
         structured_calls += structured
         results.append(score(case, outcome))
     calls = sum(len(result["tools_used"]) for result in results)
-    return {"summary": summarise(results), "results": results, "skipped_needs_hub_tools": skipped,
+    return {"summary": summarise(results), "results": results, "errors": errors, "skipped_needs_hub_tools": skipped,
             "tool_calls": calls, "tool_calls_with_object_arguments": structured_calls, "stopped_early": stopped_early}
 
 
@@ -499,7 +504,7 @@ def sandbox_problem() -> str:
 
 def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never,
               show_inputs: bool = False) -> dict:
-    results, speeds, stopped_early = [], [], False
+    results, speeds, errors, stopped_early = [], [], [], False
     for task in TASKS:
         if stop():
             stopped_early = True
@@ -523,6 +528,7 @@ def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CO
                     break
         except Exception as error:
             problem = f"{type(error).__name__}: {error}"
+            errors.append(problem)
         failure = problem or ("no edit made" if source == task.source else run_check(task.path, source, task.check))
         speed_of_task = generated_rate(replies)
         speeds.append(speed_of_task)
@@ -534,7 +540,7 @@ def code_eval(base: str, model: str, edit_tools: list, context: int = DEFAULT_CO
     seconds = sum(result["seconds"] for result in results)
     return {"passed": passed, "cases": len(results), "total_seconds": round(seconds, 1), "generated_tokens": tokens,
             "median_tokens_per_second": median_rate(speeds), "unavailable_speeds": unavailable_count(speeds), "results": results,
-            "stopped_early": stopped_early}
+            "errors": errors, "stopped_early": stopped_early}
 
 
 def vision_eval(base: str, model: str, images: Path, context: int = DEFAULT_CONTEXT_TOKENS, stop: Callable[[], bool] = never) -> dict:

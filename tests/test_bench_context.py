@@ -162,6 +162,18 @@ def test_a_server_error_is_named_and_not_counted_as_forgetting(server):
     assert "length 2000: not finished (HTTPError: HTTP Error 500" in result["longest_useful_prompt"]["reason"]
 
 
+def test_the_answer_says_whether_there_was_an_error_apart_from_the_reason(server):
+    assert measured(server, [1000])["error"] == ""
+    server.forgets = lambda tokens, question, with_tools: True
+    assert measured(server, [1000], seed=2)["error"] == ""
+    server.breaks_at_tokens = 1500
+    assert measured(server, [1000, 2000], seed=3)["error"] == ""
+    server.forgets = lambda tokens, question, with_tools: False
+    assert measured(server, [1000, 2000], seed=4)["error"].startswith("length 2000: HTTPError: HTTP Error 500")
+    server.loads = False
+    assert "did not load" in measured(server, [1000], seed=5)["error"]
+
+
 def test_a_text_the_server_cut_is_not_reported_as_forgetting(server):
     server.cuts_at_tokens = 1500
     result = measured(server, [1000, 2000, 4000])

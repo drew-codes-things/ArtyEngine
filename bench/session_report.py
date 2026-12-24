@@ -38,6 +38,8 @@ def longest_context(record: dict, records: dict) -> dict:
     useful, rows = answer["longest_useful_prompt"], answer["lengths"]
     if not rows:
         raise BrokenAnswer(useful["reason"])
+    if answer["error"]:
+        raise BrokenAnswer(answer["error"])
     if useful["tokens"] is None:
         return verdict(False, useful["reason"])
     row = next(row for row in reversed(rows) if useful["tokens"] in (row["prompt_tokens"], row["length"]))
@@ -92,7 +94,7 @@ def saved_prompt(record: dict, records: dict) -> dict:
     answer = record["answer"]
     words = answer["first_word_seconds"]
     if answer["problem"]:
-        return verdict(False, f"nothing to compare: {answer['problem']}")
+        raise BrokenAnswer(f"nothing to compare: {answer['problem']}")
     if not all(is_amount(seconds) for seconds in (words["read"], words["disk"], answer["restore_seconds"])):
         raise BrokenAnswer("a first word or the restore was not timed")
     from_disk = answer["restore_seconds"] + words["disk"]
@@ -102,7 +104,10 @@ def saved_prompt(record: dict, records: dict) -> dict:
 
 
 def size_of_model(record: dict, records: dict) -> dict:
-    speeds_of(record["answer"]["speed"])
+    answer = record["answer"]
+    speeds_of(answer["speed"])
+    if errors := [error for part in ("chat", "code") for error in answer[part].get("errors", [])]:
+        raise BrokenAnswer(f"{len(errors)} request(s) failed, the first with {errors[0]}")
     return verdict(None, "compare the models in the second table")
 
 

@@ -56,6 +56,8 @@ def replies(arguments: list[str]) -> dict:
     def chat(body: dict) -> dict:
         behaviour = json.loads((folder() / RUNTIME).read_text())
         time.sleep(behaviour.get("waits", 0))
+        if behaviour.get("refuses"):
+            return {"status": 500, "error": "out of memory"}
         if behaviour.get("broken"):
             return {"json": {"nothing": "useful"}}
         prompt = "\n".join(message["content"] for message in body["messages"])

@@ -181,3 +181,20 @@ def test_an_error_of_the_server_keeps_the_reason_it_gave(tmp_path):
             bench.call(engine.url, "/api/generate", {"model": "gone"})
     finally:
         engine.close()
+
+
+@pytest.mark.parametrize("breaks", [False, True])
+def test_the_chat_and_the_code_part_list_the_requests_that_failed(tmp_path, monkeypatch, answers_without_edits, breaks):
+    (tmp_path / "eval_scoring.py").write_text("from collections import namedtuple\nOutcome = namedtuple('Outcome', 'text tools seconds error', defaults=[''])\n"
+                                              "score = lambda case, outcome: {'tools_used': []}\nsummarise = len\n")
+    (tmp_path / "e2e_battery.py").write_text("from types import SimpleNamespace\nCHAT_CASES = [SimpleNamespace(message='hi', tools=())]\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    for name in ("eval_scoring", "e2e_battery"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    if breaks:
+        monkeypatch.setattr(bench, "call", lambda *arguments, **more: 1 / 0)
+    wanted = ["ZeroDivisionError: division by zero"] if breaks else []
+    assert bench.chat_eval("http://127.0.0.1:9", "m", "prompt", [])["errors"] == wanted
+    assert bench.code_eval("http://127.0.0.1:9", "m", [])["errors"] == wanted * len(bench.TASKS)
+    for name in ("eval_scoring", "e2e_battery"):
+        sys.modules.pop(name, None)

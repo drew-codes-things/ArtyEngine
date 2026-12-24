@@ -32,6 +32,7 @@ CHECK_SECONDS = 5
 READY_SECONDS = 60
 ENGINE_STOP_SECONDS = 30
 MOST_REASON_CHARACTERS = 300
+MOST_FAILURES = 3
 STOP_SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 ALL_DONE, SOME_FAILED, NOT_STARTED, STOPPED_EARLY, CARD_NOT_FREE = 0, 1, 2, 3, 4
 RESULTS, TABLE, LOCK, LOGS, STATE_PREFIX = "results.json", "table.md", "session.lock", "logs", "session-state-"
@@ -126,6 +127,15 @@ def was_done(records: dict, step: Step) -> bool:
     return known.get("status") == DONE and known.get("asked") == step.asked
 
 
+def failures_of(records: dict, step: Step) -> int:
+    known = records.get(step.id, {})
+    return known.get("failures", 0) if known.get("asked") == step.asked else 0
+
+
+def has_failed_for_good(records: dict, step: Step) -> bool:
+    return failures_of(records, step) >= MOST_FAILURES
+
+
 class Session:
     def __init__(self, folder: Path, steps: list[Step], records: dict, limits: Limits, most_step_seconds: float):
         self.folder = folder
@@ -139,6 +149,9 @@ class Session:
         self.next_check = 0.0
 
     def note(self, step: Step, status: str, why: str = "", **more) -> None:
+        failures = failures_of(self.records, step) + (status == FAILED)
+        if failures and status != DONE:
+            more["failures"] = failures
         self.records[step.id] = {"kind": step.kind, "model": step.model, "status": status, "why": why, "asked": step.asked,
                                  "about": step.about, **more}
         shown = with_verdicts(self.records)
@@ -156,6 +169,8 @@ class Session:
             for step in self.steps:
                 if was_done(self.records, step):
                     print(f"{step.id}: done before", flush=True)
+                elif has_failed_for_good(self.records, step):
+                    print(f"{step.id}: failed {MOST_FAILURES} times and is not tried again: {self.records[step.id]['why']}", flush=True)
                 elif step.skip:
                     self.note(step, SKIPPED, step.skip)
                 else:
@@ -335,6 +350,9 @@ def print_plan(steps: list[Step], records: dict, limits: Limits) -> None:
             continue
         if was_done(records, step):
             print(f"{number:>3}. {step.id}: done before")
+            continue
+        if has_failed_for_good(records, step):
+            print(f"{number:>3}. {step.id}: failed {MOST_FAILURES} times and is not tried again")
             continue
         total += step.seconds
         print(f"{number:>3}. {step.id}: about {max(step.seconds / 60, 1):.0f} min")

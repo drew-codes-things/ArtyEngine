@@ -478,6 +478,32 @@ def test_a_broken_answer_fails_its_step_and_the_next_one_runs(bench):
     assert "Traceback" not in said and bench.is_as_it_was()
 
 
+def test_a_failed_step_says_why_and_is_tried_again_twice_at_most(bench):
+    bench.runtime(refuses=True)
+    for start in range(3):
+        code, said = bench.run("--steps", "context")
+        found = bench.records()[f"context:{SMALL}"]
+        assert code == 1 and found["status"] == "failed" and "500" in found["why"] and found["failures"] == start + 1, said
+    launched = len(bench.launches())
+    code, said = bench.run("--steps", "context")
+    assert code == 1 and "failed 3 times and is not tried again" in said and len(bench.launches()) == launched
+    bench.runtime()
+    code, said = bench.run("--steps", "context", "--context-seconds", "900")
+    assert code == 0 and "failures" not in bench.records()[f"context:{SMALL}"], said
+
+
+def test_a_stop_does_not_forget_or_count_as_a_failure(bench):
+    bench.runtime(refuses=True)
+    bench.run("--steps", "context")
+    bench.runtime(waits=100)
+    process = bench.start("--steps", "context")
+    bench.wait_for_launch(len(bench.launches()) + 1)
+    process.send_signal(signal.SIGINT)
+    assert bench.finish(process)[0] == 3
+    found = bench.records()[f"context:{SMALL}"]
+    assert found["status"] == "stopped" and found["failures"] == 1
+
+
 def test_a_step_that_takes_too_long_fails(bench):
     bench.runtime(waits=100)
     code, said = bench.run("--steps", "sizes", "--most-step-seconds", "2")
