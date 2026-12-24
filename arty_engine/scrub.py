@@ -9,8 +9,6 @@ LIBRARY_WORD = "ll" + "ama"
 CORE_WORD = "gg" + "ml"
 NEUTRAL_WORD = "runtime"
 LINK_REPLACEMENT = "(link removed)"
-HIDDEN = "(key hidden)"
-CUT = " (line cut)"
 LONGEST_LINE_BYTES = 256 * 1024
 UPSTREAM_SPELLINGS = re.compile(rf"{LIBRARY_WORD}[._ -]?c{'p'}p|{LIBRARY_WORD}[-_]server|o{LIBRARY_WORD}|{CORE_WORD}-org",
                                 re.IGNORECASE)
