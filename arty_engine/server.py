@@ -1593,7 +1593,10 @@ def serve(config: Config, settings_file: str = "") -> None:
     engine.warm.start()
     engine.remotes.start_checks()
     host, port = config.listen.rsplit(":", 1)
-    server = EngineServer((host, int(port)), make_handler(engine))
+    try:
+        server = EngineServer((host, int(port)), make_handler(engine))
+    except OSError as error:
+        raise SystemExit(f"cannot listen on {config.listen}: {error.strerror}") from error
     server.daemon_threads = True
     signal.signal(signal.SIGTERM, exit_on_terminate)
     try:
@@ -1627,8 +1630,8 @@ def warn_when_no_models(store: ModelStore, config: Config) -> None:
                     "(README, Stores in the older layout)", root)
     if store.names():
         return
-    log.warning("no models found in %s; a store in the older layout lists nothing until tools/migrate_store.py converts it "
-                "(README, Stores in the older layout)", ", ".join(str(root) for root in config.roots))
+    log.warning("no models found in %s; POST /api/pull gets one (docs/any-program.md); a store in the older layout lists "
+                "nothing until tools/migrate_store.py converts it (README, Stores in the older layout)", ", ".join(str(root) for root in config.roots))
 
 
 def exit_on_terminate(*_) -> None:
@@ -1636,7 +1639,7 @@ def exit_on_terminate(*_) -> None:
 
 
 def main(argv=None) -> None:
-    parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, Arty's own model engine",
+    parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, a local model server",
                                      epilog="Other modes: arty-engine worker --help, arty-engine runtime --help, "
                                             "arty-engine formats --help, arty-engine tune --help, arty-engine gpu-layout --help, "
                                              "arty-engine key --help, arty-engine extras --help, arty-engine check --help")
@@ -1651,7 +1654,10 @@ def main(argv=None) -> None:
                         stream=sys.stdout)
     if arguments.check_config:
         raise SystemExit(check_config(arguments.config))
-    config = load_config(arguments.config)
+    try:
+        config = load_config(arguments.config)
+    except SETTINGS_ERRORS as error:
+        raise SystemExit(refuse_settings(error)) from error
     if arguments.listen:
         config.listen = arguments.listen
     serve(config, arguments.config or os.environ.get(CONFIG_ENV, ""))

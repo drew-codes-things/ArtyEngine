@@ -361,7 +361,12 @@ def load_config(path: str | None = None) -> Config:
     if not path:
         return Config()
     with open(path) as handle:
-        raw = json.load(handle)
+        try:
+            raw = json.load(handle)
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from error
+    if not isinstance(raw, dict):
+        raise ValueError(f"{path}: the settings must be a JSON object")
     known = {item.name for item in fields(Config)}
     unknown = sorted(set(raw) - known)
     if unknown:
