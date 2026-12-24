@@ -21,7 +21,7 @@ from arty_engine.runner import free_port
 from arty_engine.tuning import write_json
 from session_guard import Guard, Limits, card_not_released, kill_own_processes, own_environment, read_card
 from session_plan import OWN_STORE, REPOSITORY, Plan, Step, bench_answer
-from session_report import CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer, judged, table, with_verdicts
+from session_report import CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer, compared_step, judged, name_apart, table, with_verdicts
 
 LIVE_CONFIG = "/srv/ai/arty-engine/engine.json"
 FIXTURES = REPOSITORY / "tests" / "fixtures"
@@ -136,6 +136,18 @@ def has_failed_for_good(records: dict, step: Step) -> bool:
     return failures_of(records, step) >= MOST_FAILURES
 
 
+def unfinished(records: dict, steps: list[Step]) -> set[str]:
+    can_run = {step.id for step in steps if not step.skip and not has_failed_for_good(records, step)}
+    found = {step.id for step in steps if step.id in can_run and not was_done(records, step)}
+    for step in steps:
+        beside = step.about.get("compared_with")
+        if beside not in can_run or beside == step.id or step.id not in can_run:
+            continue
+        if step.id in found or compared_step(records[step.id], records)[0] is None:
+            found |= {step.id, beside}
+    return found
+
+
 class Session:
     def __init__(self, folder: Path, steps: list[Step], records: dict, limits: Limits, most_step_seconds: float):
         self.folder = folder
@@ -144,6 +156,7 @@ class Session:
         self.limits = limits
         self.most_step_seconds = most_step_seconds
         self.token = secrets.token_hex(16)
+        self.name = f"{datetime.now():%Y-%m-%d %H:%M:%S} {self.token[:6]}"
         self.records = records
         self.stop = StopSignal()
         self.next_check = 0.0
@@ -152,8 +165,11 @@ class Session:
         failures = failures_of(self.records, step) + (status == FAILED)
         if failures and status != DONE:
             more["failures"] = failures
+        known = self.records.get(step.id, {})
+        if known.get("status") == DONE and known["session"] != self.name:
+            self.records[name_apart(step.id, known)] = known
         self.records[step.id] = {"kind": step.kind, "model": step.model, "status": status, "why": why, "asked": step.asked,
-                                 "about": step.about, **more}
+                                 "about": step.about, "conditions": step.conditions, "session": self.name, **more}
         shown = with_verdicts(self.records)
         write_json(self.folder / RESULTS, {"steps": shown})
         partial = self.folder / f"{TABLE}.partial"
@@ -166,15 +182,16 @@ class Session:
         guard = Guard(self.token)
         try:
             self.states.remove_left_behind()
+            to_run = unfinished(self.records, self.steps)
             for step in self.steps:
-                if was_done(self.records, step):
+                if step.id in to_run:
+                    self._start(step)
+                elif was_done(self.records, step):
                     print(f"{step.id}: done before", flush=True)
                 elif has_failed_for_good(self.records, step):
                     print(f"{step.id}: failed {MOST_FAILURES} times and is not tried again: {self.records[step.id]['why']}", flush=True)
-                elif step.skip:
-                    self.note(step, SKIPPED, step.skip)
                 else:
-                    self._start(step)
+                    self.note(step, SKIPPED, step.skip)
         except SessionStopped as error:
             print(f"stopped: {error}. The same command goes on from here.", file=sys.stderr)
             return STOPPED_EARLY
@@ -195,7 +212,8 @@ class Session:
         started, status, why, answer, ending = time.monotonic(), DONE, "", None, None
         try:
             answer = self._measure(step)
-            judged({"kind": step.kind, "model": step.model, "about": step.about, "answer": answer}, self.records)
+            judged({"kind": step.kind, "model": step.model, "about": step.about, "answer": answer, "session": self.name,
+                    "conditions": step.conditions}, self.records)
         except SessionStopped as error:
             status, why, ending = STOPPED, str(error), error
         except (StepFailed, BrokenAnswer) as error:
@@ -343,12 +361,12 @@ def folder_problem(folder: Path, live) -> str:
 
 
 def print_plan(steps: list[Step], records: dict, limits: Limits) -> None:
-    total = 0.0
+    total, to_run = 0.0, unfinished(records, steps)
     for number, step in enumerate(steps, 1):
         if step.skip:
             print(f"{number:>3}. {step.id}: left out, {step.skip}")
             continue
-        if was_done(records, step):
+        if step.id not in to_run and was_done(records, step):
             print(f"{number:>3}. {step.id}: done before")
             continue
         if has_failed_for_good(records, step):

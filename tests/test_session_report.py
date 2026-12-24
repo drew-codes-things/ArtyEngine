@@ -7,7 +7,8 @@ MODEL = "big:14b"
 
 
 def record(kind, answer, **about):
-    return {"kind": kind, "model": MODEL, "status": "done", "why": "", "about": about, "answer": answer, "seconds": 5}
+    return {"kind": kind, "model": MODEL, "status": "done", "why": "", "about": about, "answer": answer, "seconds": 5,
+            "session": "2026-12-24 22:00:00 aa", "conditions": {"context": 4096, "model file": ["big.gguf", 10, 20], "runtime build": "b1"}}
 
 
 def speed(prompt, reply):
@@ -26,6 +27,40 @@ def test_an_expert_cache_passes_only_by_the_margin_of_the_tuning(reply, passes):
 def test_a_size_without_its_comparison_is_not_judged():
     size = record("experts", speed(1000, 20.0), settings={"expert_cache_mb": 1024}, compared_with="off")
     assert report.judged(size, {})["passes"] is None
+
+
+@pytest.mark.parametrize("changed, said", [
+    ({"conditions": {"context": 8192, "model file": ["big.gguf", 10, 20], "runtime build": "b1"}}, "another context"),
+    ({"conditions": {"context": 4096, "model file": ["big.gguf", 10, 21], "runtime build": "b1"}}, "another model file"),
+    ({"conditions": {"context": 4096, "model file": ["big.gguf", 10, 20], "runtime build": "b2"}}, "another runtime build"),
+    ({"session": "2026-12-25 22:00:00 bb"}, "in this session")])
+def test_a_size_is_not_compared_with_a_run_under_other_conditions(changed, said):
+    size = record("experts", speed(1000, 20.0), settings={"expert_cache_mb": 1024}, compared_with="off")
+    off = record("experts", speed(1000, 10.0), settings={}, compared_with="off")
+    assert report.judged(size, {"off": off})["passes"] is True
+    found = report.judged(size, {"off": {**off, **changed}})
+    assert found["passes"] is None and found["setting"] is None and said in found["why"]
+
+
+def test_a_size_keeps_its_own_comparison_when_the_other_step_ran_again():
+    size = record("experts", speed(1000, 20.0), settings={"expert_cache_mb": 1024}, compared_with="off")
+    old = record("experts", speed(1000, 10.0), settings={}, compared_with="off")
+    new = {**record("experts", speed(1000, 40.0), settings={}, compared_with="off"), "session": "2026-12-25 22:00:00 bb"}
+    assert report.judged(size, {"off": new, report.name_apart("off", old): old})["passes"] is True
+
+
+def test_the_table_shows_sessions_and_unlike_sizes_apart():
+    answer = {"speed": {**speed(1000, 20.0), "first_token_long_cold_seconds": 1, "vram_mb": 5}, "chat": {"summary": {"passed": 1}}, "code": {"skipped": "x"}}
+    first = {**record("sizes", answer, size_mb=1), "model": "one:1b"}
+    other_file = {**first, "model": "two:2b", "conditions": {**first["conditions"], "model file": ["two.gguf", 1, 2]}}
+    other_context = {**first, "model": "three:3b", "conditions": {**first["conditions"], "context": 8192}}
+    later = {**first, "model": "four:4b", "session": "2026-12-25 22:00:00 bb"}
+    page = report.table({found["model"]: found for found in (first, other_file, other_context, later)})
+    parts = [part for part in page.split("## ") if "What each size can do" in part]
+    assert [[name for name in ("one:1b", "two:2b", "three:3b", "four:4b") if name in part] for part in parts] == [
+        ["four:4b"], ["one:1b", "two:2b"], ["three:3b"]]
+    steps = [part for part in page.split("## ") if part.startswith("Session")]
+    assert ["four:4b |" in part for part in steps] == [True, False] and "| one:1b |" in steps[1]
 
 
 @pytest.mark.parametrize("disk, passes", [(2.0, True), (4.2, False)])

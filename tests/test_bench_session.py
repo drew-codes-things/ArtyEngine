@@ -266,6 +266,66 @@ def test_the_expert_cache_is_compared_off_against_the_sizes(bench):
     assert records[f"experts:{EXPERTS}:tune"]["status"] == "done", said
 
 
+def test_sizes_are_compared_only_with_the_step_without_the_cache_of_their_own_session(bench):
+    bench.settings(vram_budget_mb=320)
+    options = ("--steps", "experts", "--tune-seconds", "60", "--num-ctx", "2048")
+    code, said = bench.run(*options, "--expert-sizes", "8", models=EXPERTS)
+    assert code == 0, said
+    off, first, second = (f"experts:{EXPERTS}:{label}" for label in ("off", "8", "16"))
+    before = bench.records()
+    code, said = bench.run(*options, "--expert-sizes", "8,16", models=EXPERTS)
+    after = bench.records()
+    assert code == 0 and f"{first}: done before" in said and f"{off}: started" in said, said
+    assert after[first] == before[first] and after[first]["verdict"]["passes"] is True
+    assert after[off]["session"] == after[second]["session"] != after[first]["session"]
+    assert after[second]["verdict"]["passes"] is True
+    assert after[f"{off} @ {before[off]['session']}"]["answer"] == before[off]["answer"]
+
+
+def test_a_size_whose_comparison_failed_is_measured_again_beside_it(bench, monkeypatch):
+    bench.settings(vram_budget_mb=320)
+    steps = bench.plan("--steps", "experts", "--expert-sizes", "8", "--num-ctx", "2048", models=EXPERTS).steps()
+    if len(steps) == 1:
+        pytest.fail(steps[0].skip)
+    off, size, tune = steps
+    done = {"status": "done", "session": "one", "conditions": size.conditions}
+    records = {size.id: {**done, "asked": size.asked, "about": size.about}, tune.id: {**done, "asked": tune.asked, "about": tune.about},
+               off.id: {**done, "status": "failed", "asked": off.asked, "about": off.about, "failures": 1}}
+    assert session.unfinished(records, steps) == {off.id, size.id}
+    records[off.id]["failures"] = 3
+    assert session.unfinished(records, steps) == set()
+    records[off.id]["status"] = "done"
+    assert session.unfinished(records, steps) == set()
+
+
+@pytest.mark.parametrize("changed", ["model", "runtime", "system prompt", "tools"])
+def test_a_changed_file_makes_the_step_run_again(bench, changed):
+    tools = bench.tmp_path / "tools.json"
+    tools.write_text("[]")
+    options = ("--steps", "sizes", "--tools", str(tools))
+    before = bench.plan(*options).steps()[0]
+    path = {"model": bench.plan(*options).store.get(SMALL).model_path, "runtime": bench.tmp_path / RELEASE / "arty-runtime-server",
+            "system prompt": bench.tmp_path / "prompt.md", "tools": tools}[changed]
+    known = {before.id: {"status": "done", "asked": before.asked, "about": before.about}}
+    assert session.unfinished(known, bench.plan(*options).steps()) == set()
+    found = path.stat()
+    os.utime(path, ns=(found.st_atime_ns, found.st_mtime_ns + 1))
+    after = bench.plan(*options).steps()[0]
+    assert session.unfinished(known, [after]) == {before.id} and after.conditions != before.conditions
+
+
+def test_a_runtime_put_behind_the_same_link_makes_the_step_run_again(bench):
+    link = bench.tmp_path / "server"
+    link.symlink_to(bench.tmp_path / RELEASE / "arty-runtime-server")
+    bench.settings(runner_binary=str(link))
+    before = bench.plan("--steps", "sizes").steps()[0]
+    other = bench.tmp_path / "runtime-b12111-linux-cuda-12.8-x64" / "arty-runtime-server"
+    script(other, sys.executable, stand_in_card.__file__, "serve")
+    link.unlink()
+    link.symlink_to(other)
+    assert bench.plan("--steps", "sizes").steps()[0].asked != before.asked
+
+
 def test_the_saved_prompt_step_times_reading_memory_and_disk(bench):
     (bench.tmp_path / "prompt.md").write_text(SETUP)
     bench.runtime(keeps_slots=True)

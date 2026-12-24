@@ -21,6 +21,9 @@ MARGINS = (f"Margins: guessing ahead needs +{WORTHWHILE_GAIN:.0%} in one kind of
            f"{1 - FASTER_SHARE:.0%} less time; a context has to be longer than the one in use now.")
 
 
+ALIKE_FOR_ALL_MODELS = ("context", "engine settings", "runtime build", "input files")
+
+
 class BrokenAnswer(ValueError):
     pass
 
@@ -70,14 +73,28 @@ def speeds_of(answer: dict) -> Speeds:
     return Speeds(prompt, reply)
 
 
+def name_apart(step: str, record: dict) -> str:
+    return f"{step} @ {record['session']}"
+
+
+def compared_step(record: dict, records: dict) -> tuple[dict | None, str]:
+    name = record["about"]["compared_with"]
+    found = [records[known] for known in (name, name_apart(name, record)) if known in records]
+    same = next((other for other in found if other["status"] == DONE and other["session"] == record["session"]), None)
+    if same is None:
+        return None, "the step without the cache is not done in this session"
+    unlike = [name for name, value in record["conditions"].items() if same["conditions"].get(name) != value]
+    return (None, f"the step without the cache had another {', another '.join(unlike)}") if unlike else (same, "")
+
+
 def expert_cache(record: dict, records: dict) -> dict:
     speeds = speeds_of(record["answer"])
     seconds = f"{speeds.request_seconds:.2f} s for a prompt of 1000 tokens with a reply of 250"
     if not record["about"]["settings"]:
         return verdict(None, f"{seconds}, what the sizes are compared with")
-    off = records.get(record["about"]["compared_with"], {})
-    if off.get("status") != DONE:
-        return verdict(None, f"{seconds}; nothing to compare with, the step without the cache is not done")
+    off, problem = compared_step(record, records)
+    if off is None:
+        return verdict(None, f"{seconds}; nothing to compare with, {problem}")
     before = speeds_of(off["answer"])
     return verdict(speeds.is_clearly_faster_than(before), f"{seconds}, {before.request_seconds:.2f} s without the cache",
                    for_model(record, record["about"]["settings"]))
@@ -108,7 +125,7 @@ def size_of_model(record: dict, records: dict) -> dict:
     speeds_of(answer["speed"])
     if errors := [error for part in ("chat", "code") for error in answer[part].get("errors", [])]:
         raise BrokenAnswer(f"{len(errors)} request(s) failed, the first with {errors[0]}")
-    return verdict(None, "compare the models in the second table")
+    return verdict(None, "compare the models in the table of the sizes")
 
 
 JUDGES = {CONTEXT: longest_context, GUESS: guessing, PAIR: guessing, EXPERTS: expert_cache, TUNE: tuning_result, PROMPT: saved_prompt,
@@ -155,22 +172,34 @@ def quality(part: dict | None) -> str:
     return ", ".join(f"{name} {value}" for name, value in part["summary"].items() if not isinstance(value, (dict, list)))
 
 
-def size_row(record: dict, records: dict) -> str:
-    speed, model = record["answer"]["speed"], record["model"]
-    useful = next((found["answer"]["longest_useful_prompt"]["tokens"] for found in records.values()
-                   if found["kind"] == CONTEXT and found["model"] == model and found["status"] == DONE), None)
-    return row_of([model, record["about"]["size_mb"], quality(record["answer"].get("chat")), quality(record["answer"].get("code")),
+def size_row(record: dict) -> str:
+    speed = record["answer"]["speed"]
+    return row_of([record["model"], record["about"]["size_mb"], quality(record["answer"].get("chat")), quality(record["answer"].get("code")),
                    speed["prompt_tokens_per_second"], speed["generate_tokens_per_second"], speed["first_token_long_cold_seconds"],
-                   speed["vram_mb"], useful or "-"])
+                   speed["vram_mb"]])
+
+
+def like_ones(sizes: list[dict]) -> list[list[dict]]:
+    groups: dict[str, list] = {}
+    for record in sizes:
+        shared = {name: record["conditions"].get(name) for name in ALIKE_FOR_ALL_MODELS}
+        groups.setdefault(json.dumps(shared, sort_keys=True, default=str), []).append(record)
+    return list(groups.values())
+
+
+def session_part(session: str, records: dict) -> list[str]:
+    lines = ["", f"## Session {session}", "", "| Step | Status | Took | Passes the margin | Setting that would follow | Why |",
+             "|---|---|---|---|---|---|", *(step_row(step, record) for step, record in records.items())]
+    for alike in like_ones([record for record in records.values() if record["kind"] == SIZES and record["status"] == DONE]):
+        lines += ["", f"## What each size can do, at a context of {alike[0]['conditions'].get('context')} (session {session})", "",
+                  "| Model | File (MiB) | Chat | Code | Reading (tok/s) | Writing (tok/s) | First word (s) | Card (MiB) |",
+                  "|---|---|---|---|---|---|---|---|", *map(size_row, alike)]
+    return lines
 
 
 def table(records: dict) -> str:
-    lines = ["# Measuring session", "", MARGINS, "", "Nothing here was changed on the live service. The settings are what would follow.", "",
-             "| Step | Status | Took | Passes the margin | Setting that would follow | Why |", "|---|---|---|---|---|---|",
-             *(step_row(step, record) for step, record in records.items())]
-    sizes = [record for record in records.values() if record["kind"] == SIZES and record["status"] == DONE]
-    if sizes:
-        lines += ["", "## What each size can do", "",
-                  "| Model | File (MiB) | Chat | Code | Reading (tok/s) | Writing (tok/s) | First word (s) | Card (MiB) | Longest useful prompt |",
-                  "|---|---|---|---|---|---|---|---|---|", *(size_row(record, records) for record in sizes)]
+    lines = ["# Measuring session", "", MARGINS, "", "Nothing here was changed on the live service. The settings are what would follow.",
+             "Only rows of one table are compared: the same session, settings, context, runtime build and, for one model, model file."]
+    for session in sorted({record["session"] for record in records.values()}, reverse=True):
+        lines += session_part(session, {step: record for step, record in records.items() if record["session"] == session})
     return "\n".join(lines) + "\n"

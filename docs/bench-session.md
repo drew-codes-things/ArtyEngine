@@ -63,7 +63,11 @@ failed, also when other parts of it gave numbers. A changed model, runtime or op
 ## How to stop it
 
 Press Ctrl-C once and wait, up to a minute. The step that was running is lost, the finished ones are kept. The same command
-goes on where it stopped; a step runs again when the model, the runtime or its options have changed.
+goes on where it stopped; a step runs again when the model file, the runtime, an input file or its options have changed.
+
+The table keeps the starts of the session apart. A size of the expert cache is only compared with an `off` from the same start,
+with the same settings, model file and runtime build, so `off` runs again when a size is still to do. The models are listed
+together only with the same context, settings, runtime build and input files.
 
 It also stops by itself:
 

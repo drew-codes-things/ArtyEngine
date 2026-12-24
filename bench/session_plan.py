@@ -34,6 +34,7 @@ PROTECTS_THE_MACHINE = (KEEP_FREE, "vram_budget_mb", "load_overhead_mb", "fit_ta
                         "load_timeout_seconds", "pull_rate_bytes", "prompt_disk_mb")
 LEAST_DISK_FREE_MB = 15360
 DECIDED_BY_THE_SESSION = frozenset({*RPC_CHECKS, "ctx", GUESS_AHEAD, EXPERT_CACHE_MB, PROMPT_ON_DISK, LOADS_WITH, IDLE_SETTING})
+SET_PER_MODEL = ("model_settings", "extra_args", "speculative")
 OWN_STORE = "models"
 CANNOT_READ = (ModelNotFound, GgufError, OSError, ValueError, RecursionError)
 SMALL_MODEL_SHARE = 0.25
@@ -61,6 +62,7 @@ class Step:
     config: dict = field(default_factory=dict)
     about: dict = field(default_factory=dict)
     files: tuple = ()
+    conditions: dict = field(default_factory=dict)
 
     @property
     def asked(self) -> str:
@@ -107,9 +109,24 @@ class Plan:
     def _step(self, model: Model, kind: str, command, seconds: float, about: dict | None = None, settings: dict | None = None,
               label: str = "", draft: Model | None = None, **config) -> Step:
         inputs = [self.arguments.system_prompt, self.arguments.tools, self.arguments.edit_tools]
-        files = [self._runtime(model)[1].runner_binary, model.load_digest, *([draft.load_digest] if draft else []), *map(file_facts, inputs)]
+        models = [model, draft] if draft else [model]
+        model_files = [[one.load_digest, file_facts(one.model_path)] for one in models]
+        files = {"model file": model_files, "runtime build": self._runtime_facts(model), "input files": [*map(file_facts, inputs)]}
+        config = self._config(model, settings or {}, config)
         return Step(f"{EXPERTS if kind == TUNE else kind}:{model.name}{label}", kind, model.name, seconds + START_SECONDS, command=command,
-                    config=self._config(model, settings or {}, config), about=about or {}, files=tuple(files))
+                    config=config, about=about or {}, files=tuple(files.values()),
+                    conditions={**files, **self._shared_settings(model, config, settings or {})})
+
+    @staticmethod
+    def _shared_settings(model: Model, config: dict, compared: dict) -> dict:
+        of_model = {key: value for key, value in config["model_settings"][model.name].items() if key not in compared}
+        return {"context": config["default_ctx"], "model settings": [of_model, config["extra_args"][model.name], config.get("speculative")],
+                "engine settings": {key: value for key, value in config.items() if key not in SET_PER_MODEL}}
+
+    def _runtime_facts(self, model: Model) -> list:
+        runtime = self._runtime(model)[1]
+        found = installed_server(runtime)
+        return file_facts(found[0].resolve()) if found else [runtime.runner_binary]
 
     def _config(self, model: Model, settings: dict, changed: dict) -> dict:
         of_model = {key: value for key, value in self.live.settings_for(model.name).items() if key not in DECIDED_BY_THE_SESSION}
