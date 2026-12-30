@@ -25,7 +25,7 @@
 | `guests` | `{}` | A door of its own for guests, off while empty ([below](#the-guests-door)) |
 | `voice_callers` | `[]` | Addresses or networks (`"192.0.2.7"`, `"192.0.2.0/24"`) whose requests may claim `voice` ([below](#slots-the-queue-and-priority)) |
 | `owner_key_file` | empty | A file holding only the owner's key, readable by its owner alone (`chmod 600`); a request that carries the key may claim `voice`, and with `api_keys` set the key opens every route ([how](security.md#which-key-counts)) |
-| `cache_ram_mb` | `1024` | Prompt cache kept in RAM |
+| `cache_ram_mb` | `1024` | The most RAM the prompt cache of each loaded model may take ([below](#memory-outside-the-card)) |
 | `fit_target_mb` | `256` | Headroom the runtime leaves when it fits layers on the card |
 | `compact_tool_json` | `true` | Writes tool definitions into the prompt without spaces (fewer prompt tokens) |
 | `default_keep_alive` | `5m` | How long a model stays loaded after a request that names no `keep_alive`; `-1` keeps it loaded |
@@ -194,9 +194,9 @@ With `main_model` set, that model is kept warm:
 
 - it is loaded when the engine starts, and it does not use `default_keep_alive`: it stays until `keep_alive` in a request
   or in its `model_settings` puts it to sleep;
-- it is only loaded this way when it fits beside what is already loaded, in `vram_budget_mb` and the free memory, and
-  no model is answering. Nothing is ever unloaded for it. A request for another model may unload it as usual, and it
-  comes back once there is room;
+- it is only loaded this way when it fits beside what is already loaded, in `vram_budget_mb`, the free memory and the
+  [memory outside the card](#memory-outside-the-card), and no model is answering. Nothing is ever unloaded for it. A
+  request for another model may unload it as usual, and it comes back once there is room;
 - a request for another model stops a warm load that is still running;
 - after a crash, or a load that fails or hangs past `load_timeout_seconds`, it is tried again after 5 s, then 10, 20 and
   so on up to 10 minutes. Five minutes of running puts the wait back to 5 s;
@@ -261,6 +261,32 @@ lists the models it may be loaded beside, and an empty list means it is only eve
   first; when it is answering, the load waits for it, up to 10 minutes, and then fails with the reason.
 - The main model is not kept warm beside a model it may not share with; it comes back once that one is gone.
 - A draft model is part of the model it drafts for, so it needs no entry.
+
+## Memory outside the card
+
+Every loaded model also takes some of the machine's memory. When the engine runs under a memory limit of its own (such as
+`MemoryMax` in the shipped service, or any control group above it), it looks at that limit before it loads a model beside
+another one. If the new model does not fit under it, idle models are unloaded first, the longest unused one first, as for
+the card's memory. Without such a limit nothing is unloaded for this reason.
+
+- **What is used** is read from the control group: the engine and all its runtimes together. Files the kernel only keeps in
+  memory, such as the model files, don't count, because the kernel drops them before it kills anything. 10 percent of
+  what is left, at least 512 MiB, is kept free.
+- **What the new model needs** is an estimate: 2048 MiB for its runtime, its prompt cache (`cache_ram_mb`, or `--cache-ram` in
+  its `extra_args`; none for an embedding model), and the part of the model that does not go onto the card. The 2048 MiB
+  come from a 27B model whose runtime had 3.1 GB of its own with a prompt cache of 1 GB.
+- **What stays**: a model that is answering or has a request waiting, and the `main_model` when the new model is the smaller
+  one. The new model is not refused and does not wait for them. It loads beside them, and the log says that the memory
+  is short.
+
+The prompt cache of a loaded model fills up over time, and only what it takes at that moment is counted. So two models can
+still pass the limit later. The kernel then kills one runtime, and with `OOMPolicy=continue`, as in the shipped service, only
+that one: the engine and the other models go on, and the next request loads the model again. An answer that nothing was
+sent of yet is asked once more on the fresh runtime. If that one dies too, the request ends with an error. A streamed
+answer that had begun ends with an error. To keep more models loaded, raise `MemoryMax` or lower `cache_ram_mb`.
+
+The log says why a model left: `unloading A to make room for B: it needs ~3072 MiB of the machine's memory and 2658 MiB is
+usable under the engine's limit`, or `it needs ~9000 MiB on the card`.
 
 ## The fixed prompt on disk
 

@@ -828,6 +828,26 @@ def test_the_smallest_limit_on_the_way_up_wins(tmp_path):
     assert gpu.cgroup_room_mb(root, listing) == 1024
 
 
+@pytest.mark.parametrize("v1, own, folder", [(False, "0::/engine", "engine"), (True, "4:memory:/engine", "memory/engine")])
+def test_files_the_kernel_keeps_in_memory_count_as_room_only_when_asked(tmp_path, v1, own, folder):
+    root = tmp_path / "cgroup"
+    write_level(root / folder, 6500, 6400, v1=v1)
+    prefix = "total_" if v1 else ""
+    own_numbers = "active_file 1\ninactive_file 1\n" if v1 else ""
+    (root / folder / "memory.stat").write_text(f"anon 5\n{own_numbers}{prefix}active_file {1000 * MIB}\n{prefix}inactive_file {2000 * MIB}\n")
+    listing = tmp_path / "listing"
+    listing.write_text(f"{own}\n")
+    assert gpu.cgroup_room_mb(root, listing) == 100
+    assert gpu.cgroup_room_mb(root, listing, file_cache_is_room=True) == 3100
+
+
+def test_a_limit_without_numbers_of_the_kept_files_counts_everything_as_used(tmp_path):
+    root = tmp_path / "cgroup"
+    write_level(root, 6500, 6400)
+    assert gpu.cgroup_room_mb(root, tmp_path / "no-listing", file_cache_is_room=True) == 100
+    assert gpu.cgroup_room_mb(tmp_path / "empty", tmp_path / "no-listing", file_cache_is_room=True) is None
+
+
 def test_a_version_one_memory_controller_limit_caps_the_ram_figure(tmp_path):
     root = tmp_path / "cgroup"
     write_level(root / "memory" / "system.slice" / "arty-engine.service", 4 * 1024, 1024, v1=True)
