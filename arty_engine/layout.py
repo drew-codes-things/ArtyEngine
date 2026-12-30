@@ -8,6 +8,7 @@ import urllib.request
 from dataclasses import dataclass, replace
 
 from .autoctx import usable_mb
+from .cardchoices import FROM_NOTHING
 from .cards import choosable_cards, listed_card_status, suggested_split_mode
 from .config import load_config
 from .gguf import GgufError
@@ -31,6 +32,7 @@ class Need:
     needed_mb: int | None = None
     context: int | None = None
     now: object = ANY_CARD
+    now_set_by: str = FROM_NOTHING
     is_main: bool = False
     is_configured: bool = False
     obstacle: str = ""
@@ -51,7 +53,8 @@ class Placement:
 
     def describe(self) -> dict:
         return {"model": self.need.model, "needed_mb": self.need.needed_mb, "context_length": self.need.context,
-                "now": self.need.now, GPU_CHOICE: self.gpu, SPLIT_MODE: self.split_mode, "why": self.why}
+                "now": self.need.now, "now_set_by": self.need.now_set_by, GPU_CHOICE: self.gpu, SPLIT_MODE: self.split_mode,
+                "why": self.why}
 
 
 def in_order_of_claim(need: Need) -> tuple:
@@ -114,13 +117,15 @@ def obstacle_to_choosing(plan) -> str:
 
 
 def need_of(pool, model) -> Need:
-    settings = pool.config.settings_for(model.name, pool.resolve_name)
-    known = {"model": model.name, "now": settings.get(GPU_CHOICE, ANY_CARD), "is_main": model.name == pool.main_model(),
-             "is_configured": bool(settings)}
+    setting = pool.card_setting(model.name)
+    settings = setting.settings
+    known = {"model": model.name, "now": setting.gpu, "now_set_by": setting.set_by,
+             "is_main": model.name == pool.main_model(), "is_configured": bool(settings)}
     if not model.runnable:
         return Need(**known, obstacle=model.unrunnable_reason)
     try:
-        plan = pool.plan(model, settings.get("ctx") or model.params.get("num_ctx") or pool.config.default_ctx)
+        context = settings.get("ctx") or model.params.get("num_ctx") or pool.config.default_ctx
+        plan = pool.plan(model, context, without_measured=True)
         return Need(**known, needed_mb=pool.full_estimate_mb(plan), context=plan.ctx, obstacle=obstacle_to_choosing(plan),
                     split_refusal=pool.split_refusal(plan, BY_TENSOR))
     except UNREADABLE_MODEL as error:
@@ -137,7 +142,7 @@ def with_split_mode(placement: Placement, cards: list[Card], links: dict) -> Pla
     return replace(placement, split_mode=mode, why=f"{placement.why}, {SPLIT_WORDS[mode]} because {reason}")
 
 
-def suggest(engine) -> dict:
+def suggest(engine, needs: list[Need] | None = None) -> dict:
     pool = engine.pool
     listed = pool.cards()
     described = [listed_card_status(card) for card in listed]
@@ -148,7 +153,8 @@ def suggest(engine) -> dict:
     if problem:
         return {"cards": described, "models": [], "model_settings": {}, "vram_budget_mb": pool.config.vram_budget_mb,
                 "suggested_vram_budget_mb": None, "note": problem}
-    placed = placements([need_of(pool, model) for model in engine.listed_models()], room, pool.config.load_overhead_mb)
+    needs = [need_of(pool, model) for model in engine.listed_models()] if needs is None else needs
+    placed = placements(needs, room, pool.config.load_overhead_mb)
     links = pool.card_links()
     placed = [with_split_mode(placement, choosable, links) for placement in placed]
     return {"cards": described, "models": [placement.describe() for placement in placed],
@@ -170,15 +176,19 @@ def choice_words(choice, names: dict[str, str]) -> str:
     return "split over " + " and ".join(f"{names.get(share['id'], share['id'])} ({share['weight'] / whole:.0%})" for share in choice)
 
 
-def report(answer: dict) -> None:
-    print("cards:" if answer["cards"] else "no card was found")
-    for card in answer["cards"]:
+def report_cards(cards: list[dict]) -> dict[str, str]:
+    print("cards:" if cards else "no card was found")
+    for card in cards:
         memory = "memory not readable" if card["total_mb"] is None else f"{card['free_mb']} MiB free of {card['total_mb']} MiB"
         print(f"  {card['id'] or 'no readable id'}  {card['name']}, {memory}")
+    return {card["id"]: f"{card['name']} {card['id']}" for card in cards if card["id"]}
+
+
+def report(answer: dict) -> None:
+    names = report_cards(answer["cards"])
     if answer["note"]:
         print(f"no layout is suggested: {answer['note']}")
         return
-    names = {card["id"]: f"{card['name']} {card['id']}" for card in answer["cards"] if card["id"]}
     print("suggested:")
     for entry in answer["models"]:
         needed = "" if entry["needed_mb"] is None else f", needs {entry['needed_mb']} MiB at context {entry['context_length']}"

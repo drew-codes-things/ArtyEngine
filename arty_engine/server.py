@@ -22,7 +22,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import VERSION, advisor, gpu, guesstest, layout, recipes, remote, runtimetest, streamcalls, suggest, toolcalls, translate, wsl
+from . import VERSION, advisor, gpu, guesstest, layout, modelcards, recipes, remote, runtimetest, streamcalls, suggest, toolcalls, translate, wsl
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .callers import VoiceCallers
@@ -72,7 +72,7 @@ SUCCESS = {"status": "success"}
 LISTEN_BACKLOG = 1024
 PATHS_WITHOUT_A_KEY = ("/", "/health")
 MANAGING_PATHS = ("/api/delete", "/api/pull", "/api/create", "/api/copy", "/api/rename", "/api/load-test",
-                  "/api/guess-test", "/api/tune", "/api/logs", "/api/extra-runtimes")
+                  "/api/guess-test", "/api/tune", "/api/logs", "/api/extra-runtimes", modelcards.ROUTE)
 KEY_NEEDED = "an API key is needed: send a valid one as Authorization: Bearer <key> or x-api-key"
 LAST_ANSWERS_SECONDS = 2
 MOST_LOG_FOLLOWERS = 8
@@ -884,7 +884,7 @@ def make_handler(engine: Engine):
         def do_GET(self):
             self._dispatch({"/": self.root, "/api/tags": self.tags, "/api/ps": self.ps, "/api/version": self.version,
                             "/api/workers": self.workers, "/api/status": self.status, "/api/gpu-layout": self.gpu_layout,
-                            "/api/logs": self.logs, "/api/extra-runtimes": self.extra_runtimes,
+                            "/api/logs": self.logs, "/api/extra-runtimes": self.extra_runtimes, modelcards.ROUTE: self.model_cards,
                             "/v1/models": self.v1_models,
                             "/v1/models/": self.v1_model, "/props": self.props, "/slots": self.slots, "/metrics": self.metrics,
                             "/lora-adapters": self.lora_adapters, "/health": self.health})
@@ -917,6 +917,7 @@ def make_handler(engine: Engine):
                             "/api/formats": self.formats, "/api/suggest": self.suggest,
                             "/api/rename": self.rename, "/api/load-test": self.load_test, "/api/guess-test": self.guess_test,
                             "/api/tune": self.tune, "/api/extra-runtimes": self.change_extra_runtimes,
+                            modelcards.ROUTE: self.choose_model_card,
                             BLOBS_PREFIX: self.blob, "/v1/chat/completions": self.v1_chat, "/v1/completions": self.v1_completions,
                             "/v1/embeddings": self.v1_embeddings, "/v1/rerank": self.rerank, "/rerank": self.rerank,
                             "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/apply-template": self.apply_template,
@@ -962,10 +963,30 @@ def make_handler(engine: Engine):
                                   "queue": engine.turns.status(), "guests": {"door": engine.guests.describe(), "answers": engine.turns.carried_answers()},
                                   "load_times": engine.pool.records.describe(), "main_model": engine.warm.status(),
                                   "saved_prompts": engine.pool.prompts.describe(), "guess_ahead": engine.pool.guesses.describe(),
-                                  "tuning": engine.pool.tuning.describe(), **self._cards_asked_for()})
+                                  "tuning": engine.pool.tuning.describe(), **self._chosen_cards(), **self._cards_asked_for()})
 
         def gpu_layout(self):
             self._send_json(200, layout.suggest(engine))
+
+        def _chosen_cards(self) -> dict:
+            if self.key and not self.key.manage:
+                return {}
+            return {"model_cards": {name: setting.describe() for name, setting in engine.pool.card_settings().items()}}
+
+        def model_cards(self):
+            self._send_json(200, modelcards.listing(engine))
+
+        def choose_model_card(self):
+            if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
+                raise ApiError(403, "the card of a model is only changed by a request from the engine's own machine")
+            request = self._body()
+            model = engine.model(request.get("model"))
+            if remote.is_remote(model):
+                raise ApiError(400, f"{model.name} runs on a remote server, so it has no card here")
+            try:
+                self._send_json(200, modelcards.choose(engine.pool, model, request))
+            except modelcards.CardRefused as error:
+                raise ApiError(error.status, str(error)) from error
 
         def _cards_asked_for(self) -> dict:
             if not self._query_switch("gpu"):
@@ -1772,7 +1793,7 @@ def warn_when_no_models(store: ModelStore, config: Config) -> None:
 def main(argv=None) -> None:
     parser = argparse.ArgumentParser(prog="arty-engine", description="ArtyEngine, a local model server",
                                      epilog="Other modes, each with a --help of its own: python3 -m arty_engine worker, runtime, "
-                                            "rename, formats, guess-test, tune, gpu-layout, key, extras or check")
+                                            "rename, formats, guess-test, tune, gpu-layout, model-cards, key, extras or check")
     parser.add_argument("--config", default=None, help="JSON settings file (default: $ARTY_ENGINE_CONFIG or built-in defaults)")
     parser.add_argument("--listen", default=None, help="host:port to listen on")
     parser.add_argument("--verbose", action="store_true")

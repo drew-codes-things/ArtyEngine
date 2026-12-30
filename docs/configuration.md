@@ -226,10 +226,10 @@ The config holds the hash only, and an entry with the key itself stops the engin
 | `requests_per_minute` | Requests of any kind the key may start within 60 seconds |
 | `max_concurrent` | Requests of the key that may run at the same time |
 | `models` | The only models the key may use, by any name they answer to. The lists still show the others |
-| `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test, a guess test or a tuning, list and change the [extra runtimes](#extra-runtimes), read the logs, unload a model by an empty prompt with `keep_alive: 0`, save, restore or erase a slot, choose one with `id_slot` and set the scales of `/lora-adapters`; without it those answer 403. It reaches every model, so it can't be combined with `models` |
+| `manage` | `true` lets the key delete, pull, make, copy and rename models, send blobs, start a load test, a guess test or a tuning, list and change the [extra runtimes](#extra-runtimes) and the [card of a model](#choosing-a-card-from-an-app), read the logs, unload a model by an empty prompt with `keep_alive: 0`, save, restore or erase a slot, choose one with `id_slot` and set the scales of `/lora-adapters`; without it those answer 403. It reaches every model, so it can't be combined with `models` |
 
 A missing or wrong key answers 401, something the key may not do 403, and a limit that is reached 429. The counts start
-again when the engine does. `python3 -m arty_engine rename`, `formats`, `guess-test`, `tune`, `gpu-layout`, `extras use` and
+again when the engine does. `python3 -m arty_engine rename`, `formats`, `guess-test`, `tune`, `gpu-layout`, `model-cards`, `extras use` and
 `extras normal` send the key in the environment variable `ARTY_ENGINE_KEY`; the scripts in `tools` and `bench` send none.
 The random key each model runtime gets is separate and works as before.
 
@@ -849,6 +849,29 @@ its `model_settings`:
   never uses RPC workers. A request's `main_gpu` is ignored for it. A split counts as a layout set by hand, so it gets no
   [automatic context size](#automatic-context-size).
 - Older engines refuse to start with `gpu` in `model_settings`; take it out before going back to one.
+
+### Choosing a card from an app
+
+An app can choose the card of a model while the engine runs, with [`POST /api/model-cards`](api.md#the-card-of-a-model), and
+so can the command line:
+
+```bash
+python3 -m arty_engine model-cards
+python3 -m arty_engine model-cards set example-model:8b GPU-11111111-aaaa-bbbb-cccc-222222222222
+```
+
+- `set` takes a card id, `auto`, or `file` to go back to the setting in `engine.json`. A split is chosen through the API.
+- A choice counts over `gpu` in `engine.json`, also when it is `auto`. The list, `model_cards` in `/api/status`,
+  `now_set_by` in `/api/gpu-layout` and the engine log at each load say which one counts.
+- It follows the same rules as the setting, together with the model's other settings in `engine.json`, and names only
+  cards the engine finds now. When `engine.json` later rules it out (with `main_gpu`, for example), the file counts, and
+  `note` and the log say so.
+- It counts from the model's next load. A loaded model finishes its answers and stays where it is until then.
+- When the chosen card has gone, loading fails with the same message as for the setting, and another can be chosen.
+- What was measured on other cards (an [extra runtime](#extra-runtimes), a [pair](#a-small-model-that-guesses-for-a-big-one),
+  a [tuning](#tuning-a-model-for-this-machine)) is not used on the new one, as after a change of the setting.
+- Choices are kept in `state_dir/model-cards.json`; `engine.json` is never written. When that file can't be read, the log
+  says so and `engine.json` counts.
 
 ### How a model is split over cards
 

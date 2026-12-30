@@ -191,6 +191,7 @@ Upgrading an install from before 14 Nov 2026: [docs/install.md](docs/install.md#
 | `/tokenize`, `/detokenize`, `/apply-template`, `/infill`, `/props`, `/slots`, `/metrics`, `/lora-adapters` | The model runtime's own routes, per model |
 | `GET /api/workers`, `GET /api/status` | RPC workers and the engine's state, with load and swap times, and GPU readings with `?gpu=true` |
 | `GET /api/gpu-layout` | The graphics cards and a suggested card for each model |
+| `GET /api/model-cards`, `POST /api/model-cards` | The [card each model runs on](docs/configuration.md#choosing-a-card-from-an-app); chosen from the engine's own machine only |
 | `GET /api/logs` | The engine's or a model runtime's log, live with `?follow=true` |
 | `GET /api/extra-runtimes`, `POST /api/extra-runtimes` | The [extra runtimes](docs/configuration.md#extra-runtimes) and whether this machine can run them; changed from the engine's own machine only |
 | `POST /api/load-test` | Times a model's load modes, from the engine's own machine only |

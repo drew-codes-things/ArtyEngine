@@ -18,8 +18,9 @@
 | `POST /api/copy` | A second name for a model |
 | `HEAD /api/blobs/sha256:<hex>`, `POST /api/blobs/sha256:<hex>` | Whether the store has a blob (200 or 404); send one with a `Content-Length` or chunked (201 when new, 200 when already there; 507 when it would leave less than `pull_keep_free_mb` free) |
 | `DELETE /api/delete` | Models in the engine's own store. Models read in place from `model_roots` answer 405, internal models and deletes during a pull answer 409 |
-| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), `hardware` sums up the memory, the graphics device and the backend with its reason ([configuration.md](configuration.md#choosing-a-gpu-backend)), `cards` lists every graphics card with its id, name and memory ([choosing a card](configuration.md#choosing-a-card-for-each-model)), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk), and `tuning` in [tuning a model](configuration.md#tuning-a-model-for-this-machine). `GET /api/status?gpu=true` adds `gpus` ([below](#gpu-readings)) |
+| `GET /api/workers`, `GET /api/status` | RPC workers and their health; the engine's state in one answer, where each loaded model also carries `runtime` and `runtime_release` as in `/api/ps` ([rpc.md](rpc.md)), `hardware` sums up the memory, the graphics device and the backend with its reason ([configuration.md](configuration.md#choosing-a-gpu-backend)), `cards` lists every graphics card with its id, name and memory ([choosing a card](configuration.md#choosing-a-card-for-each-model)), `model_cards` the models with a card setting and who set it (left out for a key without `manage`), and `processor` says what the engine read about the processor and the threads it picks, `load_times` and `main_model` are described in [configuration.md](configuration.md#load-modes-and-load-times), `guess_ahead` in [guessing ahead](configuration.md#guessing-ahead) (also in `/api/ps`), `saved_prompts` in [the fixed prompt on disk](configuration.md#the-fixed-prompt-on-disk), and `tuning` in [tuning a model](configuration.md#tuning-a-model-for-this-machine). `GET /api/status?gpu=true` adds `gpus` ([below](#gpu-readings)) |
 | `GET /api/gpu-layout` | The graphics cards and a suggested card, or split, for each installed model; loads and changes nothing ([how](configuration.md#choosing-a-card-for-each-model)) |
+| `GET /api/model-cards`, `POST /api/model-cards` | The card each installed model is set to, who set it, whether it fits and a suggestion; choose another one ([below](#the-card-of-a-model)) |
 | `GET /api/logs` | The engine's own log or, with `?model=<name>`, one model's runtime log; `follow=true` keeps sending new lines ([below](#logs)). Only from the engine's own machine, or with a key that may manage (403) |
 | `GET /api/extra-runtimes`, `POST /api/extra-runtimes` | The extra runtimes, what they need and whether this machine can run them; check again, install or pick one ([below](#extra-runtimes)) |
 | `POST /api/load-test` | `{"model": "<model>"}`: times the model's load modes and remembers the fastest ([how](configuration.md#load-modes-and-load-times)). Unloads idle models, so only a request from the engine's own machine that no proxy passed on is served (403, [limits](security.md#the-load-test)); 409 when there is nothing to time or a model is busy |
@@ -390,6 +391,29 @@ can't read that model's file is greyed out too.
 
 `install`, `use` and `measure` answer 403 while `extra_runtimes` is not `true` in engine.json. With
 [`api_keys`](configuration.md#api-keys) set, both routes need a key with `manage`.
+
+## The card of a model
+
+`GET /api/model-cards` loads and changes nothing. It answers with `cards` (`id`, `name`, `free_mb`, `total_mb` and `room_mb`,
+the total less a safety margin), `models` and `note` (why no card is suggested, or empty). Each model has:
+
+| Field | What it says |
+|---|---|
+| `model` | Its name |
+| `gpu`, `set_by` | The choice that counts now (`auto`, a card id or a split) and where it comes from: `file`, `app` or `nothing` |
+| `in_file` | `gpu` in `engine.json`, or null |
+| `note` | Why a choice made in an app is not used, or empty |
+| `fits`, `fits_why` | Whether the cards it is set to can hold it when nothing else is loaded: true, false, or null when that is not known, and why |
+| `needed_mb`, `context_length` | The memory it needs at that context |
+| `waits_for_next_load` | True while it is loaded on other cards than the ones it is set to |
+| `suggested` | `gpu`, `split_mode` and `why` of `/api/gpu-layout`, or null. `split_mode` can only be set in `engine.json` |
+
+`POST /api/model-cards` takes `{"model": "<model>", "gpu": ...}`, only from the engine's own machine and not through a proxy
+(403). `gpu` is `auto`, a card id, a split such as `[{"id": "<card id>", "weight": 22}, {"id": "<card id>", "weight": 10}]`, or
+`file` to go back to the setting in `engine.json`. It answers with `model`, `gpu`, `set_by`, `note`, `waits_for_next_load`
+and `when`, a sentence that says from when it counts. A choice the setting in `engine.json` could not have answers 400, a
+card the engine does not find 409, both with the reason, and nothing changes. With [`api_keys`](configuration.md#api-keys)
+set, both routes need a key with `manage` ([how it works](configuration.md#choosing-a-card-from-an-app)).
 
 ## Model names
 
