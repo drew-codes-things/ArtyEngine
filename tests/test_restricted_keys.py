@@ -7,6 +7,8 @@ import pytest
 from arty_engine import guessahead
 from arty_engine.extras import CHOICES_FILE
 from arty_engine.keys import hash_of
+from arty_engine.runner import FOREVER, UNRESTRICTED
+from arty_engine.turns import BACKGROUND, Turn
 from engine_harness import RunningEngine
 from test_draft_pair import DRAFT, WINS, timings, with_a_driver
 from test_extras import MODEL, extras_on, folders_need_no_sync, new_files_are_closed_to_others
@@ -135,6 +137,67 @@ def test_the_watch_does_not_blame_a_pair_that_died_during_a_restricted_request(w
         runner.process.returncode = 139
         pool.reap_once()
     assert MODEL not in pool.runners and kept(tmp_path) == before
+
+
+def dies(pool, runner) -> None:
+    runner.process.returncode = 139
+    pool.reap_once()
+
+
+@pytest.mark.parametrize("hang_up", [ConnectionResetError, BrokenPipeError, TimeoutError])
+@pytest.mark.parametrize("holder, stays", [("plain", True), (UNRESTRICTED, False)])
+def test_a_pair_that_dies_just_after_a_client_hung_up_is_only_blamed_when_nothing_restricted_asked(with_a_pair, tmp_path, hang_up, holder, stays):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    with pytest.raises(hang_up), pool.asked_by(runner, holder):
+        raise hang_up("the client went away")
+    dies(pool, runner)
+    assert MODEL not in pool.runners and (kept(tmp_path) == before) is stays
+
+
+def test_an_extra_runtime_that_dies_just_after_a_restricted_client_hung_up_stays_chosen(with_a_runtime, tmp_path):
+    pool, before = with_a_runtime.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    with pytest.raises(ConnectionResetError), pool.asked_by(runner, "plain"):
+        raise ConnectionResetError("the client went away")
+    runner.process.returncode = 139
+    assert pool.drop_if_dead(runner) and kept(tmp_path) == before
+
+
+@pytest.mark.parametrize("holder, stays", [("plain", True), (UNRESTRICTED, False)])
+def test_a_pair_that_dies_just_after_an_answer_was_stopped_for_another_request(with_a_pair, tmp_path, holder, stays):
+    engine, before = with_a_pair.engine, kept(tmp_path)
+    runner, turn = engine.pool.runners[MODEL], Turn(BACKGROUND)
+    engine.with_runner(runner.plan.model, {}, FOREVER, lambda *_: turn.stop(), prefer_loaded=True, turn=turn, holder=holder)
+    dies(engine.pool, runner)
+    assert (kept(tmp_path) == before) is stays
+
+
+@pytest.mark.parametrize("key, stays", [(PLAIN, True), (MANAGER, False)])
+def test_a_pair_that_dies_in_the_middle_of_a_text_that_is_passed_on(with_a_pair, tmp_path, key, stays):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    runner.process.server.replies["/completion"] = {"cut_sse": ['data: {"content": "fi"}']}
+    assert ask(with_a_pair, {"prompt": "hi", "stream": True}, key, "/completion") == 200
+    wait_until(lambda: not runner.in_flight)
+    dies(pool, runner)
+    assert (kept(tmp_path) == before) is stays
+
+
+@pytest.mark.parametrize("path", ["/props", "/slots", "/lora-adapters", "/metrics"])
+@pytest.mark.parametrize("key, stays", [(PLAIN, True), (MANAGER, False)])
+def test_a_pair_that_dies_while_it_is_asked_how_it_is(with_a_pair, tmp_path, path, key, stays):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+
+    def answer_and_die(body):
+        dies(pool, runner)
+        return {"json": {}}
+    runner.process.server.replies[path] = answer_and_die
+    request = urllib.request.Request(f"{with_a_pair.url}{path}?model={MODEL}", headers={"Authorization": f"Bearer {key}"})
+    with urllib.request.urlopen(request, timeout=60) as response:
+        response.read()
+    assert MODEL not in pool.runners and (kept(tmp_path) == before) is stays
 
 
 @pytest.mark.parametrize("key, stays", [(PLAIN, True), (MANAGER, False)])

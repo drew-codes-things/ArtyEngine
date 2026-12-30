@@ -493,7 +493,7 @@ class Engine:
                 try:
                     if turn is not None:
                         self.turns.start(turn)
-                    with self.pool.asked_by(runner, holder):
+                    with self.pool.asked_by(runner, holder, lambda: turn is not None and turn.stopped):
                         return self._answered(work, runner, load_seconds)
                 except RunnerGone:
                     dropped = self.pool.drop_if_dead(runner)

@@ -1893,7 +1893,7 @@ class RunnerPool:
                 and tuning.fits_wholly_on_cards(inputs, total_context(self.config, plan)))
 
     @contextmanager
-    def asked_by(self, runner: Runner, holder: str):
+    def asked_by(self, runner: Runner, holder: str, was_stopped: Callable[[], bool] = bool):
         if holder == UNRESTRICTED or not runner.uses_what_was_measured:
             yield
             return
@@ -1902,16 +1902,21 @@ class RunnerPool:
         may_have_broken_it = True
         try:
             yield
-            may_have_broken_it = False
-        except RunnerGone:
+            may_have_broken_it = was_stopped()
+        except (RunnerGone, OSError):
             raise
         except Exception:
-            may_have_broken_it = not self.answers(runner)
+            may_have_broken_it = was_stopped() or not self.answers(runner)
             raise
         finally:
             if not may_have_broken_it:
                 with self.state:
                     runner.restricted_requests -= 1
+
+    def note_cut_answer(self, runner: Runner) -> None:
+        with self.state:
+            if runner.restricted_requests:
+                runner.restricted_requests += 1
 
     def note_reply(self, runner: Runner, timings) -> None:
         if runner.restricted_requests:

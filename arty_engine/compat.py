@@ -699,10 +699,11 @@ class CompatRoutes:
                 if not content_type.startswith(EVENT_STREAM):
                     self._send_text(200, errors_scrubbed(read_whole_answer(response).decode(errors="replace")), content_type)
                     return
-                self._pass_events_through(response, turn)
+                if not self._pass_events_through(response, turn):
+                    self.engine.pool.note_cut_answer(runner)
         self._with_local(model, request, keep_alive, run, turn)
 
-    def _pass_events_through(self, response, turn=None) -> None:
+    def _pass_events_through(self, response, turn=None) -> bool:
         line, failure = read_runner_line(response)
         if not line:
             raise RelayUnreachable(500, f"the model runner closed its answer before sending anything{failure}")
@@ -723,6 +724,7 @@ class CompatRoutes:
         elif not watcher.finished():
             self._write_chunk((b"" if watcher.at_line_start else EVENT_LINE_END) + cut_stream_event(failure))
         self._end_stream()
+        return watcher.finished()
 
     def _write_chunk(self, chunk: bytes) -> None:
         if not chunk:
@@ -832,7 +834,8 @@ class CompatRoutes:
         lines = engine_samples(len(self.engine.pool.loaded()), self.engine.pool.workers_status())
         for runner in self.engine.pool.loaded():
             try:
-                text = runner_text(runner, "/metrics")
+                with self.engine.pool.asked_by(runner, self._holder()):
+                    text = runner_text(runner, "/metrics")
             except RelayError:
                 continue
             lines += labelled_samples(public_metrics(text) if self._lacks_manage() else text, runner.name, seen)
