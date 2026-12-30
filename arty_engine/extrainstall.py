@@ -1,13 +1,15 @@
+import hashlib
 import shutil
 import stat
 import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 from .extracatalogue import ExtraRuntime, Package
 from .extrafacts import free_disk_mb
 from .extrapath import WRITABLE_BY_OTHERS
-from .runtime import (EXECUTABLE_BITS, PARTIAL_SUFFIX, RuntimeInstallError, download, make_closed_folder, open_url, safe_member,
+from .runtime import (CHUNK_BYTES, EXECUTABLE_BITS, PARTIAL_SUFFIX, RuntimeInstallError, download, make_closed_folder, open_url, safe_member,
                       swap_in, unpack)
 
 MB = 1024 * 1024
@@ -15,6 +17,8 @@ MOST_UNPACKED_MB = 16 * 1024
 ZIP_MODE_SHIFT = 16
 PLAIN_KINDS = (0, stat.S_IFREG, stat.S_IFDIR)
 ARCHIVE_ROOT = PurePosixPath(".")
+ENCRYPTED = 0x1
+NUL = "\0"
 
 
 class SizedResponse:
@@ -50,22 +54,27 @@ def terms(entry: ExtraRuntime, package: Package | None) -> str:
             f"{entry.official_project}, under the {entry.licence} licence")
 
 
-def tar_members(archive: Path):
-    with tarfile.open(archive, "r:gz") as bundle:
+def tar_members(archive: BinaryIO):
+    with tarfile.open(fileobj=archive, mode="r:gz") as bundle:
         for member in bundle:
             yield member.name, member.size, member.isreg() or member.isdir()
 
 
-def zip_members(archive: Path):
+def zip_members(archive: BinaryIO):
     with zipfile.ZipFile(archive) as bundle:
         for member in bundle.infolist():
-            yield member.filename, member.file_size, stat.S_IFMT(member.external_attr >> ZIP_MODE_SHIFT) in PLAIN_KINDS
+            if member.flag_bits & ENCRYPTED:
+                raise RuntimeInstallError(f"the download holds {member.filename!r}, an encrypted file; nothing was installed")
+            name = member.orig_filename if NUL in member.orig_filename else member.filename
+            yield name, member.file_size, stat.S_IFMT(member.external_attr >> ZIP_MODE_SHIFT) in PLAIN_KINDS
 
 
 def check_members(members, folder: Path) -> None:
     room_mb = free_disk_mb(folder)
     unpacked_bytes = 0
     for name, size_bytes, is_plain in members:
+        if NUL in name:
+            raise RuntimeInstallError(f"the download holds an unsafe path {name!r}; nothing was installed")
         if PurePosixPath(name) != ARCHIVE_ROOT:
             safe_member(name)
         if not is_plain:
@@ -77,17 +86,25 @@ def check_members(members, folder: Path) -> None:
             raise RuntimeInstallError("the unpacked download does not fit on the disk; nothing was installed")
 
 
-def unpack_zip(archive: Path, folder: Path) -> None:
+def digest_of(archive: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    while chunk := archive.read(CHUNK_BYTES):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def unpack_zip(archive: BinaryIO, folder: Path) -> None:
     check_members(zip_members(archive), folder)
     unpack(archive, folder)
 
 
-def unpack_tar(archive: Path, folder: Path) -> None:
+def unpack_tar(archive: BinaryIO, folder: Path) -> None:
     if not hasattr(tarfile, "data_filter"):
         raise RuntimeInstallError("this Python cannot unpack a tar archive safely; update Python")
     check_members(tar_members(archive), folder)
     folder.mkdir(parents=True)
-    with tarfile.open(archive, "r:gz") as bundle:
+    archive.seek(0)
+    with tarfile.open(fileobj=archive, mode="r:gz") as bundle:
         bundle.extractall(folder, filter="data")
 
 
@@ -112,17 +129,22 @@ def install(entry: ExtraRuntime, package: Package | None, folder: Path, opener=o
     archive, staging = (folder / f"{target.name}{ending}{PARTIAL_SUFFIX}" for ending in (".download", ""))
     make_closed_folder(folder)
     try:
-        found = download(package.url, archive, lambda url: SizedResponse(opener(url), package.size_bytes))
-        if found != package.sha256:
-            raise RuntimeInstallError(f"{package.url} has SHA-256 {found}, expected {package.sha256}; the download was deleted and "
-                                      "nothing was installed")
-        shutil.rmtree(staging, ignore_errors=True)
-        (unpack_zip if package.url.endswith(".zip") else unpack_tar)(archive, staging)
+        download(package.url, archive, lambda url: SizedResponse(opener(url), package.size_bytes))
+        with open(archive, "rb") as opened:
+            found = digest_of(opened)
+            if found != package.sha256:
+                raise RuntimeInstallError(f"{package.url} has SHA-256 {found}, expected {package.sha256}; the download was deleted "
+                                          "and nothing was installed")
+            opened.seek(0)
+            shutil.rmtree(staging, ignore_errors=True)
+            (unpack_zip if package.url.endswith(".zip") else unpack_tar)(opened, staging)
         make_server_startable(entry, staging)
         for path in (folder, staging, *staging.rglob("*")):
             close_to_others(path)
         swap_in(staging, target)
-    except (OSError, tarfile.TarError, zipfile.BadZipFile, EOFError) as error:
+    except RuntimeInstallError:
+        raise
+    except Exception as error:
         raise RuntimeInstallError(f"installing {entry.id} failed: {error}; nothing was installed") from error
     finally:
         archive.unlink(missing_ok=True)

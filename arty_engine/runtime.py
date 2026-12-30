@@ -12,6 +12,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from typing import BinaryIO
 
 from .config import load_config
 from .scrub import CORE_WORD
@@ -166,7 +167,7 @@ def expected_digest(info: ReleaseInfo, platform: str, given: str, custom_url: st
     return found
 
 
-def unpack(archive: Path, folder: Path) -> None:
+def unpack(archive: Path | BinaryIO, folder: Path) -> None:
     with zipfile.ZipFile(archive) as bundle:
         members = [(entry, safe_member(entry.filename)) for entry in bundle.infolist()]
         for entry, member in members:

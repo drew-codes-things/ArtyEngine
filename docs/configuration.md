@@ -688,8 +688,8 @@ they nor the downloads were ever tried with the real programs.
 - **Installing** needs `"extra_runtimes": true`, asks first with the size and the licence, and takes only the pinned
   version from the project's own releases, checked against the pinned SHA-256. An entry without a pinned version and
   checksum for this machine, or whose download is not the whole program, is shown with the reason but can't be installed.
-  A download with another checksum is deleted before anything is unpacked. An archive that holds a path outside its
-  folder, a link or a device file, or that unpacks to more than 16 GB or more than the disk has free, is refused. The files go to `extra/<id>-<version>` in the runtime
+  A download with another checksum is deleted before anything is unpacked, and what is unpacked is the same open file that was checked. An archive that holds a path outside its
+  folder, a name with a NUL, an encrypted file, a link or a device file, or that unpacks to more than 16 GB or more than the disk has free, is refused. The files go to `extra/<id>-<version>` in the runtime
   folder; remove that folder to uninstall it.
 - **Starting.** Every start gets a free port, a new random key and only this machine's own address. A key or a settings file
   goes through a file only the engine's user can read, deleted when loading ends; `extra-1` and `extra-2` take the key only

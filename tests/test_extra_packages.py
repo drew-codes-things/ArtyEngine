@@ -84,6 +84,27 @@ def zip_with(kind: int) -> bytes:
     return data.getvalue()
 
 
+def encrypted_zip() -> bytes:
+    data = io.BytesIO(ARCHIVE)
+    with zipfile.ZipFile(data, "a") as bundle:
+        bundle.infolist()[-1].flag_bits |= 1
+        bundle.writestr("last", b"")
+    return data.getvalue()
+
+
+def compressed_zip_with_a_damaged_body() -> bytes:
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED) as bundle:
+        bundle.writestr(SERVER, b"#!/bin/sh\n" * 50)
+    start = len(SERVER) + zipfile.sizeFileHeader
+    return data.getvalue()[:start] + b"\xff" * 8 + data.getvalue()[start + 8:]
+
+
+def damaged(data: bytes) -> bytes:
+    at = data.index(b"#!/bin/sh")
+    return data[:at] + b"??" + data[at + 2:]
+
+
 def refusal_of(tmp_path, server, data: bytes, ending: str) -> str:
     extras = extras_from(tmp_path, server(data), data, ending)
     error = refused(lambda: extras.install("extra-1", True))
@@ -124,6 +145,43 @@ def test_a_zip_with_a_link_or_a_device_is_refused(tmp_path, download_server, kin
 def test_a_path_that_leaves_the_folder_is_refused(tmp_path, download_server, name, ending, build):
     assert "unsafe path" in refusal_of(tmp_path, download_server, build({**FILES, name: b"x"}), ending)
     assert not (tmp_path / "runtime" / "out").exists()
+
+
+@pytest.mark.parametrize("ending, build", [(".zip", lambda files: zipped({**files, "bin/odd?name": b"x"}).replace(b"odd?name", b"odd\0name")),
+                                           (".tar.gz", lambda files: tarred({**files, "bin/odd\0näme": b"x"}))])
+def test_a_name_with_a_nul_is_refused(tmp_path, download_server, ending, build):
+    assert "unsafe path 'bin/odd\\x00n" in refusal_of(tmp_path, download_server, build(FILES), ending)
+
+
+def test_an_encrypted_zip_is_refused(tmp_path, download_server):
+    assert "an encrypted file" in refusal_of(tmp_path, download_server, encrypted_zip(), ".zip")
+
+
+@pytest.mark.parametrize("ending, data", [(".zip", damaged(ARCHIVE)), (".zip", compressed_zip_with_a_damaged_body()), (".zip", ARCHIVE[:-30]), (".tar.gz", tarred(FILES)[:40]),
+                                          (".tar.gz", tarred(FILES)[:12] + b"\xff" * 60)])
+def test_a_damaged_archive_is_refused(tmp_path, download_server, ending, data):
+    assert "installing extra-1 failed" in refusal_of(tmp_path, download_server, data, ending)
+
+
+@pytest.mark.parametrize("ending, build", [(".zip", zipped), (".tar.gz", tarred)])
+@pytest.mark.parametrize("swapped_before", ["digest_of", "check_members", "unpack"])
+def test_a_file_put_in_place_of_the_checked_archive_is_never_unpacked(tmp_path, download_server, monkeypatch, ending, build, swapped_before):
+    data, other = build(FILES), build({**FILES, SERVER: b"#!/bin/other\n"})
+    extras = extras_from(tmp_path, download_server(data), data, ending)
+
+    def swap() -> None:
+        archive, = extras.folder.glob("*.download*")
+        replacement = tmp_path / "other"
+        replacement.write_bytes(other)
+        replacement.replace(archive)
+    if swapped_before == "unpack":
+        check = extrainstall.check_members
+        monkeypatch.setattr(extrainstall, "check_members", lambda *given: (check(*given), swap()))
+    else:
+        found = getattr(extrainstall, swapped_before)
+        monkeypatch.setattr(extrainstall, swapped_before, lambda *given: (swap(), found(*given))[1])
+    assert extras.install("extra-1", True)["installed"]
+    assert (extrainstall.folder_of(extras.catalogue["extra-1"], extras.folder) / SERVER).read_bytes() == FILES[SERVER]
 
 
 @pytest.mark.parametrize("ending, build", [(".zip", zipped), (".tar.gz", tarred)])
