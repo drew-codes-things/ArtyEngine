@@ -9,8 +9,8 @@ from typing import BinaryIO
 from .extracatalogue import ExtraRuntime, Package
 from .extrafacts import free_disk_mb
 from .extrapath import WRITABLE_BY_OTHERS
-from .runtime import (CHUNK_BYTES, EXECUTABLE_BITS, PARTIAL_SUFFIX, RuntimeInstallError, download, make_closed_folder, open_url, safe_member,
-                      swap_in, unpack)
+from .runtime import (CHUNK_BYTES, EXECUTABLE_BITS, PARTIAL_SUFFIX, RuntimeInstallError, download, make_closed_folder, open_url,
+                      safe_member, swap_in, unpack)
 
 MB = 1024 * 1024
 MOST_UNPACKED_MB = 16 * 1024

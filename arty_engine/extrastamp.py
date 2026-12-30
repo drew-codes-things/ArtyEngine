@@ -6,7 +6,8 @@ from pathlib import Path
 
 from .extrapath import base_python_of, interpreter_of
 
-CODE_ENDING = re.compile(r"(?:^pyvenv\.cfg|\.(?:so(?:\.\d+)*|dll|dylib|pyd|pyc?|pth|zip|exe|cubin|ptx|hsaco|co|kdb|metallib|spv))$", re.IGNORECASE)
+CODE_ENDING = re.compile(r"(?:^pyvenv\.cfg|\.(?:so(?:\.\d+)*|dll|dylib|pyd|pyc?|pth|zip|exe|"
+                         r"cubin|ptx|hsaco|co|kdb|metallib|spv))$", re.IGNORECASE)
 REWRITTEN_FOLDER = "__pycache__"
 PROGRAM_FOLDER = "bin"
 LIBRARY_FOLDERS = ("lib", "lib64", "_internal")
