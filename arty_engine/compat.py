@@ -11,7 +11,7 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import remote, streamcalls, toolcalls, translate
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes
-from .failures import ERROR_TOKEN, failure_in, keys_in, with_errors_told_plainly
+from .failures import ERROR_TOKEN, TOO_LONG_KIND, failure_in, keys_in, with_errors_told_plainly
 from .keys import caller_of
 from .promptdisk import MARK_FIELD, MarkedPart, is_fixed_prompt_file, marked_part
 from .runner import CHAT_ROUTE, UNRESTRICTED, CutAnswer, RunnerGone, is_reranker
@@ -262,7 +262,8 @@ def stopped_completion(model_name: str, path: str) -> dict:
 
 
 def openai_error(status: int, message: str) -> dict:
-    return {"error": {"message": message, "type": ERROR_TYPES.get(status, "server_error"), "code": status}}
+    kind = TOO_LONG_KIND if translate.is_context_overflow(message) else ERROR_TYPES.get(status, "server_error")
+    return {"error": {"message": message, "type": kind, "code": status}}
 
 
 def runner_message(error: urllib.error.HTTPError) -> str:

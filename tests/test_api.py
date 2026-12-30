@@ -313,7 +313,7 @@ def test_runner_errors_come_back_as_api_errors(tmp_path):
     try:
         status, body = error_of(lambda: http_json(f"{running.url}/api/chat", {"model": "qwen3:14b", "stream": False,
                                                                                "messages": [{"role": "user", "content": "x"}]}))
-        assert status == 400 and body == {"error": "the request exceeds the context size"}
+        assert status == 400 and body == {"error": f"the request {translate.CONTEXT_OVERFLOW} (exceed_context_size_error, code 400)"}
     finally:
         running.close()
 

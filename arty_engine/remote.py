@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from .failures import failure_in, keys_in
+from .failures import Failure, failure_in, keys_in
 from .scrub import message_to_log
 
 log = logging.getLogger("arty-engine")
@@ -383,6 +383,9 @@ class Remote:
             return RemoteError(GATEWAY_FAILED, f"{self.label} refused the request (HTTP {status}){said}")
         return RemoteError(GATEWAY_FAILED, f"{self.label} failed (HTTP {status}){said}")
 
+    def failed(self, failure: Failure) -> RemoteError:
+        return RemoteError(failure.status if failure.is_too_long else GATEWAY_FAILED, f"{self.label}: {failure.message}")
+
     def json_from(self, path: str, body: dict | None, timeout: float) -> dict:
         with self.open(path, body, timeout) as response:
             raw = self.read_within_time(lambda: response.read())
@@ -475,7 +478,7 @@ class Remote:
 
     def refuse_a_failed(self, answer: dict) -> None:
         if answer.get("error"):
-            raise RemoteError(GATEWAY_FAILED, f"{self.label}: {failure_in(answer, keys_in({'Authorization': self.key()})).message}")
+            raise self.failed(failure_in(answer, keys_in({"Authorization": self.key()})))
 
     def stream_chat(self, model: RemoteModel, body: dict):
         response = self.open("/chat/completions", self.chat_body(model, body), self.timeout)

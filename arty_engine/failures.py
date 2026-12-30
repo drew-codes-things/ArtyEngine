@@ -10,7 +10,6 @@ from .translate import CONTEXT_OVERFLOW
 log = logging.getLogger("arty-engine")
 
 MODEL_FAILED = "the model failed to answer, and the engine's log says more"
-CHAT_TOO_LONG = f"the request {CONTEXT_OVERFLOW}"
 FAILED_EVENT = "error"
 ERROR_TOKEN = '"error"'
 PLAIN_KIND = re.compile(r"(?=.{3,40}$)[a-z]+(?:_[a-z]+)+")
@@ -19,6 +18,11 @@ CLIENT_ERRORS = range(400, 500)
 TOLD_ERROR = re.compile(r'"error"\s*:\s*[{\["].*|"type"\s*:\s*"error".*', re.DOTALL)
 NOT_READABLE = "a line with an error that could not be read"
 TOO_DEEP = "an error nested too deeply to write down"
+TOO_LONG_KIND = "exceed_context_size_error"
+TOO_LONG = re.compile(r"context (?:size|length|window)|exceeds the available context|longer than the context"
+                      r"|exceed_context_size|context_length_exceeded", re.IGNORECASE)
+TOKEN_COUNTS = re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
+WORDS_OF_AN_ERROR = ("message", "type", "code")
 OWN_WORDS_OF_AN_EVENT = ("message", "param", "code")
 
 
@@ -34,6 +38,7 @@ def plain_code(value) -> int | str:
 class Failure:
     kind: str = ""
     code: int | str = ""
+    words: str = ""
     is_too_long: bool = False
 
     @property
@@ -43,7 +48,7 @@ class Failure:
 
     @property
     def message(self) -> str:
-        return (CHAT_TOO_LONG if self.is_too_long else MODEL_FAILED) + self.known
+        return (self.words or MODEL_FAILED) + self.known
 
     @property
     def status(self) -> int:
@@ -51,6 +56,20 @@ class Failure:
 
     def as_member(self) -> dict:
         return {"message": self.message, **({"type": self.kind} if self.kind else {}), **({"code": self.code} if self.code else {})}
+
+
+def too_long_words(said: str) -> str:
+    counts = TOKEN_COUNTS.search(said)
+    if not counts:
+        return f"the request {CONTEXT_OVERFLOW}"
+    asked, available = counts.groups()
+    return f"the request ({asked} tokens) {CONTEXT_OVERFLOW} ({available} tokens)"
+
+
+def failure_told_by(said: str, kind: str = "", code: int | str = "") -> Failure:
+    if TOO_LONG.search(said):
+        return Failure(TOO_LONG_KIND, HTTPStatus.BAD_REQUEST.value, too_long_words(said), is_too_long=True)
+    return Failure(kind, code)
 
 
 def written_out(detail, cleaned=lambda detail: detail) -> str:
@@ -67,7 +86,8 @@ def keys_in(headers: dict | None) -> set[str]:
 
 def logged_failure(detail, keys: set[str] = frozenset()) -> Failure:
     told = detail if isinstance(detail, dict) else {"message": detail}
-    failure = Failure(plain_kind(told.get("type")), plain_code(told.get("code")), CONTEXT_OVERFLOW in str(told.get("message")))
+    said = written_out([told.get(name) for name in WORDS_OF_AN_ERROR])
+    failure = failure_told_by(said, plain_kind(told.get("type")), plain_code(told.get("code")))
     log.warning("the model answered with an error%s: %s", failure.known, failure_to_log(written_out(detail, without_chat), keys))
     return failure
 
@@ -88,7 +108,7 @@ def told_plainly(payload, keys: set[str]) -> dict | None:
     if payload.get("error"):
         payload = {**payload, "error": plain_member(payload["error"], keys)}
     elif payload.get("type") == FAILED_EVENT and payload.get("message"):
-        return {**{name: value for name, value in payload.items() if name not in OWN_WORDS_OF_AN_EVENT}, **plain_member(payload, keys)}
+        return {**{name: value for name, value in payload.items() if name not in OWN_WORDS_OF_AN_EVENT}, **plain_member(payload, keys), "type": FAILED_EVENT}
     elif not isinstance(response, dict) or not response.get("error"):
         return None
     if isinstance(response, dict) and response.get("error"):
@@ -102,6 +122,6 @@ def with_errors_told_plainly(text: str, keys: set[str] = frozenset()) -> str | N
         return None if payload is None else json.dumps(payload)
     except (ValueError, RecursionError):
         told = TOLD_ERROR.search(text)
-        log.warning("the model answered with an error: %s",
-                    failure_to_log(json_text_without_chat(told.group(0)), keys) if told else NOT_READABLE)
-        return json.dumps({"error": Failure().as_member()})
+        cause = json_text_without_chat(told.group(0)) if told else NOT_READABLE
+        log.warning("the model answered with an error: %s", failure_to_log(cause, keys))
+        return json.dumps({"error": failure_told_by(cause).as_member()})

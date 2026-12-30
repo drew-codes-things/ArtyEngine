@@ -22,6 +22,7 @@ class FakeOpenAiServer:
         self.models = list(models if models is not None else LISTED_MODELS)
         self.offline: set[str] = set()
         self.requests: list[dict] = []
+        self.failing: dict[str, tuple[int, dict]] = {}
         self.listings = 0
         server = self
 
@@ -67,6 +68,7 @@ class FakeOpenAiServer:
                     self._send(404, {"error": {"message": "no route"}})
                     return
                 model = body.get("model")
+                status, failure = server.failing.get(model, (200, {"error": {"message": f"{FAILURE} {GOOD_KEY}"}}))
                 if model == LIMITED_MODEL:
                     self._send(429, {"error": {"message": "slow down"}}, headers={"Retry-After": "7"})
                 elif model == FORBIDDEN_MODEL:
@@ -74,11 +76,10 @@ class FakeOpenAiServer:
                 elif model == BROKEN_MODEL:
                     self._send(500, {"error": {"message": "upstream crashed"}})
                 elif model == FAILED_IN_THE_ANSWER:
-                    failure = {"error": {"message": f"{FAILURE} {GOOD_KEY}"}}
-                    if body.get("stream"):
+                    if body.get("stream") and status == 200:
                         self._send(200, f"data: {json.dumps(failure)}\n\n".encode(), "text/event-stream")
                     else:
-                        self._send(200, failure)
+                        self._send(status, failure)
                 elif model == ECHO_KEY_MODEL:
                     self._send(400, {"error": {"message": f"bad request from {self.headers.get('Authorization')}"}})
                 elif model == OFFLINE_MODEL or model in server.offline:

@@ -1,4 +1,5 @@
 import json
+import re
 import urllib.error
 import urllib.request
 
@@ -153,6 +154,46 @@ def test_a_very_long_error_is_cut_in_the_log():
     assert logged.endswith(CUT) and len(logged) <= LONGEST_LINE_BYTES
 
 
+SAYS_TOO_LONG = re.compile(r"context (size|length|window)|exceeds the available context|longer than the context|exceed_context_size",
+                           re.IGNORECASE)
+READS_THE_COUNTS = re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
+TOO_LONG_WORDINGS = [
+    {"message": "Context size has been exceeded."},
+    {"message": "This model's maximum context length is 8192 tokens /srv/x"},
+    {"message": "the prompt does not fit the CONTEXT WINDOW"},
+    {"message": "the request exceeds the available context"},
+    {"message": "the prompt is longer than the context"},
+    {"message": "too much text", "type": "exceed_context_size_error", "code": 500},
+    {"message": "too much text", "code": "context_length_exceeded"},
+    "Context size has been exceeded.",
+]
+
+
+def is_the_steady_answer(status: int, said: str) -> bool:
+    return SAYS_TOO_LONG.search(said) is not None and CONTEXT_OVERFLOW in said and "/srv/x" not in said and status in (200, 400)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("detail", TOO_LONG_WORDINGS)
+def test_every_wording_of_a_prompt_that_is_too_long_gets_the_same_answer(running, way, stream, detail):
+    assert is_the_steady_answer(*fails_with(running, way, stream, {"error": detail}))
+
+
+@pytest.mark.parametrize("status", [200])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", ["/api/chat", "/api/generate", "/v1/chat/completions"])
+def test_a_remote_server_that_finds_the_prompt_too_long_gets_that_answer_too(running, monkeypatch, way, stream, status):
+    monkeypatch.setitem(running.upstream.failing, FAILED_IN_THE_ANSWER, (status, {"error": TOO_LONG_WORDINGS[1]}))
+    told, said = answer_to(running, way, stream, REMOTE_MODEL)
+    assert told == 400 and is_the_steady_answer(told, said)
+
+
+def test_the_openai_type_of_a_prompt_that_is_too_long_is_steady(running):
+    status, said = fails_with(running, "/v1/chat/completions", False, {"error": TOO_LONG_WORDINGS[0]})
+    assert json.loads(said)["error"]["type"] == KIND and json.loads(said)["error"]["code"] == status == 400
+
+
 SECRET_CHAT = "my diary"
 
 
@@ -185,6 +226,14 @@ def test_chat_text_quoted_in_an_error_is_cut_and_the_cause_is_logged(running, ca
 def test_chat_text_in_an_error_line_that_can_not_be_read_is_cut_too(caplog, line):
     event_line_scrubbed(line)
     assert "open /srv/x" in caplog.text and SECRET_CHAT not in caplog.text
+
+
+def test_the_engine_shortens_a_chat_on_any_wording_even_in_a_whole_answer(running):
+    fits = {"json": {"choices": [{"message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}]}}
+    running.launcher.replies[CHAT] = lambda body: {"json": {"error": TOO_LONG_WORDINGS[0]}} if len(body["messages"]) > 1 else fits
+    chat = [*HI, {"role": "assistant", "content": "hello"}, *HI]
+    status, said = posted(f"{running.url}/api/chat", {"model": MODEL, "messages": chat, "stream": False})
+    assert status == 200 and json.loads(said)["message"]["content"] == "ok"
 
 
 @pytest.mark.parametrize("status", [200])
