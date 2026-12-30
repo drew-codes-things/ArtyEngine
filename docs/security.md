@@ -114,9 +114,10 @@ On Windows the files with keys are as private as `state_dir` is, because the eng
 ## The load test
 
 `POST /api/load-test`, `POST /api/guess-test` ([guessing ahead](configuration.md#guessing-ahead)) and `POST /api/tune`
-([tuning](configuration.md#tuning-a-model-for-this-machine)) unload idle models and load one several times. Unless `api_keys` is
-set, they are open without a key to every request that comes from a loopback address; with it they also need a key with
+([tuning](configuration.md#tuning-a-model-for-this-machine)) unload idle models and load one several times, and so does the
+action `measure` of `POST /api/extra-runtimes`. Unless `api_keys` is set, they are open without a key to every request that
+comes from a loopback address; with it they also need a key with
 `manage`. A reverse proxy or tunnel on the same machine
 connects from loopback as well, so the engine cannot tell whom it speaks for by the address. Requests with a header that
 proxies add (`Forwarded`, any `X-Forwarded-*`, `X-Real-IP` or `Via`) are refused with 403. A proxy that adds none of
-these still passes: block the three routes in the proxy, or have them require a login.
+these still passes: block the four routes in the proxy, or have them require a login.
