@@ -422,6 +422,28 @@ def test_a_load_test_stopped_after_its_first_mode_remembers_nothing(tmp_path):
     pool.shutdown()
 
 
+def test_a_request_does_not_wait_for_the_first_answer_of_a_load_test(tmp_path):
+    asked, may_answer = threading.Event(), threading.Event()
+
+    def answer_late(body):
+        asked.set()
+        may_answer.wait(LOAD_LIMIT_SECONDS)
+        return ANSWER["/completion"]
+    pool, store, launcher = make_pool(tmp_path, launcher=FakeLauncher({"/completion": answer_late}))
+    outcome = {}
+    tester = threading.Thread(target=lambda: outcome.update(pool.time_load_modes(store.get(MODEL))), daemon=True)
+    tester.start()
+    assert asked.wait(LOAD_LIMIT_SECONDS)
+    loading = threading.Thread(target=load_once, args=(pool, store, OTHER), daemon=True)
+    loading.start()
+    loading.join(LOAD_LIMIT_SECONDS / 3)
+    is_loaded = pool.holds(OTHER)
+    may_answer.set()
+    tester.join(LOAD_LIMIT_SECONDS)
+    assert is_loaded and "a request needed the engine" in outcome["interrupted"] and not pool.records.has_tests
+    pool.shutdown()
+
+
 def test_a_second_load_test_at_the_same_time_is_refused_and_the_first_goes_on(tmp_path):
     hangs = FakeLauncher(ANSWER, loading_when=lambda arguments: True)
     pool, store, launcher = make_pool(tmp_path, launcher=hangs)

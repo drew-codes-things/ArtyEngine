@@ -1470,8 +1470,7 @@ class RunnerPool:
         offset = size_of(log_path)
         started = time.monotonic()
         with self._test_runner(plan, estimate) as runner:
-            self._check_abandoned(runner)
-            ask_for_a_first_answer(runner)
+            self._ask_while_wanted(runner, partial(ask_for_a_first_answer, runner))
             self._check_abandoned(runner)
             seconds = time.monotonic() - started
         if plan.load_choice.mode == loadmode.LOCKED and loadmode.LOCK_FAILED in text_from(log_path, offset):
