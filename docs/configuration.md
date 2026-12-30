@@ -686,10 +686,13 @@ they nor the downloads were ever tried with the real programs.
   version and the context. When one changes, the model goes back to the normal runtime until it is measured again. A request with another
   context runs on the normal runtime and changes nothing else. All of this is looked at when the model loads, so a changed driver counts
   from the next load on. While the card or its driver can't be read, the model stays on the normal runtime and the list says so.
-- **What counts as a changed extra runtime.** The size or the time of any file it runs or loads: its program, script and
+- **What counts as a changed extra runtime.** The size or a time (of its content or of its entry in the folder) of any file it runs or loads: its program, script and
   Python, and every program, library and Python file in its folder. For the program of your own install these are the
   files beside it and in the `lib`, `lib64` and `_internal` folders there. Of a program in a folder the system
-  shares, such as `/usr/bin`, only the program and what starts it count, and folders that are links are not followed.
+  shares, such as `/usr/bin`, only the program and what starts it count. Folders that are links are followed once each, except to a folder the system
+  shares. Their target must be as closed to others as the runtime itself; when it is not, or a folder can't be read, the model
+  runs on the normal runtime and the engine log says why. Folders named `__pycache__` do not count, because they are not used:
+  the runtime is started so that Python neither reads nor writes kept bytecode there.
 - **Keys without `manage`.** Nothing such a key sends changes what was measured, kept or switched on, neither its options nor a
   runtime that fails while it answers that key or after such an answer was cut short, such as by a client that hung up. After
   a cut answer, no failure counts until the model is loaded again. A request that differs from what was measured, or on which the measured
@@ -710,7 +713,7 @@ they nor the downloads were ever tried with the real programs.
   and so does an engine that is killed: a small shell process beside the runtime sees to it on Linux and macOS, a job object
   on Windows (not tried there yet). A process that leaves the group of its runtime is not caught.
 - **Variables.** The program gets only a short list of the engine's environment variables: paths, home and temporary
-  folders, language, and the ones that pick a graphics card. `HF_TOKEN` and the keys of remote servers are not passed on.
+  folders, language, and the ones that pick a graphics card. The engine adds the two that keep Python from using kept bytecode. `HF_TOKEN` and the keys of remote servers are not passed on.
 - **Going back.** When an extra runtime does not start, does not answer a first short chat after loading, or stops
   answering during a request, the model goes back to the normal runtime, the request is answered there when no part of
   the answer was sent yet, and the engine log says so once. The list keeps the reason under `went_back`; the model stays

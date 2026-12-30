@@ -1,6 +1,8 @@
+import importlib.util
 import json
 import logging
 import os
+import py_compile
 import signal
 import socket
 import subprocess
@@ -17,7 +19,7 @@ from pathlib import Path
 import pytest
 
 import stand_in_runtime
-from arty_engine import extrascommand, extrastamp, runner, runtimetest, store
+from arty_engine import extrapath, extrascommand, extrastamp, runner, runtimetest, store
 from arty_engine.config import Config
 from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
 from arty_engine.extracheck import check
@@ -603,6 +605,113 @@ def test_what_lies_beside_a_program_in_a_folder_the_system_shares_is_not_stamped
         path.write_text("#!/bin/sh\nanother\n")
         stamps.append(extras.stamp_of("extra-2"))
     assert [before != after for before, after in zip(stamps, stamps[1:])] == [not is_shared, not is_shared, True]
+
+
+def linked_library(tmp_path) -> tuple[ExtraRuntimes, Path, Path]:
+    extras = extras_with(tmp_path, "extra-3")
+    real, link = tmp_path / "elsewhere" / "parts", tmp_path / "own" / "terminal" / "parts"
+    real.mkdir(parents=True)
+    (real / "part.py").write_text("first")
+    link.symlink_to(real)
+    return extras, real, link
+
+
+def test_a_linked_folder_is_stamped_and_so_is_where_it_leads(tmp_path):
+    extras, real, link = linked_library(tmp_path)
+    before = extras.stamp_of("extra-3")
+    (real / "part.py").write_text("another")
+    changed = extras.stamp_of("extra-3")
+    real.rename(tmp_path / "elsewhere" / "moved")
+    link.unlink()
+    link.symlink_to(tmp_path / "elsewhere" / "moved")
+    moved = extras.stamp_of("extra-3")
+    assert before != changed != moved != before
+
+
+def test_a_link_to_a_folder_that_was_seen_already_counts_when_it_leads_elsewhere(tmp_path):
+    extras = extras_with(tmp_path, "extra-3")
+    folder = tmp_path / "own" / "terminal"
+    for name in ("first", "second"):
+        (folder / name).mkdir()
+        (folder / name / "part.py").write_text(name)
+    link = folder / "used"
+    link.symlink_to(folder / "first")
+    before = extras.stamp_of("extra-3")
+    link.unlink()
+    link.symlink_to(folder / "second")
+    assert extras.stamp_of("extra-3") != before
+
+
+@pytest.mark.time_limit(20)
+def test_links_in_a_circle_end_and_every_folder_is_read_once(tmp_path, monkeypatch):
+    extras, real, link = linked_library(tmp_path)
+    (real / "back").symlink_to(tmp_path / "own")
+    (real / "itself").symlink_to(real)
+    (link.parent / "again").symlink_to(real)
+    (link.parent / "everything").symlink_to("/")
+    seen, code_in = [], extrastamp.code_in
+    monkeypatch.setattr(extrastamp, "code_in", lambda files: code_in(seen.append(path) or path for path in files))
+    assert extras.stamp_of("extra-3")
+    assert [path.name for path in seen].count("part.py") == [path.name for path in seen].count("server.py") == 1
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses the permission bits of Linux and macOS")
+@pytest.mark.parametrize("opened", ["elsewhere/parts", "elsewhere"])
+def test_a_linked_folder_others_can_write_to_gives_no_stamp(tmp_path, opened):
+    extras, _, _ = linked_library(tmp_path)
+    assert extras.stamp_of("extra-3")
+    (tmp_path / opened).chmod(0o777)
+    with pytest.raises(OSError, match="others can"):
+        extras.stamp_of("extra-3")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses the owner of files on Linux and macOS")
+def test_a_linked_folder_of_someone_else_gives_no_stamp(tmp_path, monkeypatch):
+    extras, real, _ = linked_library(tmp_path)
+    ownership = extrapath.ownership
+    monkeypatch.setattr(extrapath, "ownership", lambda path: (False, True) if path.resolve() == real else ownership(path))
+    with pytest.raises(OSError, match="others can"):
+        extras.stamp_of("extra-3")
+
+
+def test_the_library_folder_beside_a_program_is_checked_when_it_is_a_link(tmp_path):
+    extras = extras_with(tmp_path, "extra-2")
+    real = tmp_path / "elsewhere"
+    real.mkdir()
+    (extras.own_paths["extra-2"].parent / "lib").symlink_to(real)
+    assert extras.stamp_of("extra-2")
+    real.chmod(0o777)
+    with pytest.raises(OSError, match="others can"):
+        extras.stamp_of("extra-2")
+
+
+def test_an_edit_that_keeps_the_size_and_the_time_changes_the_stamp(tmp_path):
+    extras = extras_with(tmp_path, "extra-3")
+    script = extras.own_paths["extra-3"]
+    script.write_text("one")
+    before, found = extras.stamp_of("extra-3"), script.stat()
+    script.write_text("two")
+    os.utime(script, ns=(found.st_atime_ns, found.st_mtime_ns))
+    assert (script.stat().st_size, script.stat().st_mtime_ns) == (found.st_size, found.st_mtime_ns)
+    assert extras.stamp_of("extra-3") != before
+
+
+def test_a_runtime_in_python_neither_reads_nor_writes_kept_bytecode(tmp_path, monkeypatch):
+    stand_in, places = StandIn(tmp_path, monkeypatch, "extra-3"), []
+    module = tmp_path / "part.py"
+    module.write_text("print('planted')")
+    planted = importlib.util.cache_from_source(str(module))
+    py_compile.compile(str(module), planted, invalidation_mode=py_compile.PycInvalidationMode.UNCHECKED_HASH)
+    module.write_text("print('its own words')")
+    for _ in range(2):
+        stand_in.load()
+        given = stand_in.start["environment"]
+        said = subprocess.run([sys.executable, "-c", "import part"], cwd=tmp_path, env=given, capture_output=True, text=True, check=True)
+        assert said.stdout == "its own words\n" and given["PYTHONDONTWRITEBYTECODE"] == "1"
+        places.append(Path(given["PYTHONPYCACHEPREFIX"]))
+        stand_in.pool.unload(MODEL)
+    assert places[0] != places[1] and not any(place.exists() for place in places) and tmp_path / "state" in places[0].parents
+    stand_in.pool.shutdown()
 
 
 def test_a_folder_that_cannot_be_read_gives_no_stamp(tmp_path, monkeypatch):

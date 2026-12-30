@@ -29,7 +29,7 @@ from .config import (DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime
                      depth_below)
 from .durations import FOREVER, parse_keep_alive
 from .expertcache import ExpertCacheOptions
-from .extras import KEY_ENDING, ExtraRuntimes, needed_environment
+from .extras import KEY_ENDING, ExtraRuntimes, needed_environment, without_kept_bytecode
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
 from .guessahead import (CHANGED_PARTS, NO_ROOM_FOR_BOTH, PLACE_PARTS, Guess, GuessAhead, changed_parts, installed_server)
@@ -687,7 +687,8 @@ class RunnerPool:
         place = self.guesses.place(plan)
         try:
             return {**found, **place, "extra": extra_stamp or self.extras.stamp_of(plan.runtime_name)} if found and place else None
-        except OSError:
+        except OSError as error:
+            log.warning("%s is not used for %s: its files cannot be stamped: %s", plan.runtime_name, plan.model.name, error)
             return None
 
     def _is_measured_for(self, plan: LaunchPlan) -> bool:
@@ -2622,7 +2623,8 @@ class RunnerPool:
         environment = wsl.runtime_environment(library_folders(plan), self.backend.name)
         is_extra = self.extras.is_extra(plan.runtime_name)
         if is_extra:
-            environment = {**needed_environment(environment), wsl.LIBRARY_PATH: environment[wsl.LIBRARY_PATH]}
+            environment = {**needed_environment(environment), wsl.LIBRARY_PATH: environment[wsl.LIBRARY_PATH],
+                           **without_kept_bytecode(self.state_dir.absolute())}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)
         if plan.card_shares:

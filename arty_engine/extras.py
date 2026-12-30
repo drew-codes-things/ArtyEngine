@@ -2,6 +2,7 @@ import json
 import logging
 import math
 import os
+import secrets
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -32,6 +33,8 @@ PASSED_ON = frozenset((
     "CUDA_VISIBLE_DEVICES", "CUDA_DEVICE_ORDER", "NVIDIA_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES",
     "GPU_DEVICE_ORDINAL", "HSA_OVERRIDE_GFX_VERSION", "ZE_AFFINITY_MASK", "ONEAPI_DEVICE_SELECTOR", "OMP_NUM_THREADS"))
 PASSED_ON_PREFIX = "LC_"
+BYTECODE_FOLDER = "bytecode"
+BYTECODE_NAME_BYTES = 8
 NO_START = "this engine does not know how to start it yet, so no model can run on it"
 PATHS = "extra_runtime_paths"
 NEEDS_PINNING_NOTE = "it needs pinning: this engine does not hold the size and the checksum of its download yet"
@@ -93,6 +96,11 @@ def filled(value, values: dict):
 
 def needed_environment(environment) -> dict:
     return {name: value for name, value in environment.items() if name in PASSED_ON or name.startswith(PASSED_ON_PREFIX)}
+
+
+def without_kept_bytecode(state_dir: Path) -> dict:
+    never_made = state_dir / BYTECODE_FOLDER / secrets.token_hex(BYTECODE_NAME_BYTES)
+    return {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONPYCACHEPREFIX": str(never_made)}
 
 
 def start_values(plan, port: int, key: str) -> dict:

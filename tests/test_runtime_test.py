@@ -294,7 +294,7 @@ def test_nothing_is_compared_while_the_card_or_the_driver_cannot_be_read(tmp_pat
     assert launcher.kinds == [] and pool.extras.choices == {}
 
 
-def test_a_runtime_whose_files_cannot_be_read_is_not_used(tmp_path, clock, monkeypatch):
+def test_a_runtime_whose_files_cannot_be_read_is_not_used(tmp_path, clock, monkeypatch, caplog):
     pool = pool_with(tmp_path, TwoRuntimes(clock))
     compare(pool)
 
@@ -302,6 +302,7 @@ def test_a_runtime_whose_files_cannot_be_read_is_not_used(tmp_path, clock, monke
         raise PermissionError("no access")
     monkeypatch.setattr(pool.extras, "stamp_of", refuse)
     assert load(pool) == "default" and went_back(pool) == {}
+    assert f"{RUNTIME} is not used for {MODEL}: its files cannot be stamped: no access" in caplog.text
     with pytest.raises(LoadTestRefused, match="the card, its driver or a file"):
         compare(pool)
 

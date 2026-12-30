@@ -208,7 +208,16 @@ def folder_problem(folder: Path) -> str:
 
 def way_problem(path: Path) -> str:
     real, folders, links = followed(path)
-    for folder in dict.fromkeys((path.parent, real.parent)):
+    return problem_on_the_way((path.parent, real.parent), folders, links)
+
+
+def linked_folder_problem(link: Path) -> str:
+    real, folders, links = followed(link)
+    return problem_on_the_way((real,), folders, links)
+
+
+def problem_on_the_way(own_folders: tuple, folders: list[Path], links: list[Path]) -> str:
+    for folder in dict.fromkeys(own_folders):
         if problem := folder_problem(folder):
             return problem
     for link in links:
