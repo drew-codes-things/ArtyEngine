@@ -427,12 +427,13 @@ class Engine:
         except ValueError as error:
             raise ApiError(400, str(error)) from error
 
-    def _runner_for(self, model, options: dict, cpu_only: bool, load_options: dict, prefer_loaded: bool, caller: str):
+    def _runner_for(self, model, options: dict, cpu_only: bool, load_options: dict, prefer_loaded: bool, caller: str, holder: str,
+                    without_measured: bool):
         borrowed = self.pool.borrow(model.name) if prefer_loaded else None
         if borrowed:
             return borrowed, 0.0
         try:
-            return self.pool.acquire(model, options.get("num_ctx"), cpu_only, load_options, caller)
+            return self.pool.acquire(model, options.get("num_ctx"), cpu_only, load_options, caller, holder, without_measured)
         except WorkersDown as error:
             raise ApiError(503, str(error)) from error
         except LoadError as error:
@@ -479,18 +480,21 @@ class Engine:
                               caller: str):
         cpu_only = options.get("num_gpu") == 0
         load_options = translate.load_settings(options)
+        without_measured = False
         request_id = uuid.uuid4().hex
         if not cpu_only:
             self.trainer.busy(request_id)
         try:
             for attempt in range(1, ATTEMPTS_WHEN_A_RUNNER_DIES + 1):
-                runner, load_seconds = self._runner_for(model, options, cpu_only, load_options, prefer_loaded, caller)
+                runner, load_seconds = self._runner_for(model, options, cpu_only, load_options, prefer_loaded, caller, holder,
+                                                         without_measured)
                 self.pool.note_keep_alive(runner, keep_alive, holder)
                 asking_again = False
                 try:
                     if turn is not None:
                         self.turns.start(turn)
-                    return self._answered(work, runner, load_seconds)
+                    with self.pool.asked_by(runner, holder):
+                        return self._answered(work, runner, load_seconds)
                 except RunnerGone:
                     dropped = self.pool.drop_if_dead(runner)
                     if not dropped or attempt == ATTEMPTS_WHEN_A_RUNNER_DIES:
@@ -500,7 +504,7 @@ class Engine:
                         raise
                     log.warning("asking %s again on a freshly loaded runner, once only: if this request is what crashed the "
                                 "runtime, it crashes the fresh runner too and then gets the error", model.name)
-                    asking_again = True
+                    asking_again, without_measured = True, runner.died_for_a_restricted_key
                 finally:
                     if turn is not None and not asking_again:
                         self.turns.leave(turn)

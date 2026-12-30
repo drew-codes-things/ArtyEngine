@@ -1,0 +1,157 @@
+import json
+import urllib.error
+import urllib.request
+
+import pytest
+
+from arty_engine import guessahead
+from arty_engine.extras import CHOICES_FILE
+from arty_engine.keys import hash_of
+from engine_harness import RunningEngine
+from test_draft_pair import DRAFT, WINS, timings, with_a_driver
+from test_extras import MODEL, extras_on, folders_need_no_sync, new_files_are_closed_to_others
+from test_guess_types import TypedLauncher
+from test_guessahead import fake_runtimes_that_stop_at_once, fake_the_machine, runtime_binary, wait_until
+from test_runtime_test import EXTRA, NORMAL, RUNTIME, TwoRuntimes, clock
+
+__all__ = ["clock", "fake_runtimes_that_stop_at_once", "folders_need_no_sync", "new_files_are_closed_to_others"]
+
+pytestmark = [pytest.mark.usefixtures("fake_runtimes_that_stop_at_once"), pytest.mark.time_limit(90)]
+
+PLAIN, MANAGER = "made-up-plain-key", "made-up-manager-key"
+KEYS = {"plain": {"hash": hash_of(PLAIN)}, "manager": {"hash": hash_of(MANAGER), "manage": True}}
+DEADLY = "a request that ends the runtime"
+HELLO = [{"role": "user", "content": "hi"}]
+BROKEN_PICTURE = [{"role": "user", "content": "hi", "images": ["bm90IGEgcGljdHVyZQ=="]}]
+LOAD_OPTIONS = [{"num_batch": 256}, {"num_ctx": 2048}, {"num_gpu": 5}, {"num_gpu": 0}, {"num_thread": 1}, {"main_gpu": 0},
+                {"use_mmap": False}, {"use_mlock": True}, {"numa": True}, {"low_vram": True}, {"num_batch": 256, "num_ctx": 2048}]
+REQUESTS = [*({"options": options} for options in LOAD_OPTIONS), {"keep_alive": 0}, {"keep_alive": "1h"}, {"model": "missing:1b"},
+            {"model": MODEL.upper()}, {"messages": BROKEN_PICTURE}, {"messages": []}, {"messages": [], "keep_alive": 0}]
+ROUTES = ["/api/chat", "/v1/chat/completions"]
+
+
+def ask(running, body: dict, key: str = PLAIN, path: str = "/api/chat") -> int:
+    request = urllib.request.Request(f"{running.url}{path}", data=json.dumps({"model": MODEL, "messages": HELLO, "stream": False, **body}).encode(),
+                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+    try:
+        with urllib.request.urlopen(request, timeout=60) as response:
+            response.read()
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+def dies_when_told_to(launcher):
+    answer = launcher.answer
+
+    def answer_or_die(kind, body):
+        if DEADLY in json.dumps(body) and kind not in (NORMAL, ""):
+            launcher.launched[-1].returncode = 139
+            raise ConnectionAbortedError("the runtime died")
+        return answer(kind, body)
+    launcher.answer = answer_or_die
+
+
+@pytest.fixture
+def engine(tmp_path):
+    running = RunningEngine(tmp_path, {}, auto_ctx=False, extra_runtimes=True, api_keys=KEYS, default_keep_alive="-1",
+                            runner_binary=str(runtime_binary(tmp_path)))
+    fake_the_machine(running.engine.pool)
+    with_a_driver(running.engine.pool)
+    yield running
+    running.close()
+
+
+@pytest.fixture
+def with_a_runtime(engine, tmp_path, clock):
+    pool = engine.engine.pool
+    pool.launcher = pool.extra_launcher = TwoRuntimes(clock)
+    pool.extras = extras_on(tmp_path)
+    pool.extras.install(RUNTIME, True)
+    assert ask(engine, {"action": "measure", "id": RUNTIME}, MANAGER, "/api/extra-runtimes") == 200
+    assert ask(engine, {}) == 200 and runs_on(pool) == RUNTIME
+    return engine
+
+
+@pytest.fixture
+def with_a_pair(engine):
+    engine.engine.pool.launcher = TypedLauncher(WINS)
+    assert ask(engine, {"draft": DRAFT}, MANAGER, "/api/guess-test") == 200
+    assert ask(engine, {}) == 200 and uses_the_pair(engine.engine.pool)
+    return engine
+
+
+def runs_on(pool) -> str:
+    return pool.runners[MODEL].plan.runtime_name
+
+
+def uses_the_pair(pool) -> bool:
+    return pool.runners[MODEL].plan.guess.draft == DRAFT
+
+
+def kept(tmp_path) -> dict:
+    files = [tmp_path / "state" / name for name in (CHOICES_FILE, "guess_ahead.json", "tuning.json")]
+    return {file.name: file.read_bytes() for file in files if file.exists()}
+
+
+@pytest.mark.parametrize("path", ROUTES)
+@pytest.mark.parametrize("body", REQUESTS, ids=json.dumps)
+def test_a_request_never_changes_which_runtime_was_measured_faster(with_a_runtime, tmp_path, body, path):
+    before = kept(tmp_path)
+    ask(with_a_runtime, body, path=path)
+    assert kept(tmp_path) == before and ask(with_a_runtime, {}) == 200 and runs_on(with_a_runtime.engine.pool) == RUNTIME
+
+
+@pytest.mark.parametrize("path", ROUTES)
+@pytest.mark.parametrize("body", REQUESTS, ids=json.dumps)
+def test_a_request_never_changes_which_pair_was_measured_faster(with_a_pair, tmp_path, body, path):
+    before = kept(tmp_path)
+    ask(with_a_pair, body, path=path)
+    assert kept(tmp_path) == before and ask(with_a_pair, {}) == 200 and uses_the_pair(with_a_pair.engine.pool)
+
+
+@pytest.mark.parametrize("key, stays", [(PLAIN, True), (MANAGER, False)])
+def test_a_request_that_ends_the_extra_runtime_is_answered_and_only_a_managing_key_sends_the_model_back(with_a_runtime, tmp_path, key, stays):
+    pool, before = with_a_runtime.engine.pool, kept(tmp_path)
+    dies_when_told_to(pool.launcher)
+    assert ask(with_a_runtime, {"messages": [{"role": "user", "content": DEADLY}]}, key) == 200
+    assert pool.launcher.kinds[-2:] == [EXTRA, NORMAL] and (kept(tmp_path) == before) is stays
+    assert ask(with_a_runtime, {}) == 200 and (runs_on(pool) == RUNTIME) is stays
+
+
+@pytest.mark.parametrize("key, stays", [(PLAIN, True), (MANAGER, False)])
+def test_a_request_that_ends_the_pair_is_answered_and_only_a_managing_key_puts_the_pair_off(with_a_pair, tmp_path, key, stays):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    dies_when_told_to(pool.launcher)
+    assert ask(with_a_pair, {"messages": [{"role": "user", "content": DEADLY}]}, key) == 200
+    assert not uses_the_pair(pool) and (kept(tmp_path) == before) is stays
+    assert ask(with_a_pair, {}) == 200 and uses_the_pair(pool) is stays
+
+
+def test_the_watch_does_not_blame_a_pair_that_died_during_a_restricted_request(with_a_pair, tmp_path):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    with pool.asked_by(runner, "plain"):
+        runner.process.returncode = 139
+        pool.reap_once()
+    assert MODEL not in pool.runners and kept(tmp_path) == before
+
+
+@pytest.mark.parametrize("key, stays", [(PLAIN, True), (MANAGER, False)])
+def test_only_answers_to_a_managing_key_count_when_a_pair_is_judged_by_its_speed(with_a_pair, tmp_path, key, stays):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    pool.launcher.answer = lambda kind, body: {"json": {"choices": [{"finish_reason": "stop", "message": {"content": "fine"}}],
+                                                        "timings": timings()}}
+    for _ in range(guessahead.JUDGED_REPLIES):
+        assert ask(with_a_pair, {}, key) == 200
+    if not stays:
+        wait_until(lambda: not pool.holds(MODEL))
+    assert (kept(tmp_path) == before) is stays
+
+
+def test_a_refused_request_does_not_keep_later_failures_from_counting(with_a_pair):
+    pool = with_a_pair.engine.pool
+    answer = pool.launcher.answer
+    pool.launcher.answer = lambda kind, body: {"error": "bad request"} if DEADLY in json.dumps(body) else answer(kind, body)
+    assert ask(with_a_pair, {"messages": [{"role": "user", "content": DEADLY}]}) >= 400
+    assert pool.runners[MODEL].restricted_requests == 0

@@ -516,6 +516,18 @@ def fails_with_big_batches(arguments):
     return value_of(arguments, "-ub") == "2048"
 
 
+@pytest.mark.parametrize("holder, asked, is_kept", [
+    ("plain", {"load_options": {"threads": 1}}, True), ("plain", {"ctx": 2048}, True), ("plain", {}, False),
+    ("", {"load_options": {"threads": 1}}, False)])
+def test_what_a_restricted_key_asks_for_never_marks_a_tuning_as_failed(tmp_path, holder, asked, is_kept):
+    pool, _ = make_pool(tmp_path, TimedRuntime(fails=fails_with_big_batches))
+    save_winner(pool, {"batch": 2048, "ubatch": 2048})
+    runner, _ = pool.acquire(pool.store.get(MODEL), asked.get("ctx"), load_options=asked.get("load_options"), holder=holder)
+    assert runner.plan.tuned.why == tuning.WINNER_DID_NOT_LOAD
+    assert ("failed" not in pool.tuning.describe()[0]) is is_kept
+    pool.shutdown()
+
+
 def test_a_winner_that_did_not_load_is_not_used_again_until_a_new_tuning(tmp_path):
     pool, launcher = make_pool(tmp_path, TimedRuntime(fails=fails_with_big_batches))
     save_winner(pool, {"batch": 2048, "ubatch": 2048})

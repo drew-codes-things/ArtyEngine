@@ -575,7 +575,8 @@ class CompatRoutes:
         if runner is None:
             return self._with_local(model, {}, self.engine.keep_alive({}, model), lambda runner, load_seconds: work(runner))
         try:
-            return work(runner)
+            with self.engine.pool.asked_by(runner, self._holder()):
+                return work(runner)
         finally:
             self.engine.pool.give_back(runner)
 

@@ -93,6 +93,7 @@ SPLIT_MODE_FLAGS = ("-sm", "--split-mode")
 SPLIT_MODE_VARIABLE = f"{RUNTIME_VARIABLE_PREFIX}SPLIT_MODE"
 CARD_VARIABLE_PREFIXES = ("CUDA_", "HIP_", "ROCR_", "HSA_")
 DRAFT_DID_NOT_LOAD = "the model did not load with its measured draft model; the engine log has the details"
+DIED_FOR_THIS_REQUEST = "the runtime died with its measured draft model during the request this start answers"
 CHECK_HINT = "python3 -m arty_engine check, run on the engine's machine with its settings file, says what is missing"
 
 
@@ -284,11 +285,17 @@ class LaunchPlan:
     ready_by: float | None = None
     asker_left: Callable[[], bool] | None = None
     caller: str = ANY_CALLER
+    holder: str = UNRESTRICTED
+    without_measured: bool = False
 
     @property
     def key(self) -> tuple:
         return (self.model.load_digest, self.ctx, self.speculative.draft, self.speculative.spec_type, self.cpu_only,
-                json.dumps(self.load_options, sort_keys=True), self.runtime_name)
+                json.dumps(self.load_options, sort_keys=True), self.runtime_name, self.without_measured)
+
+    @property
+    def is_shaped_by_a_restricted_key(self) -> bool:
+        return self.holder != UNRESTRICTED and (bool(self.load_options) or self.ctx_origin == ORIGIN_REQUEST)
 
     @property
     def uses_named_runtime(self) -> bool:
@@ -405,6 +412,15 @@ class Runner:
     prompt_work: PromptWork | None = None
     slots: int = 1
     is_extra: bool = False
+    restricted_requests: int = 0
+
+    @property
+    def uses_what_was_measured(self) -> bool:
+        return self.is_extra or bool(self.plan.guess.draft)
+
+    @property
+    def died_for_a_restricted_key(self) -> bool:
+        return self.restricted_requests > 0 and self.uses_what_was_measured
 
     def refusal_of(self, route: str) -> str:
         if not self.is_extra or route == CHAT_ROUTE:
@@ -651,14 +667,16 @@ class RunnerPool:
         if self.health.workers:
             self._watcher.start()
 
-    def plan(self, model: Model, ctx: int | None, cpu_only: bool = False, load_options: dict | None = None) -> LaunchPlan:
+    def plan(self, model: Model, ctx: int | None, cpu_only: bool = False, load_options: dict | None = None,
+             without_measured: bool = False) -> LaunchPlan:
         cpu_only = cpu_only or self.backend.runs_everything_on_the_cpu
-        extra = self.extras.chosen_for(model, cpu_only, self.resolve_name)
+        extra = "" if without_measured else self.extras.chosen_for(model, cpu_only, self.resolve_name)
         if extra:
             plan = self.plan_on(extra, model, ctx, cpu_only, load_options)
             if self._is_measured_for(plan):
                 return plan
-        return self.plan_on(self.normal_runtime_of(model), model, ctx, cpu_only, load_options)
+        plan = self.plan_on(self.normal_runtime_of(model), model, ctx, cpu_only, load_options)
+        return replace(plan, without_measured=without_measured)
 
     def normal_runtime_of(self, model: Model) -> str:
         return self.config.settings_for(model.name, self.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
@@ -677,11 +695,16 @@ class RunnerPool:
         place = self.measured_place(plan) if measurement else None
         if place is None:
             return False
-        changed = changed_parts(measurement["identity"], place, {**CHANGED_PARTS, **PLACE_PARTS, "extra": "extra runtime"})
-        if changed and changed != [PLACE_PARTS["context"]]:
+        parts = {**CHANGED_PARTS, **PLACE_PARTS, "extra": "extra runtime"}
+        if not changed_parts(measurement["identity"], place, parts):
+            return True
+        without_the_request = self.measured_place(replace(plan, load_options={}))
+        lasting_parts = {part: words for part, words in parts.items() if part != "context"}
+        changed = changed_parts(measurement["identity"], without_the_request, lasting_parts) if without_the_request else []
+        if changed:
             self.extras.go_back(plan.model.name, plan.runtime_name, f"the measurement is void because the {' and the '.join(changed)} "
                                 "changed", self.resolve_name)
-        return not changed
+        return False
 
     def plan_on(self, runtime_name: str, model: Model, ctx: int | None, cpu_only: bool = False,
                 load_options: dict | None = None) -> LaunchPlan:
@@ -1076,10 +1099,11 @@ class RunnerPool:
         return max(self.config.load_overhead_mb, min(full - on_workers, self.config.vram_budget_mb))
 
     def acquire(self, model: Model, ctx: int | None, cpu_only: bool = False,
-                load_options: dict | None = None, caller: str = ANY_CALLER) -> tuple[Runner, float]:
+                load_options: dict | None = None, caller: str = ANY_CALLER, holder: str = UNRESTRICTED,
+                without_measured: bool = False) -> tuple[Runner, float]:
         while True:
-            plan = self.plan(model, ctx, cpu_only, load_options)
-            plan.caller = plan.caller or caller
+            plan = self.plan(model, ctx, cpu_only, load_options, without_measured)
+            plan.caller, plan.holder = plan.caller or caller, holder
             runner = self._reuse(plan)
             if runner:
                 return runner, 0.0
@@ -1850,6 +1874,8 @@ class RunnerPool:
         if not guess.draft:
             return replace(plan, guess=guess)
         with_draft = replace(plan, guess=guess, draft_path=guess.draft_path)
+        if plan.without_measured:
+            return replace(plan, guess=self.guesses.leave_out(plan, DIED_FOR_THIS_REQUEST))
         if may_use_draft and not plan.workers and self.has_room_for_both(with_draft):
             return with_draft
         return replace(plan, guess=self.guesses.leave_out(plan, NO_ROOM_FOR_BOTH if may_use_draft else DRAFT_DID_NOT_LOAD))
@@ -1859,7 +1885,30 @@ class RunnerPool:
         return (inputs is not None and not any(shape.is_unknown for shape in inputs.shapes)
                 and tuning.fits_wholly_on_cards(inputs, total_context(self.config, plan)))
 
+    @contextmanager
+    def asked_by(self, runner: Runner, holder: str):
+        if holder == UNRESTRICTED or not runner.uses_what_was_measured:
+            yield
+            return
+        with self.state:
+            runner.restricted_requests += 1
+        may_have_broken_it = True
+        try:
+            yield
+            may_have_broken_it = False
+        except RunnerGone:
+            raise
+        except Exception:
+            may_have_broken_it = not self.answers(runner)
+            raise
+        finally:
+            if not may_have_broken_it:
+                with self.state:
+                    runner.restricted_requests -= 1
+
     def note_reply(self, runner: Runner, timings) -> None:
+        if runner.restricted_requests:
+            return
         try:
             if self.guesses.is_put_off_after(runner.plan, timings):
                 with self.state:
@@ -1883,7 +1932,7 @@ class RunnerPool:
         self.note_reply(runner, timings)
 
     def _put_off_draft_that_died(self, runner: Runner) -> None:
-        if runner.plan.guess.draft and not self.closing and not runner.asked_to_end:
+        if runner.plan.guess.draft and not self.closing and not runner.asked_to_end and not runner.restricted_requests:
             self.guesses.put_off(runner.name, f"the runtime died with {runner.process.returncode} while it was in use")
 
     def _split_pair(self, plan: LaunchPlan, mode: str) -> tuple[str, str, list[str]] | None:
@@ -1992,6 +2041,8 @@ class RunnerPool:
         return runner
 
     def _note_failed_winner(self, plan: LaunchPlan, failure: str) -> None:
+        if plan.is_shaped_by_a_restricted_key:
+            return
         try:
             self.tuning.note_failure(self._tuning_key(plan), failure)
         except Exception:
@@ -2128,7 +2179,7 @@ class RunnerPool:
                 return False
             self._stop(runner)
         self._put_off_draft_that_died(runner)
-        if not self.closing:
+        if not self.closing and not runner.restricted_requests:
             self.extras.go_back(runner.name, runner.plan.runtime_name, "it stopped answering during a request", self.resolve_name)
         with self.state:
             runner.stopping = True
@@ -2643,6 +2694,8 @@ class RunnerPool:
             self._forget_locking(plan)
 
     def _forget_locking(self, plan: LaunchPlan) -> None:
+        if plan.is_shaped_by_a_restricted_key:
+            return
         log.warning("%s could not be locked in memory, so locking it is no longer remembered", plan.model.name)
         facts = self._load_facts(plan)
         if facts:
