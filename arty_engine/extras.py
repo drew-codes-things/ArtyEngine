@@ -11,6 +11,7 @@ from .extracheck import can_run, check, why_not
 from .extrafacts import MachineFacts, free_disk_mb, hardware_marks, read_facts
 from .extrainstall import MB, folder_of, install, terms
 from .extrapath import program_problem
+from .extrastamp import code_around, code_under, programs_behind, stamp_of_files
 from .runtime import RuntimeInstallError, open_url
 from .store import Model
 from .tuning import write_json
@@ -144,6 +145,10 @@ class ExtraRuntimes:
         own = self.own_paths.get(entry.id)
         return own if own and not entry.launch.script else self._root_of(entry) / entry.launch.binary
 
+    def _started_files(self, entry: ExtraRuntime) -> list[Path]:
+        script = entry.launch.script
+        return [self.server_of(entry), *([self._root_of(entry) / script] if script else [])]
+
     def problem_with(self, entry: ExtraRuntime) -> str:
         if start_note(entry):
             return start_note(entry)
@@ -151,11 +156,10 @@ class ExtraRuntimes:
         if own and script and own.parts[-len(Path(script).parts):] != Path(script).parts:
             return f"its path must end in {script}"
         problem = program_problem(own) if own else ""
-        server = self.server_of(entry)
+        server, *others = self._started_files(entry)
         if problem or not server.is_file() or not os.access(server, os.X_OK):
             return problem or FILES_MISSING
-        started = [server, *([self._root_of(entry) / script] if script else [])]
-        found = (program_problem(path, must_be_own=False) for path in started if path != own)
+        found = (program_problem(path, must_be_own=False) for path in (server, *others) if path != own)
         return next(filter(None, found), "")
 
     def start_problem(self, runtime_id: str) -> str:
@@ -288,8 +292,10 @@ class ExtraRuntimes:
 
     def stamp_of(self, runtime_id: str) -> list:
         entry = self.catalogue[runtime_id]
-        found = self.server_of(entry).stat()
-        return [entry.id, entry.version, found.st_size, found.st_mtime_ns]
+        started = self._started_files(entry)
+        is_a_lone_program = entry.id in self.own_paths and not entry.launch.script
+        code = code_around(started[0]) if is_a_lone_program else code_under(self._root_of(entry))
+        return [entry.id, entry.version, stamp_of_files([*programs_behind(started), *code])]
 
     def use_normal(self, model, resolve) -> dict:
         self._save(lambda choices: {name: choice for name, choice in choices.items() if model.name not in (name, resolve(name))})

@@ -419,7 +419,7 @@ free memory, so give the model a `ctx` or a `max_ctx` in `model_settings` to kee
 A pair is put off, with a line in the engine log and the reason in the status, when the model does not load with it but
 does without it, when the runtime dies while using it, or when the middle speed of its last 8 comparable answers is
 below the slowest speed measured without it. Comparable are answers of 32 tokens or more to a prompt of at most 2048, because the
-measurement uses short prompts too. The model is then unloaded after that answer and starts without the pair next time. A
+measurement uses short prompts too. Requests of a key without [`manage`](#api-keys) never put a pair off. The model is then unloaded after that answer and starts without the pair next time. A
 new test puts it back when it wins again.
 
 `"guess_ahead": "off"` in `model_settings` switches a pair off for good. `speculative` with a `draft` switches one on by hand,
@@ -684,7 +684,15 @@ they nor the downloads were ever tried with the real programs.
   nothing recorded. `extras use` only notes the pick: the model stays on the normal runtime until it is measured.
 - **What a comparison counts for.** The model and its file, the card, the driver, both runtimes, the settings, the engine
   version and the context. When one changes, the model goes back to the normal runtime until it is measured again. A request with another
-  context runs on the normal runtime and changes nothing else.
+  context runs on the normal runtime and changes nothing else. All of this is looked at when the model loads, so a changed driver counts
+  from the next load on.
+- **What counts as a changed extra runtime.** The size or the time of any file it runs or loads: its program, script and
+  Python, and every program, library and Python file in its folder. For the program of your own install these are the
+  files beside it and in the `lib`, `lib64` and `_internal` folders there. Of a program in a folder the system
+  shares, such as `/usr/bin`, only the program and what starts it count, and folders that are links are not followed.
+- **Keys without `manage`.** Nothing such a key sends changes what was measured, kept or switched on, neither its options nor a
+  runtime that fails while it answers that key. A request that differs from what was measured, or on which the measured
+  runtime fails, is answered by the normal one.
 - **Installing** needs `"extra_runtimes": true`, asks first with the size and the licence, and takes only the pinned
   version from the project's own releases, checked against the pinned SHA-256. An entry without a pinned version and
   checksum for this machine, or whose download is not the whole program, is shown with the reason but can't be installed.

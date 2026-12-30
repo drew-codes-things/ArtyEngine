@@ -97,8 +97,8 @@ whether the machine is in use.
 An [extra runtime](configuration.md#extra-runtimes) is another project's program, and it runs with the engine's rights.
 That is why `extra_runtimes` is off by default, why only a request from the engine's own machine can install or pick
 one, and why only the pinned version from the project's own releases is taken, checked against the SHA-256 in
-`arty_engine/extra_runtimes.json` before anything is unpacked. Unpacking refuses paths that leave the folder, links,
-device files and more than 16 GB. The checksum proves that it is the listed file, not that the file is harmless. The
+`arty_engine/extra_runtimes.json` before anything is unpacked. Unpacking reads the same open file that was checked and refuses paths that leave
+the folder, names with a NUL, encrypted files, links, device files and more than 16 GB. The checksum proves that it is the listed file, not that the file is harmless. The
 same limits on loopback callers and proxies apply as for the load test below.
 
 A program you installed yourself is only taken from `extra_runtime_paths` in engine.json, never from a request, and only
@@ -110,6 +110,9 @@ port only after a made-up key was refused there; a program of someone else that 
 told apart. A program that can be reached at another address or answers without its key is stopped once it is ready; until
 then it may have been open. The engine's own tokens and keys are left out of its environment, but it can read whatever files the engine's user can.
 On Windows the files with keys are as private as `state_dir` is, because the engine sets no access list there.
+
+Nothing a key without `manage` sends changes which runtime or pair was measured, is kept or is switched on
+([how](configuration.md#extra-runtimes)).
 
 ## The load test
 

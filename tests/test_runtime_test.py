@@ -315,6 +315,32 @@ def test_a_driver_only_its_tool_can_tell_is_read_again_at_every_load(tmp_path, c
     assert load(pool) == runs_on and bool(went_back(pool)) == (later == "600.1")
 
 
+@pytest.mark.parametrize("name", ["lib/libpart.so.1.2", "bin/helper.dll", "lib/site/part.py", "kernels/one.cubin"])
+@pytest.mark.parametrize("change", ["changed", "added", "removed"])
+def test_a_changed_file_the_runtime_loads_sends_the_model_back(tmp_path, clock, name, change):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    root = folder_of(pool.extras.catalogue[RUNTIME], pool.extras.folder)
+    part = root / name
+    part.parent.mkdir(parents=True, exist_ok=True)
+    if change != "added":
+        part.write_text("first")
+    compare(pool)
+    assert load(pool) == RUNTIME
+    part.unlink() if change == "removed" else part.write_text("another")
+    assert load(pool) == "default" and "extra runtime changed" in went_back(pool)[MODEL]
+
+
+def test_what_the_runtime_writes_beside_its_program_changes_nothing(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    compare(pool)
+    root = folder_of(pool.extras.catalogue[RUNTIME], pool.extras.folder)
+    (root / "__pycache__").mkdir()
+    (root / "__pycache__" / "part.pyc").write_text("written at a start")
+    (root / "server.log").write_text("a line")
+    (root / "gone.so").symlink_to(root / "nowhere")
+    assert load(pool) == RUNTIME
+
+
 def test_a_running_model_answers_without_another_look_at_the_machine(tmp_path, clock):
     pool, reads = pool_with(tmp_path, TwoRuntimes(clock)), []
     compare(pool)

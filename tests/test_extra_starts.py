@@ -520,6 +520,57 @@ def test_the_own_paths_must_be_absolute_and_belong_to_an_extra_runtime(paths):
         Config(extra_runtime_paths=paths)
 
 
+def with_an_own_python(folder: Path) -> None:
+    script = next(folder.rglob("server.py"))
+    environment = script.parents[2] / "terminal" / ".venv"
+    (folder / "base").mkdir()
+    (folder / "base" / "python").write_text("a program")
+    (environment / "pyvenv.cfg").write_text(f"home = {folder / 'base'}\n")
+
+
+@pytest.mark.parametrize("runtime_id, changed", [
+    ("extra-2", "program"), ("extra-2", "libpart.so"), ("extra-3", "terminal/serve/server.py"), ("extra-3", "terminal/serve/part.py"),
+    ("extra-3", "terminal/.venv/lib/part.so.3"), ("extra-3", "base/python")])
+def test_every_file_an_own_install_runs_or_loads_is_stamped(tmp_path, runtime_id, changed):
+    extras = extras_with(tmp_path, runtime_id)
+    if runtime_id == "extra-3":
+        with_an_own_python(tmp_path / "own")
+    program = extras.own_paths[runtime_id]
+    before = extras.stamp_of(runtime_id)
+    assert extras.stamp_of(runtime_id) == before
+    path = program if changed == "program" else program.parent / changed if runtime_id == "extra-2" else tmp_path / "own" / changed
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("#!/bin/sh\nanother\n")
+    assert extras.stamp_of(runtime_id) != before
+
+
+def test_the_libraries_beside_the_target_of_a_link_are_stamped(tmp_path):
+    extras = extras_with(tmp_path, "extra-2")
+    program = tmp_path / "app" / "bin" / "program"
+    library = tmp_path / "app" / "lib" / "libpart.so"
+    for path in (program, library):
+        path.parent.mkdir(parents=True)
+        path.write_text("#!/bin/sh\n")
+    program.chmod(0o755)
+    link = tmp_path / "links" / "program"
+    link.parent.mkdir()
+    link.symlink_to(program)
+    extras.own_paths["extra-2"] = link
+    before = extras.stamp_of("extra-2")
+    library.write_text("another")
+    assert extras.stamp_of("extra-2") != before
+
+
+def test_a_folder_that_cannot_be_read_gives_no_stamp(tmp_path, monkeypatch):
+    extras = extras_with(tmp_path, "extra-3")
+
+    def refuse(folder, *_):
+        raise PermissionError(f"no access to {folder}")
+    monkeypatch.setattr("arty_engine.extrastamp.os.scandir", refuse)
+    with pytest.raises(PermissionError):
+        extras.stamp_of("extra-3")
+
+
 def test_windows_must_be_new_enough():
     entry = entry_of(requirements=[needs("windows_version", minimum="10.0.18362", words="Windows 10 version 1903")])
     found = [check(entry, machine(**facts))[0].status for facts in (
