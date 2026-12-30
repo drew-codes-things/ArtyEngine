@@ -683,7 +683,8 @@ they nor the downloads were ever tried with the real programs.
   runtime twice fails to start stays on the extra one when that one answers well enough. It unloads idle models, is refused while a model answers, and a request stops it with
   nothing recorded. `extras use` only notes the pick: the model stays on the normal runtime until it is measured.
 - **What a comparison counts for.** The model and its file, the card, the driver, both runtimes, the settings, the engine
-  version and the context. When one changes, the model goes back to the normal runtime until it is measured again. A request with another
+  version and the context. When one changes, the model goes back to the normal runtime until it is measured again, or, when only the
+  card changed, until the model loads on the measured card again. A request with another
   context runs on the normal runtime and changes nothing else. All of this is looked at when the model loads, so a changed driver counts
   from the next load on. While the card or its driver can't be read, the model stays on the normal runtime and the list says so.
 - **What counts as a changed extra runtime.** The size or a time (of its content or of its entry in the folder) of any file it runs or loads: its program, script and
@@ -870,7 +871,8 @@ python3 -m arty_engine model-cards set example-model:8b GPU-11111111-aaaa-bbbb-c
   requests, unless one needs another start, such as another context.
 - When the chosen card has gone, loading fails with the same message as for the setting, and another can be chosen.
 - What was measured on other cards (an [extra runtime](#extra-runtimes), a [pair](#a-small-model-that-guesses-for-a-big-one),
-  a [tuning](#tuning-a-model-for-this-machine)) is not used on the new one, as after a change of the setting.
+  a [tuning](#tuning-a-model-for-this-machine)) is not used on the new one, as after a change of the setting. It is used
+  again when the model loads on the measured card.
 - Choices are kept in `state_dir/model-cards.json`; `engine.json` is never written. When that file can't be read, the log
   says so and `engine.json` counts.
 

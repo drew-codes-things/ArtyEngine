@@ -19,7 +19,7 @@ from test_draft_pair import load as load_with_pair
 from test_draft_pair import pair_pool, uses_the_pair
 from test_extras import new_files_are_closed_to_others
 from test_guessahead import MODEL, fake_runtimes_that_stop_at_once
-from test_runtime_test import RUNTIME, TwoRuntimes, clock, pool_with, went_back
+from test_runtime_test import EXTRA, RUNTIME, TwoRuntimes, clock, pool_with, went_back
 from test_runtime_test import compare as compare_runtimes
 from test_runtime_test import load as load_on_a_runtime
 
@@ -422,6 +422,61 @@ def test_listing_the_cards_after_a_choice_leaves_what_was_measured(tmp_path, clo
     assert need_of(pool, pool.store.get(MODEL)).now == SMALL
     pool.card_choices.forget(MODEL, pool.resolve_name)
     assert load_on_a_runtime(pool) == RUNTIME
+
+
+@pytest.mark.usefixtures("fake_runtimes_that_stop_at_once", "new_files_are_closed_to_others")
+def test_a_model_set_back_to_its_card_uses_its_extra_runtime_again(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    pool.cards = two_cards
+    compare_runtimes(pool)
+    choose_in(pool, SMALL, MODEL)
+    assert [load_on_a_runtime(pool), load_on_a_runtime(pool)] == ["default", "default"] and MODEL in went_back(pool)
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    pool.cards = two_cards
+    assert load_on_a_runtime(pool) == "default"
+    pool.card_choices.forget(MODEL, pool.resolve_name)
+    assert load_on_a_runtime(pool) == RUNTIME and went_back(pool) == {}
+
+
+@pytest.mark.usefixtures("fake_runtimes_that_stop_at_once", "new_files_are_closed_to_others")
+def test_an_extra_runtime_that_fails_after_the_card_is_back_is_not_tried_again(tmp_path, clock):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher)
+    pool.cards = two_cards
+    compare_runtimes(pool)
+    choose_in(pool, SMALL, MODEL)
+    load_on_a_runtime(pool)
+    pool.card_choices.forget(MODEL, pool.resolve_name)
+    launcher.failing = (EXTRA,)
+    launcher.kinds.clear()
+    assert [load_on_a_runtime(pool), load_on_a_runtime(pool)] == ["default", "default"]
+    assert launcher.kinds.count(EXTRA) == 1 and "void" not in went_back(pool)[MODEL]
+
+
+@pytest.mark.usefixtures("fake_runtimes_that_stop_at_once", "new_files_are_closed_to_others")
+def test_a_changed_driver_keeps_a_measurement_void_when_the_card_is_back(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    pool.cards = two_cards
+    compare_runtimes(pool)
+    choose_in(pool, SMALL, MODEL)
+    load_on_a_runtime(pool)
+    pool.guesses.read_driver = lambda backend: "600.1"
+    pool.card_choices.forget(MODEL, pool.resolve_name)
+    assert load_on_a_runtime(pool) == "default" and "driver changed" in went_back(pool)[MODEL]
+
+
+@pytest.mark.usefixtures("fake_runtimes_that_stop_at_once", "new_files_are_closed_to_others")
+def test_a_model_loaded_on_its_extra_runtime_stays_there_after_a_choice(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    pool.cards = two_cards
+    compare_runtimes(pool)
+    loaded, _ = pool.acquire(pool.store.get(MODEL), None)
+    pool.release(loaded, FOREVER)
+    choose_in(pool, SMALL, MODEL)
+    pool.plan(pool.store.get(MODEL), None)
+    again, _ = pool.acquire(pool.store.get(MODEL), None)
+    pool.release(again, FOREVER)
+    assert again is loaded and loaded.plan.runtime_name == RUNTIME
 
 
 def test_the_command_lists_and_sets_cards(engine_for, capsys):

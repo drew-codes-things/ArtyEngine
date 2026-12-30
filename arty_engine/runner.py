@@ -744,7 +744,7 @@ class RunnerPool:
         changed = changed_parts(measurement["identity"], without_the_request, lasting_parts) if without_the_request else []
         if changed:
             self.extras.go_back(plan.model.name, plan.runtime_name, f"the measurement is void because the {' and the '.join(changed)} "
-                                "changed", self.resolve_name)
+                                "changed", self.resolve_name, until_the_card_is_back=changed == [CHANGED_PARTS["card"]])
         return False
 
     def _is_running_already(self, plan: LaunchPlan) -> bool:
@@ -1237,6 +1237,7 @@ class RunnerPool:
     def _load_or_go_back(self, plan: LaunchPlan, load) -> Runner:
         if not self.extras.is_extra(plan.runtime_name):
             return load(plan)
+        self.extras.note_the_card_is_back(plan.model.name, self.resolve_name)
         try:
             runner = load(plan)
             self._check_it_answers(runner)

@@ -43,6 +43,7 @@ OWN_PATH = f"install it yourself and give its path under {PATHS} in engine.json"
 FILES_MISSING = "its files are missing"
 NOT_MEASURED = "not measured against the normal runtime yet, so the model stays on the normal one"
 MEASURE_HINT = "python3 -m arty_engine extras measure"
+UNTIL_THE_CARD_IS_BACK = "until_the_card_is_back"
 NOTHING_FITS = "no extra runtime that can be installed from here fits this machine; the normal runtime stays the best choice"
 
 
@@ -60,6 +61,10 @@ def is_measurement(value) -> bool:
 def is_choice(value) -> bool:
     return (isinstance(value, dict) and isinstance(value.get("runtime"), str) and isinstance(value.get("went_back"), str)
             and is_measurement(value.get("measurement", {})))
+
+
+def is_back_for_good(choice: dict) -> bool:
+    return bool(choice["went_back"]) and choice.get(UNTIL_THE_CARD_IS_BACK) is not True
 
 
 def read_choices(path: Path) -> dict:
@@ -323,7 +328,7 @@ class ExtraRuntimes:
         if not self.is_on or cpu_only or model.is_embedding:
             return ""
         choice = configured_for(self.choices, model.name, resolve)
-        if not choice or choice["went_back"] or not self.is_extra(choice["runtime"]):
+        if not choice or is_back_for_good(choice) or not self.is_extra(choice["runtime"]):
             return ""
         entry = self.catalogue[choice["runtime"]]
         if problem := self.problem_with(entry) or self._unreadable(entry, model):
@@ -335,14 +340,27 @@ class ExtraRuntimes:
         choice = configured_for(self.choices, model_name, resolve)
         return self.is_on and bool(choice) and bool(choice["went_back"])
 
-    def go_back(self, model_name: str, runtime_id: str, why: str, resolve) -> None:
+    def go_back(self, model_name: str, runtime_id: str, why: str, resolve, until_the_card_is_back: bool = False) -> None:
         with self.lock:
             choice = configured_for(self.choices, model_name, resolve)
-            if not choice or choice["went_back"] or choice["runtime"] != runtime_id:
+            if not choice or choice["runtime"] != runtime_id or is_back_for_good(choice):
                 return
-            self.choices = {name: {**kept, "went_back": why} if kept is choice else kept for name, kept in self.choices.items()}
+            if until_the_card_is_back and choice["went_back"]:
+                return
             log.warning("%s went back to the normal runtime because %s failed: %s", model_name, choice["runtime"], why)
-            try:
-                write_json(self.path, {"models": self.choices})
-            except OSError as error:
-                log.warning("could not write that down in %s: %s", self.path, error)
+            self._note_went_back(choice, why, until_the_card_is_back)
+
+    def note_the_card_is_back(self, model_name: str, resolve) -> None:
+        with self.lock:
+            choice = configured_for(self.choices, model_name, resolve)
+            if choice and choice["went_back"] and not is_back_for_good(choice):
+                self._note_went_back(choice, "", False)
+                log.info("%s is on the card %s was measured on again, so it uses it again", model_name, choice["runtime"])
+
+    def _note_went_back(self, choice: dict, why: str, until_the_card_is_back: bool) -> None:
+        noted = {**choice, "went_back": why, UNTIL_THE_CARD_IS_BACK: until_the_card_is_back}
+        self.choices = {name: noted if kept is choice else kept for name, kept in self.choices.items()}
+        try:
+            write_json(self.path, {"models": self.choices})
+        except OSError as error:
+            log.warning("could not write that down in %s: %s", self.path, error)
