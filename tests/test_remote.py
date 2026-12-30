@@ -8,11 +8,12 @@ from pathlib import Path
 
 import pytest
 
+import fake_openai_server
 from arty_engine import remote as remote_module
 from arty_engine.config import Config, load_config
 from arty_engine.scrub import HIDDEN
 from engine_harness import RunningEngine, error_of, http_json, stream_chat
-from fake_openai_server import (BROKEN_MODEL, ECHO_KEY_MODEL, FORBIDDEN_MODEL, GOOD_KEY, LIMITED_MODEL, OFFLINE_MODEL,
+from fake_openai_server import (BROKEN_MODEL, ECHO_KEY_MODEL, FAILED_IN_THE_ANSWER, FORBIDDEN_MODEL, GOOD_KEY, LIMITED_MODEL, OFFLINE_MODEL,
                                 REDIRECT_MODEL, SLOW_MODEL, FakeOpenAiServer)
 
 REPO = Path(__file__).resolve().parents[1]
@@ -166,6 +167,19 @@ def test_a_key_echoed_back_by_the_remote_server_is_hidden(tmp_path, upstream, ca
         running.close()
     assert status == 502 and GOOD_KEY not in payload["error"] and "bad request" not in payload["error"]
     assert f"bad request from Bearer {HIDDEN}" in caplog.text and GOOD_KEY not in caplog.text
+
+
+def test_a_key_that_looks_like_a_plain_word_is_hidden_in_the_log_too(tmp_path, upstream, caplog, monkeypatch):
+    plain_looking_key = "made-up"
+    monkeypatch.setattr(fake_openai_server, "GOOD_KEY", plain_looking_key)
+    upstream.failing[FAILED_IN_THE_ANSWER] = 400, {"error": {"message": f"asked with {plain_looking_key}"}}
+    settings = {"remote": {"url": upstream.url, "key_file": key_file(tmp_path, plain_looking_key), "models": [FAILED_IN_THE_ANSWER]}}
+    running = make_engine(tmp_path, settings)
+    try:
+        _, payload = error_of(lambda: chat(running, f"remote/remote/{FAILED_IN_THE_ANSWER}"))
+    finally:
+        running.close()
+    assert f"asked with {HIDDEN}" in caplog.text and plain_looking_key not in payload["error"] + caplog.text
 
 
 def test_a_redirect_is_not_followed_so_the_key_goes_nowhere_else(tmp_path, upstream):

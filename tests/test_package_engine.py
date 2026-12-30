@@ -111,6 +111,15 @@ def of_the_default_attributes_of_the_user(repository: Path, home: Path) -> dict:
     return {"XDG_CONFIG_HOME": str(home)}
 
 
+def of_the_attributes_of_the_machine(repository: Path, home: Path) -> dict:
+    (home / "attributes").write_text("NOTICE export-ignore\n*.sh text eol=crlf\n")
+    stand_in = home / "git"
+    stand_in.write_text(f'#!/bin/sh\n[ "$GIT_ATTR_NOSYSTEM" = 1 ] || set -- -c "core.attributesFile={home}/attributes" "$@"\n'
+                        f'exec {shutil.which("git")} "$@"\n')
+    stand_in.chmod(0o755)
+    return {"PATH": f"{home}{os.pathsep}{os.environ['PATH']}"}
+
+
 def of_the_environment(repository: Path, home: Path) -> dict:
     return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "true"}
 
@@ -121,7 +130,8 @@ def of_a_replaced_file(repository: Path, home: Path) -> dict:
 
 
 @pytest.mark.parametrize("settings", [of_the_repository, of_the_attributes_of_the_repository, of_the_user,
-                                      of_the_default_attributes_of_the_user, of_the_environment, of_a_replaced_file])
+                                      of_the_default_attributes_of_the_user, of_the_attributes_of_the_machine,
+                                      of_the_environment, of_a_replaced_file])
 def test_the_git_settings_of_the_user_change_no_byte(repository, tmp_path, settings):
     plain, set_up, home = tmp_path / "plain", tmp_path / "set up", tmp_path / "home"
     home.mkdir()

@@ -6,7 +6,7 @@ import urllib.request
 import pytest
 
 from arty_engine.compat import errors_scrubbed, event_line_scrubbed
-from arty_engine.failures import MODEL_FAILED
+from arty_engine.failures import MODEL_FAILED, NOT_READABLE
 from arty_engine.scrub import CUT, HIDDEN, LONGEST_LINE_BYTES, failure_to_log, json_text_without_chat, without_quotes
 from arty_engine.translate import CONTEXT_OVERFLOW, is_context_overflow
 from engine_harness import RunningEngine
@@ -325,6 +325,56 @@ def test_chat_text_quoted_in_an_error_is_cut_and_the_cause_is_logged(running, ca
 def test_chat_text_in_an_error_line_that_can_not_be_read_is_cut_too(caplog, line):
     event_line_scrubbed(line)
     assert "open /srv/x" in caplog.text and SECRET_CHAT not in caplog.text
+
+
+@pytest.mark.parametrize("code, status", [(399, 500), (400, 400), (404, 404), (499, 499), (500, 500), (501, 501), (502, 500), ("400", 500)])
+@pytest.mark.parametrize("way", ["/api/chat", "/v1/chat/completions"])
+def test_only_a_code_of_the_client_or_a_501_becomes_the_status(running, way, code, status):
+    assert fails_with(running, way, False, {"error": {"message": "broke", "code": code}})[0] == status
+
+
+def test_an_error_line_that_can_not_be_read_is_always_logged(caplog):
+    event_line_scrubbed(b'data: {"error": null, "delta": "a private answer\n')
+    assert NOT_READABLE in caplog.text
+
+
+@pytest.mark.parametrize("line_break", ["\n", "\\n"])
+def test_a_private_key_never_reaches_the_log(running, caplog, line_break):
+    pem = line_break.join(["-----BEGIN PRIVATE KEY-----", "c2hvcnQ", "bGluZXM", "-----END PRIVATE KEY-----"])
+    for payload in ({"error": {"message": f"bad file {pem}"}}, f"bad file {pem}".encode()):
+        running.launcher.replies[CHAT] = {"status": 500, "json": payload}
+        answer_to(running, "/api/chat", False)
+    assert caplog.text.count("bad file") == 2 and "c2hvcnQ" not in caplog.text and "bGluZXM" not in caplog.text
+
+
+PLAIN_LOOKING_KEY = "made-up"
+
+
+@pytest.fixture
+def with_a_plain_looking_key(running, monkeypatch):
+    running.launcher.replies[CHAT] = {"json": {"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}}
+    answer_to(running, "/api/chat", False)
+    for process in running.launcher.launched:
+        monkeypatch.setattr(process.server, "api_key", "")
+    for loaded in running.engine.pool.loaded():
+        monkeypatch.setattr(loaded, "api_key", PLAIN_LOOKING_KEY)
+    return running
+
+
+@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", WAYS)
+def test_the_key_of_the_runner_never_reaches_a_client_or_the_log(with_a_plain_looking_key, caplog, way, stream, status):
+    def echo(handler):
+        given = handler.headers.get("Authorization").removeprefix("Bearer ")
+        payload = {"error": {"message": f"asked with {given}"}}
+        if stream and status == 200:
+            handler._send(200, f"data: {json.dumps(payload)}\n\n".encode(), "text/event-stream")
+        else:
+            handler._send(status, payload)
+    with_a_plain_looking_key.launcher.replies[WAYS[way][1]] = {"by_hand": echo}
+    said = answer_to(with_a_plain_looking_key, way, stream)[1]
+    assert f"asked with {HIDDEN}" in caplog.text and PLAIN_LOOKING_KEY not in said + caplog.text
 
 
 def test_the_engine_shortens_a_chat_on_any_wording_even_in_a_whole_answer(running):
