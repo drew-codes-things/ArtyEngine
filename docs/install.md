@@ -87,8 +87,9 @@ python3 tools/package_engine.py --out build/release
 It writes `arty-engine-1.0.0.tar.gz`, every committed file with its licence files under `arty-engine-1.0.0/`, and
 `SHA256SUMS`. It refuses while a committed file has changes, while `pyproject.toml`, the README and the version
 `GET /api/version` answers differ, or when the tag `v1.0.0` is already on another commit. The same commit gives the same
-bytes with the same Python and git. It tags and publishes nothing: putting the tag on the commit it prints and adding both
-files to that release are separate, manual steps. The model runtime is not in the archive; it keeps its own releases.
+bytes with the same Python and git, whatever the git settings and attributes of the machine are. It tags and publishes
+nothing: putting the tag on the commit it prints and adding both files to that release are separate, manual steps. The
+model runtime is not in the archive; it keeps its own releases.
 
 For a new version, change it in `arty_engine/__init__.py`, `pyproject.toml`, the README and this page. A
 [small model that guesses ahead](configuration.md#guessing-ahead) for another is off after that until it is measured

@@ -1,8 +1,10 @@
 import argparse
 import gzip
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -18,8 +20,8 @@ TAG = f"v{VERSION}"
 FIXED_UMASK = "tar.umask=0022"
 
 
-def git(*arguments: str) -> bytes:
-    finished = subprocess.run(["git", *arguments], cwd=REPOSITORY, capture_output=True)
+def git(*arguments: str, environment: dict | None = None) -> bytes:
+    finished = subprocess.run(["git", *arguments], cwd=REPOSITORY, env=environment, capture_output=True)
     if finished.returncode != 0:
         raise PackagingError(f"git {' '.join(arguments)} failed: {finished.stderr.decode(errors='replace').strip()}")
     return finished.stdout
@@ -51,13 +53,27 @@ def check_tag(commit: str) -> None:
         raise PackagingError(f"the tag {TAG} is on {tagged}, not on the current commit {commit}")
 
 
+def without_git_settings(folder: str) -> dict:
+    kept = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    return {**kept, "HOME": folder, "XDG_CONFIG_HOME": folder, "GIT_CONFIG_NOSYSTEM": "1", "GIT_ATTR_NOSYSTEM": "1", "GIT_DIR": folder}
+
+
+def archive_of(commit: str) -> bytes:
+    objects = REPOSITORY / os.fsdecode(git("rev-parse", "--git-path", "objects")).rstrip("\n")
+    with tempfile.TemporaryDirectory() as folder:
+        clean = without_git_settings(folder)
+        git("init", "--quiet", "--bare", "--template=", environment=clean)
+        return git("-c", FIXED_UMASK, "archive", "--format=tar", f"--prefix={NAME}/", commit,
+                   environment={**clean, "GIT_OBJECT_DIRECTORY": str(objects)})
+
+
 def package(out: Path) -> tuple[Path, str]:
     check_repository()
     check_all_is_committed()
     check_versions()
     commit = git("rev-parse", "HEAD").decode().strip()
     check_tag(commit)
-    archive = git("-c", FIXED_UMASK, "archive", "--format=tar", f"--prefix={NAME}/", commit)
+    archive = archive_of(commit)
     out.mkdir(parents=True, exist_ok=True)
     target = out / f"{NAME}.tar.gz"
     partial = target.with_name(target.name + ".partial")

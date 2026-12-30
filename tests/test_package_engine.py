@@ -42,9 +42,9 @@ def repository(tmp_path):
     return folder
 
 
-def package(repository: Path, out: Path):
-    return subprocess.run([sys.executable, str(repository / "tools" / "package_engine.py"), "--out", str(out)], env=WITHOUT_SETTINGS,
-                          capture_output=True, text=True, timeout=60)
+def package(repository: Path, out: Path, settings: dict | None = None):
+    return subprocess.run([sys.executable, str(repository / "tools" / "package_engine.py"), "--out", str(out)],
+                          env={**WITHOUT_SETTINGS, **(settings or {})}, capture_output=True, text=True, timeout=60)
 
 
 def replace_in(path: Path, old: str, new: str) -> None:
@@ -86,6 +86,49 @@ def test_the_same_commit_gives_the_same_bytes_and_no_tag(repository, tmp_path):
     assert (first / ARCHIVE).read_bytes() == (second / ARCHIVE).read_bytes()
     assert (first / "SHA256SUMS").read_text() == (second / "SHA256SUMS").read_text()
     assert git(repository, "tag") == ""
+
+
+def of_the_repository(repository: Path, home: Path) -> dict:
+    git(repository, "config", "core.autocrlf", "true")
+    git(repository, "config", "core.eol", "crlf")
+    return {}
+
+
+def of_the_attributes_of_the_repository(repository: Path, home: Path) -> dict:
+    (repository / ".git" / "info" / "attributes").write_text("NOTICE export-ignore\n*.sh text eol=crlf\n")
+    return {}
+
+
+def of_the_user(repository: Path, home: Path) -> dict:
+    (home / ".gitconfig").write_text("[core]\n\tautocrlf = true\n\teol = crlf\n\tattributesFile = ~/mine\n[tar]\n\tumask = 0077\n")
+    (home / "mine").write_text("NOTICE export-ignore\n*.sh text eol=crlf\n")
+    return {"HOME": str(home), "GIT_CONFIG_GLOBAL": str(home / ".gitconfig")}
+
+
+def of_the_default_attributes_of_the_user(repository: Path, home: Path) -> dict:
+    (home / "git").mkdir()
+    (home / "git" / "attributes").write_text("NOTICE export-ignore\n*.sh text eol=crlf\n")
+    return {"XDG_CONFIG_HOME": str(home)}
+
+
+def of_the_environment(repository: Path, home: Path) -> dict:
+    return {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "core.autocrlf", "GIT_CONFIG_VALUE_0": "true"}
+
+
+def of_a_replaced_file(repository: Path, home: Path) -> dict:
+    git(repository, "replace", *git(repository, "rev-parse", "HEAD:NOTICE", "HEAD:LICENSE").split())
+    return {}
+
+
+@pytest.mark.parametrize("settings", [of_the_repository, of_the_attributes_of_the_repository, of_the_user,
+                                      of_the_default_attributes_of_the_user, of_the_environment, of_a_replaced_file])
+def test_the_git_settings_of_the_user_change_no_byte(repository, tmp_path, settings):
+    plain, set_up, home = tmp_path / "plain", tmp_path / "set up", tmp_path / "home"
+    home.mkdir()
+    assert package(repository, plain).returncode == 0
+    finished = package(repository, set_up, settings(repository, home))
+    assert finished.returncode == 0, finished.stderr
+    assert (set_up / ARCHIVE).read_bytes() == (plain / ARCHIVE).read_bytes()
 
 
 def test_a_change_that_is_not_committed_is_refused(repository, tmp_path):
