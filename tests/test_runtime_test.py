@@ -4,6 +4,7 @@ import os
 import threading
 import time
 from dataclasses import replace
+from random import Random
 
 import pytest
 
@@ -12,7 +13,7 @@ from arty_engine.config import Config
 from arty_engine.extrainstall import folder_of
 from arty_engine.extras import CHOICES_FILE, ExtraError
 from arty_engine.gpu import GpuMemory
-from arty_engine.knownanswers import CITY, DAYS, FEWEST_RIGHT, JSON_OBJECT, MOST_LOST, QUESTIONS, TEXT, TOOL_CALL, WEATHER, WEATHER_CITY
+from arty_engine.knownanswers import FEWEST_RIGHT, JSON_OBJECT, MOST_LOST, TEXT, TOOL_CALL, WEATHER, Question, drawn_questions
 from arty_engine.remote import RemoteModel
 from arty_engine.runner import FOREVER, LoadError, LoadTestRefused, RunnerPool
 from arty_engine.store import ModelStore
@@ -32,6 +33,7 @@ pytestmark = [pytest.mark.usefixtures("fake_runtimes_that_stop_at_once"), pytest
 RUNTIME = "extra-1"
 NORMAL, EXTRA = "normal", "extra"
 WORDS = 50
+QUESTIONS = drawn_questions(Random(38))
 BY_PROMPT = {question.prompt: question for question in QUESTIONS}
 SUMS = [question.prompt for question in QUESTIONS if question.kind == TEXT]
 JSON_PROMPT, TOOL_PROMPT = (next(question.prompt for question in QUESTIONS if question.kind == kind) for kind in (JSON_OBJECT, TOOL_CALL))
@@ -41,11 +43,10 @@ def called(arguments: str, name: str = WEATHER) -> dict:
     return {"content": None, "tool_calls": [{"type": "function", "function": {"name": name, "arguments": arguments}}]}
 
 
-def right_answer(prompt: str) -> dict:
-    question = BY_PROMPT[prompt]
+def right_answer(question: Question) -> dict:
     if question.kind == TOOL_CALL:
-        return called(json.dumps({"city": WEATHER_CITY}))
-    return {"content": json.dumps({"city": CITY, "days": DAYS}) if question.kind == JSON_OBJECT else question.answers[0]}
+        return called(json.dumps({"city": question.answers[0]}))
+    return {"content": json.dumps(dict(zip(("city", "days"), question.answers))) if question.kind == JSON_OBJECT else question.answers[0]}
 
 
 def instead(kind: str, prompts, message: dict) -> dict:
@@ -86,13 +87,14 @@ class TwoRuntimes:
         seconds = self.seconds[kind]
         self.clock.pass_by(seconds() if callable(seconds) else seconds)
         prompt = body["messages"][0]["content"]
-        message = self.answers.get((kind, prompt)) or (right_answer(prompt) if prompt in BY_PROMPT else {"content": self.text(kind, prompt)})
+        message = self.answers.get((kind, prompt)) or (right_answer(BY_PROMPT[prompt]) if prompt in BY_PROMPT else {"content": self.text(kind, prompt)})
         return {"json": {"choices": [{"finish_reason": "stop", "message": message}], "usage": {"completion_tokens": self.written[kind]}}}
 
 
 @pytest.fixture
 def clock(monkeypatch):
     found = Clock()
+    monkeypatch.setattr(runtimetest, "drawn_questions", lambda: QUESTIONS)
     monkeypatch.setattr(runtimetest, "time", type("Time", (), {"monotonic": staticmethod(found.monotonic), "time": staticmethod(time.time)}))
     return found
 
@@ -159,6 +161,19 @@ def test_both_runtimes_get_the_same_context_and_questions(tmp_path, clock):
     assert {body["temperature"] for body in asked[0]} == {0}
 
 
+def test_every_comparison_draws_its_own_questions_and_asks_both_runtimes_the_same(tmp_path, clock, monkeypatch):
+    monkeypatch.setattr(runtimetest, "drawn_questions", drawn_questions)
+    launcher, runs = TwoRuntimes(clock), []
+    pool = pool_with(tmp_path, launcher)
+    for _ in range(2):
+        launcher.launched.clear()
+        compare(pool)
+        chats = [[request["body"]["messages"][0]["content"] for request in process.server.requests][-40:] for process in launcher.launched[:2]]
+        assert chats[0] == chats[1] and len(set(chats[0])) == 40
+        runs.append(chats[0])
+    assert runs[0] != runs[1] and set(runs[0]) != set(runs[1])
+
+
 @pytest.mark.parametrize("changes, why", [
     ({"extra": 1.0}, "it needs +10%"), ({"extra": 1.05}, "it needs +10%"),
     ({"text": lambda kind, prompt: "same" if kind == EXTRA else "same answer, with more text"}, "it needs +10%"),
@@ -166,10 +181,10 @@ def test_both_runtimes_get_the_same_context_and_questions(tmp_path, clock):
     ({"text": lambda kind, prompt: "\x00\ufffd\ufffd!" if kind == EXTRA else "same answer"}, "it gave broken characters to a timed question"),
     ({"text": lambda kind, prompt: "and on " * 20 if kind == EXTRA else "same answer"}, "it gave text that repeats itself to a timed"),
     ({"answers": instead(EXTRA, SUMS[:MOST_LOST + 1], {"content": "no idea"})}, "it missed 3 answers the normal runtime got right"),
-    ({"answers": instead(EXTRA, SUMS[:1], {"content": ""})}, "it gave an empty answer to: What is 7 + 5?"),
-    ({"answers": instead(EXTRA, SUMS[:1], {"content": "12 \ufffd\ufffd"})}, "it gave broken characters to: What is 7 + 5?"),
-    ({"answers": instead(EXTRA, SUMS[:1], {"content": "12 " * 30})}, "it gave text that repeats itself to: What is 7 + 5?"),
-    ({"answers": instead(EXTRA, SUMS[:1], {"content": ["12"]})}, "it gave no answer to: What is 7 + 5?"),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": ""})}, "it gave an empty answer to: " + SUMS[0]),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": "12 \ufffd\ufffd"})}, "it gave broken characters to: " + SUMS[0]),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": "12 " * 30})}, "it gave text that repeats itself to: " + SUMS[0]),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": ["12"]})}, "it gave no answer to: " + SUMS[0]),
     ({"answers": instead(EXTRA, [JSON_PROMPT], {"content": "Oslo, 3 days"})}, "it gave no valid JSON"),
     ({"answers": instead(EXTRA, [JSON_PROMPT], {"content": "[" * 100_000})}, "it gave text that repeats itself"),
     ({"answers": instead(EXTRA, [TOOL_PROMPT], {"content": "It is sunny."})}, "it gave no tool call"),

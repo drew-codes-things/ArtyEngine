@@ -7,7 +7,7 @@ from functools import partial
 
 from .guessahead import UNKNOWN_CARD, Guess
 from .guesstest import FAILED, REQUEST_FAILURES, REQUEST_TIMEOUT_SECONDS, ask_together, chat, compared, judged, run_arm
-from .knownanswers import (FEWEST_RIGHT, MOST_LOST, NO_ANSWER, QUESTIONS, Outcome, Question, count_right, fault_in, first_fault,
+from .knownanswers import (FEWEST_RIGHT, MOST_LOST, NO_ANSWER, Outcome, Question, count_right, drawn_questions, fault_in, first_fault,
                            judged_answer, lacks_tools, lost_answers)
 from .model_settings import positive_number
 from .runner import (CHAT_ROUTE, RUNTIME_TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerExited, RunnerPool,
@@ -42,8 +42,8 @@ def ask_question(pool: RunnerPool, runner: Runner, question: Question) -> Outcom
         return Outcome(False, NO_ANSWER)
 
 
-def ask_questions(pool: RunnerPool, runner: Runner, *_) -> list[Outcome]:
-    return [ask_question(pool, runner, question) for question in QUESTIONS]
+def ask_questions(questions: tuple, pool: RunnerPool, runner: Runner, *_) -> list[Outcome]:
+    return [ask_question(pool, runner, question) for question in questions]
 
 
 def spoken(said: str) -> str:
@@ -65,20 +65,20 @@ def fault_in_timed_texts(arms: list) -> str:
     return next((f"it gave {fault} to a timed question" for fault in faults if fault), "")
 
 
-def in_words(right_on_normal: int | None, right_on_extra: int) -> str:
-    on_normal = "" if right_on_normal is None else f"{right_on_normal} of {len(QUESTIONS)} on the normal runtime and "
-    return f"right answers: {on_normal}{right_on_extra} of {len(QUESTIONS)} on the extra one"
+def in_words(asked: int, right_on_normal: int | None, right_on_extra: int) -> str:
+    on_normal = "" if right_on_normal is None else f"{right_on_normal} of {asked} on the normal runtime and "
+    return f"right answers: {on_normal}{right_on_extra} of {asked} on the extra one"
 
 
-def judged_runtime(rounds: list) -> dict:
+def judged_runtime(asked: tuple, rounds: list) -> dict:
     normal, extra = (arm["checks"] for arm in rounds[0])
-    right_on_normal, right_on_extra, lost = count_right(normal), count_right(extra), lost_answers(normal, extra)
-    questions = {"questions": {"asked": len(QUESTIONS), "right_on_normal": right_on_normal, "right_on_extra": right_on_extra, "lost": lost}}
-    words = in_words(right_on_normal, right_on_extra)
+    right_on_normal, right_on_extra, lost = count_right(normal), count_right(extra), lost_answers(asked, normal, extra)
+    questions = {"questions": {"asked": len(asked), "right_on_normal": right_on_normal, "right_on_extra": right_on_extra, "lost": lost}}
+    words = in_words(len(asked), right_on_normal, right_on_extra)
     if right_on_normal < FEWEST_RIGHT or not all(spoken(said) for plain, _ in rounds for said in plain["texts"].values()):
         return {"helps": False, UNDECIDED: True, **questions,
                 "why": f"nothing decided: the normal runtime must get {FEWEST_RIGHT} right and answer every timed question; {words}"}
-    problem = first_fault(extra, lacks_tools(normal)) or fault_in_timed_texts([arm for _, arm in rounds])
+    problem = first_fault(asked, extra, lacks_tools(asked, normal)) or fault_in_timed_texts([arm for _, arm in rounds])
     if not problem and len(lost) > MOST_LOST:
         problem = f"it missed {len(lost)} answers the normal runtime got right, and {MOST_LOST} are allowed"
     if problem:
@@ -87,15 +87,15 @@ def judged_runtime(rounds: list) -> dict:
     return {**found, "why": f"{found['why']}; {words}", **questions}
 
 
-def judged_alone(measured: dict, model, failure: RunnerExited) -> dict:
+def judged_alone(asked: tuple, measured: dict, model, failure: RunnerExited) -> dict:
     extra = measured["checks"]
     right = count_right(extra)
-    problem = first_fault(extra, "tools" not in model.capabilities) or fault_in_timed_texts([measured])
+    problem = first_fault(asked, extra, "tools" not in model.capabilities) or fault_in_timed_texts([measured])
     if not problem and right < FEWEST_RIGHT:
         problem = f"it must get {FEWEST_RIGHT} right"
     why = f"not used: {problem}" if problem else f"{ONLY_THIS_ONE}: {failure}"
-    return {"helps": not problem, "why": f"{why}; {in_words(None, right)}",
-            "questions": {"asked": len(QUESTIONS), "right_on_normal": None, "right_on_extra": right, "lost": []}}
+    return {"helps": not problem, "why": f"{why}; {in_words(len(asked), None, right)}",
+            "questions": {"asked": len(asked), "right_on_normal": None, "right_on_extra": right, "lost": []}}
 
 
 def without_what_was_chosen(plan: LaunchPlan) -> LaunchPlan:
@@ -103,7 +103,7 @@ def without_what_was_chosen(plan: LaunchPlan) -> LaunchPlan:
     return replace(plan, tuned=TunedChoice(), guess=Guess(), draft_path=draft_path)
 
 
-def measured_alone(arm, normal: LaunchPlan, extra: LaunchPlan, failure: RunnerExited) -> dict:
+def measured_alone(asked: tuple, arm, normal: LaunchPlan, extra: LaunchPlan, failure: RunnerExited) -> dict:
     try:
         arm(without_what_was_chosen(normal), 0)
     except RunnerExited:
@@ -117,7 +117,7 @@ def measured_alone(arm, normal: LaunchPlan, extra: LaunchPlan, failure: RunnerEx
     except (LoadError, *REQUEST_FAILURES) as error:
         log.warning("%s failed on %s too: %s", extra.model.name, extra.runtime_name, error)
         return {"helps": False, "why": FAILED}
-    return judged_alone(measured, extra.model, failure)
+    return judged_alone(asked, measured, extra.model, failure)
 
 
 def measure(pool: RunnerPool, model, runtime_id) -> dict:
@@ -138,15 +138,17 @@ def _measure(pool: RunnerPool, model, runtime_id: str) -> dict:
         raise LoadTestRefused(f"there is nothing to measure for {model.name}: it is spread over rpc workers")
     pool._unload_everything_idle(RUNTIME_TEST, normal)
     normal = pool.as_it_would_load(normal)
+    asked = drawn_questions()
 
     def arm(plan: LaunchPlan, run: int) -> dict:
-        return run_arm(pool, plan, run, pool.estimate_mb(plan), slots_of(pool.config, extra), False, timed_by_clock, ask_questions)
+        return run_arm(pool, plan, run, pool.estimate_mb(plan), slots_of(pool.config, extra), False, timed_by_clock,
+                       partial(ask_questions, asked))
     result = {"model": model.name, "runtime": runtime_id, "context_length": extra.ctx, "recorded": False, "interrupted": ""}
     try:
         try:
-            found = compared(arm, normal, {runtime_id: extra}, judged_runtime, "on the normal runtime")[runtime_id]
+            found = compared(arm, normal, {runtime_id: extra}, partial(judged_runtime, asked), "on the normal runtime")[runtime_id]
         except RunnerExited as error:
-            found = measured_alone(arm, normal, extra, error)
+            found = measured_alone(asked, arm, normal, extra, error)
     except LoadAborted as error:
         return {**result, "interrupted": str(error)}
     if found.pop(UNDECIDED, False):

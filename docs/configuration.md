@@ -734,7 +734,9 @@ and its `arguments`, and if it needs them a `script` and the `settings` the engi
 
 ### The 40 questions
 
-`extras measure` asks both runtimes these questions once, at temperature 0, and code checks the answers. The rule:
+`extras measure` asks both runtimes the same 40 questions once, at temperature 0, and code checks the answers. Every
+comparison draws them anew: one of the wordings of each row below, with other numbers, words or places, in an order of its own.
+So answers learned by heart don't pass. The rule:
 
 - the normal runtime must get at least 30 of them right. Otherwise nothing is decided or recorded, because the model knows too
   little to compare the two;
@@ -746,48 +748,55 @@ and its `arguments`, and if it needs them a `script` and the `settings` the engi
 `why` in the answer says how many were right on each side; `questions` has the numbers and what the extra one `lost`. A pair of a
 model and a [small one that guesses](#a-small-model-that-guesses-for-a-big-one) is held to the stricter rule: the same answers.
 
-| | Question | Right |
-|---|---|---|
-| 1 | What is 7 + 5? Answer with the number only. | 12 or twelve |
-| 2 | What is 48 + 36? Answer with the number only. | 84 |
-| 3 | What is 90 - 27? Answer with the number only. | 63 |
-| 4 | What is 6 times 7? Answer with the number only. | 42 |
-| 5 | What is 12 times 9? Answer with the number only. | 108 |
-| 6 | What is 56 divided by 8? Answer with the number only. | 7 or seven |
-| 7 | What is 15 + 15 + 15? Answer with the number only. | 45 |
-| 8 | What is half of 64? Answer with the number only. | 32 |
-| 9 | What is 100 - 1? Answer with the number only. | 99 |
-| 10 | What is 9 times 9? Answer with the number only. | 81 |
-| 11 | What is the capital of France? Answer with one word only. | Paris |
-| 12 | What is the capital of Japan? Answer with one word only. | Tokyo |
-| 13 | How many days are in a week? Answer with the number only. | 7 or seven |
-| 14 | How many legs does a spider have? Answer with the number only. | 8 or eight |
-| 15 | Which planet is called the Red Planet? Answer with one word only. | Mars |
-| 16 | At how many degrees Celsius does water boil at sea level? Answer with the number only. | 100 |
-| 17 | Which month comes after March? Answer with one word only. | April |
-| 18 | What is the opposite of hot? Answer with one word only. | cold |
-| 19 | How many sides does a triangle have? Answer with the number only. | 3 or three |
-| 20 | What is a young dog called? Answer with one word only. | puppy or pup |
-| 21 | Which day comes after Monday? Answer with one word only. | Tuesday |
-| 22 | What is frozen water called? Answer with one word only. | ice |
-| 23 | Which color do you get when you mix blue and yellow paint? Answer with one word only. | green |
-| 24 | In which country are the pyramids of Giza? Answer with one word only. | Egypt |
-| 25 | Spell the word "recieve" correctly. Answer with one word only. | receive |
-| 26 | Spell the word "freind" correctly. Answer with one word only. | friend |
-| 27 | Spell the word "becuase" correctly. Answer with one word only. | because |
-| 28 | What is the plural of the word "child"? Answer with one word only. | children |
-| 29 | Write the word "cat" backwards. Answer with one word only. | tac |
-| 30 | Which letter comes after B in the alphabet? Answer with the letter only. | C |
-| 31 | Wie heißt die Hauptstadt von Deutschland? Antworte nur mit einem Wort. | Berlin |
-| 32 | Wie viele Tage hat eine Woche? Antworte nur mit der Zahl. | 7 or sieben |
-| 33 | Was ist das Gegenteil von "groß"? Antworte nur mit einem Wort. | klein |
-| 34 | Welche Farbe hat Schnee? Antworte nur mit einem Wort. | weiß or weiss |
-| 35 | Quelle est la capitale de l'Italie ? Réponds avec un seul mot. | Rome |
-| 36 | Quel est le contraire du mot "jour" ? Réponds avec un seul mot. | nuit |
-| 37 | Combien font 8 + 3 ? Réponds avec le nombre seulement. | 11 or onze |
-| 38 | Quel jour vient après lundi ? Réponds avec un seul mot. | mardi |
-| 39 | Someone stays in Oslo for 3 days. Answer only with JSON that has the keys "city" and "days". | `{"city": "Oslo", "days": 3}` |
-| 40 | What is the weather in Paris right now? Use the tool. | a call of `get_weather` with the city Paris |
+Only the final answer counts: what stands after the thinking, in the last line or in the short lines at the end. For a number it
+is the last one there, as digits or up to twelve as a word, with or without a unit, and `12.0` is 12. Another number may only
+stand before it when the question holds it, as in `7 + 5 = 12`. For a word, nothing but the answer, words of the question and
+small words such as "the answer is" may stand there. Several guesses are wrong, even when the right one is among them.
+
+The first wording of each row, its answer, and how many wordings there are:
+
+| | Question | Right | Wordings |
+|---|---|---|---|
+| 1 | What is 7 + 5? Answer with the number only. | 12 | 42 |
+| 2 | What is 48 + 36? Answer with the number only. | 84 | 722 |
+| 3 | What is 90 - 27? Answer with the number only. | 63 | 1540 |
+| 4 | What is 6 times 7? Answer with the number only. | 42 | 42 |
+| 5 | What is 12 times 9? Answer with the number only. | 108 | 63 |
+| 6 | What is 56 divided by 8? Answer with the number only. | 7 | 42 |
+| 7 | What is 15 + 15 + 15? Answer with the number only. | 45 | 20 |
+| 8 | What is half of 64? Answer with the number only. | 32 | 39 |
+| 9 | What is 100 - 1? Answer with the number only. | 99 | 9 |
+| 10 | What is 9 times 9? Answer with the number only. | 81 | 10 |
+| 11 | What is the capital of France? Answer with one word only. | Paris | 5 |
+| 12 | What is the capital of Japan? Answer with one word only. | Tokyo | 5 |
+| 13 | How many days are in a week? Answer with the number only. | 7 | 4 |
+| 14 | How many legs does a spider have? Answer with the number only. | 8 | 4 |
+| 15 | Which planet is called the Red Planet? Answer with one word only. | Mars | 4 |
+| 16 | At how many degrees Celsius does water boil at sea level? Answer with the number only. | 100 | 2 |
+| 17 | Which month comes after March? Answer with one word only. | April | 5 |
+| 18 | What is the opposite of hot? Answer with one word only. | cold | 6 |
+| 19 | How many sides does a triangle have? Answer with the number only. | 3 | 5 |
+| 20 | What is a young dog called? Answer with one word only. | puppy or pup | 4 |
+| 21 | Which day comes after Monday? Answer with one word only. | Tuesday | 5 |
+| 22 | What is frozen water called? Answer with one word only. | ice | 3 |
+| 23 | Which color do you get when you mix blue and yellow paint? Answer with one word only. | green | 4 |
+| 24 | In which country are the pyramids of Giza? Answer with one word only. | Egypt | 4 |
+| 25 | Spell the word "recieve" correctly. Answer with one word only. | receive | 3 |
+| 26 | Spell the word "freind" correctly. Answer with one word only. | friend | 3 |
+| 27 | Spell the word "becuase" correctly. Answer with one word only. | because | 3 |
+| 28 | What is the plural of the word "child"? Answer with one word only. | children | 5 |
+| 29 | Write the word "cat" backwards. Answer with one word only. | tac | 5 |
+| 30 | Which letter comes after B in the alphabet? Answer with the letter only. | C | 5 |
+| 31 | Wie heißt die Hauptstadt von Deutschland? Antworte nur mit einem Wort. | Berlin | 5 |
+| 32 | Wie viele Tage hat eine Woche? Antworte nur mit der Zahl. | 7 | 3 |
+| 33 | Was ist das Gegenteil von "groß"? Antworte nur mit einem Wort. | klein | 4 |
+| 34 | Welche Farbe hat Schnee? Antworte nur mit einem Wort. | weiß or weiss | 4 |
+| 35 | Quelle est la capitale de l'Italie ? Réponds avec un seul mot. | Rome | 4 |
+| 36 | Quel est le contraire du mot "jour" ? Réponds avec un seul mot. | nuit | 4 |
+| 37 | Combien font 8 + 3 ? Réponds avec le nombre seulement. | 11 | 42 |
+| 38 | Quel jour vient après lundi ? Réponds avec un seul mot. | mardi | 3 |
+| 39 | Someone stays in Oslo for 3 days. Answer only with JSON that has the keys "city" and "days". | `{"city": "Oslo", "days": 3}` | 35 |
+| 40 | What is the weather in Paris right now? Use the tool. | a call of `get_weather` with the city Paris | 5 |
 
 ## Choosing a card for each model
 
