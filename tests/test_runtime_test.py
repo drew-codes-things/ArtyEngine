@@ -412,6 +412,18 @@ def test_a_running_model_answers_without_another_look_at_the_machine(tmp_path, c
     assert again is first and first.plan.runtime_name == RUNTIME and reads == []
 
 
+@pytest.mark.parametrize("ctx, load_options", [(None, None), (2048, None), (None, {"batch": 256})])
+def test_the_files_of_the_runtime_are_looked_at_once_for_a_start_and_never_for_a_loaded_model(tmp_path, clock, monkeypatch, ctx, load_options):
+    pool, looks = pool_with(tmp_path, TwoRuntimes(clock)), []
+    compare(pool)
+    stamp_of = pool.extras.stamp_of
+    monkeypatch.setattr(pool.extras, "stamp_of", lambda runtime_id: looks.append(runtime_id) or stamp_of(runtime_id))
+    first, _ = pool.acquire(pool.store.get(MODEL), ctx, load_options=load_options)
+    assert looks == [RUNTIME]
+    again, _ = pool.acquire(pool.store.get(MODEL), ctx, load_options=load_options)
+    assert again is first and looks == [RUNTIME]
+
+
 def test_another_context_runs_on_the_normal_runtime_and_the_measured_one_still_counts(tmp_path, clock):
     pool = pool_with(tmp_path, TwoRuntimes(clock))
     compare(pool)

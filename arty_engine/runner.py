@@ -681,12 +681,12 @@ class RunnerPool:
     def normal_runtime_of(self, model: Model) -> str:
         return self.config.settings_for(model.name, self.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
 
-    def measured_place(self, plan: LaunchPlan) -> dict | None:
+    def measured_place(self, plan: LaunchPlan, extra_stamp: list | None = None) -> dict | None:
         name = self.normal_runtime_of(plan.model)
         found = self.guesses.identity(replace(plan, runtime_name=name, runtime=self._configured_runtime(name)))
         place = self.guesses.place(plan)
         try:
-            return {**found, **place, "extra": self.extras.stamp_of(plan.runtime_name)} if found and place else None
+            return {**found, **place, "extra": extra_stamp or self.extras.stamp_of(plan.runtime_name)} if found and place else None
         except OSError:
             return None
 
@@ -694,13 +694,14 @@ class RunnerPool:
         measurement = self.extras.measurement_of(plan.model.name, self.resolve_name)
         if measurement and self._is_running_already(plan):
             return True
-        place = self.measured_place(plan) if measurement else None
+        runs_on_the_normal_one = self._is_running_already(replace(plan, runtime_name=self.normal_runtime_of(plan.model)))
+        place = self.measured_place(plan) if measurement and not runs_on_the_normal_one else None
         if place is None:
             return False
         parts = {**CHANGED_PARTS, **PLACE_PARTS, "extra": "extra runtime"}
         if not changed_parts(measurement["identity"], place, parts):
             return True
-        without_the_request = self.measured_place(replace(plan, load_options={}))
+        without_the_request = self.measured_place(replace(plan, load_options={}), place["extra"])
         lasting_parts = {part: words for part, words in parts.items() if part != "context"}
         changed = changed_parts(measurement["identity"], without_the_request, lasting_parts) if without_the_request else []
         if changed:
