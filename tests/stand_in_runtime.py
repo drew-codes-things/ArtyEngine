@@ -1,5 +1,6 @@
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -9,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 RECORD, FAULT = "STAND_IN_RECORD", "STAND_IN_FAULT"
 NO_KEY, NEVER_READY, NO_CHAT = "no key", "never ready", "no chat"
 DRIPS, DRIPS_WHEN_ASKED_IF_READY, NESTED = "drips", "drips when asked if ready", "nested"
+HANGS_AND_IGNORES_THE_END = "hangs and ignores the end"
 DRIP_SECONDS = 0.2
 CHILD = "child"
 
@@ -108,7 +110,7 @@ def handler_for(start: dict, fault: str):
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
             if not self.is_refused():
-                if fault == DRIPS:
+                if fault in (DRIPS, HANGS_AND_IGNORES_THE_END):
                     self.drip()
                 if fault == NESTED:
                     self.answer_nested()
@@ -120,6 +122,8 @@ def handler_for(start: dict, fault: str):
 
 def main(arguments: list[str]) -> None:
     start = read_start(arguments)
+    if os.environ.get(FAULT) == HANGS_AND_IGNORES_THE_END:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
     with open(os.environ[RECORD], "w") as record:
         json.dump({**start, "arguments": arguments, "pid": os.getpid(), "environment": dict(os.environ),
                    "settings_mode": os.stat(start["settings_file"]).st_mode & 0o777 if start["settings_file"] else None, "child_port": start_child()}, record)

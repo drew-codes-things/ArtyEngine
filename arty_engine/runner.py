@@ -57,6 +57,7 @@ log = logging.getLogger("arty-engine.runner")
 HEALTH_POLL_SECONDS = 0.25
 HEALTH_TIMEOUT_SECONDS = 2
 STOP_GRACE_SECONDS = 10
+GRACE_WHILE_A_REQUEST_WAITS_SECONDS = 1
 REAPER_INTERVAL_SECONDS = 1.0
 WAIT_FOR_IDLE_SECONDS = 600
 WORKER_RECHECK_SECONDS = 5.0
@@ -1173,8 +1174,8 @@ class RunnerPool:
         with self.state:
             self.loading[id(runner)] = runner
         try:
-            check_it_is_closed_to_others(runner, body, ends)
-            answer = json.loads(ask_runner(runner, CHAT_ROUTE, body, seconds_left(ends)))
+            self._ask_while_wanted(runner, lambda: check_it_is_closed_to_others(runner, body, ends))
+            answer = json.loads(self._ask_while_wanted(runner, lambda: ask_runner(runner, CHAT_ROUTE, body, seconds_left(ends))))
             if not isinstance(answer, dict) or not answer.get("choices"):
                 raise ValueError("its answer holds no reply")
             self._check_abandoned(runner)
@@ -1188,6 +1189,24 @@ class RunnerPool:
         finally:
             with self.state:
                 self.loading.pop(id(runner), None)
+
+    def _ask_while_wanted(self, runner: Runner, ask):
+        outcome = {}
+
+        def keep_the_outcome() -> None:
+            try:
+                outcome["answer"] = ask()
+            except Exception as error:
+                outcome["error"] = error
+
+        asking = threading.Thread(target=keep_the_outcome, name="first-answer", daemon=True)
+        asking.start()
+        while asking.is_alive():
+            self._check_abandoned(runner)
+            asking.join(MEASURE_POLL_SECONDS)
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["answer"]
 
     def _record_load(self, runner: Runner, swap_seconds: float | None) -> None:
         try:
@@ -2636,13 +2655,15 @@ class RunnerPool:
             raise LoadAborted(f"{runner.name} was unloaded while it was loading")
         if runner.plan.asker_left and runner.plan.asker_left():
             raise LoadAborted(f"the client that asked for the {TUNING} went away")
+        if self._keeps_a_request_waiting(runner):
+            raise LoadAborted(f"a request needed the engine while {runner.name} was loading")
+
+    def _keeps_a_request_waiting(self, runner: Runner) -> bool:
         purpose = runner.plan.purpose
         if purpose in ("", HELD):
-            return
+            return False
         with self.state:
-            wanted = any(count and (purpose == TEST or name != runner.name) for name, count in self.waiting.items())
-        if wanted:
-            raise LoadAborted(f"a request needed the engine while {runner.name} was loading")
+            return any(count and (purpose == TEST or name != runner.name) for name, count in self.waiting.items())
 
     def _remove_stale_key_files(self) -> None:
         folder = self.state_dir / KEYS_FOLDER
@@ -2716,7 +2737,7 @@ class RunnerPool:
             if runner.plan.workers and time.monotonic() >= next_worker_check:
                 self._check_workers_while_loading(runner)
                 next_worker_check = time.monotonic() + WORKER_RECHECK_SECONDS
-            may_get_the_key = may_get_the_key or refuses_a_made_up_key(runner)
+            may_get_the_key = may_get_the_key or self._ask_while_wanted(runner, partial(refuses_a_made_up_key, runner))
             if may_get_the_key and self.answers(runner):
                 return
             time.sleep(HEALTH_POLL_SECONDS)
@@ -2729,7 +2750,9 @@ class RunnerPool:
             return
         with self.state:
             is_asked, runner.asked_to_end = runner.asked_to_end, True
-        end_process(runner.process, STOP_GRACE_SECONDS, self.stop_signals, is_asked)
+        is_in_the_way = runner.plan.purpose == TEST and self._keeps_a_request_waiting(runner)
+        grace_seconds = GRACE_WHILE_A_REQUEST_WAITS_SECONDS if is_in_the_way else STOP_GRACE_SECONDS
+        end_process(runner.process, grace_seconds, self.stop_signals, is_asked)
         log.info("unloaded %s", runner.name)
 
     def reap_once(self) -> None:

@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 import stand_in_runtime
-from arty_engine import extrascommand, runner, store
+from arty_engine import extrascommand, runner, runtimetest, store
 from arty_engine.config import Config
 from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
 from arty_engine.extracheck import check
@@ -166,6 +166,41 @@ def test_an_answer_that_never_ends_does_not_keep_the_other_loads_waiting(tmp_pat
     assert is_gone(stand_in.start["port"]) and is_gone(stand_in.start["child_port"])
     stand_in.pool.load_lock.release()
     stand_in.pool.shutdown()
+
+
+@pytest.mark.time_limit(60)
+@pytest.mark.parametrize("fault", [stand_in_runtime.DRIPS, stand_in_runtime.HANGS_AND_IGNORES_THE_END])
+def test_a_request_does_not_wait_for_a_measured_runtime_that_hangs(tmp_path, monkeypatch, fault):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2", fault)
+    pool, results, asked = stand_in.pool, [], threading.Event()
+    pool.extras.use_normal(stand_in.model, pool.resolve_name)
+    monkeypatch.setattr(pool, "measured_place", lambda plan: {"place": "known"})
+    answers = {"/v1/chat/completions": {"json": {"choices": [{"message": {"content": "same answer"}}],
+                                                 "usage": {"completion_tokens": 9}}}}
+    stand_in.normal.replies = answers
+    ask_runner = runner.ask_runner
+
+    def note_the_first_chat(asked_runner, path, body, timeout):
+        if asked_runner.is_extra and body.get("max_tokens") == 1 and timeout > runner.HEALTH_TIMEOUT_SECONDS and asked_runner.api_key:
+            asked.set()
+        return ask_runner(asked_runner, path, body, timeout)
+    monkeypatch.setattr(runner, "ask_runner", note_the_first_chat)
+    measuring = threading.Thread(target=lambda: results.append(runtimetest.measure(pool, stand_in.model, "extra-2")), daemon=True)
+    measuring.start()
+    assert asked.wait(30)
+    launch, gone = pool.launcher, []
+
+    def launch_and_look(arguments, **options):
+        gone.append(not is_listening(stand_in.start["port"]) and not is_listening(stand_in.start["child_port"]))
+        return launch(arguments, **options)
+    pool.launcher = launch_and_look
+    began = time.monotonic()
+    loaded = stand_in.load()
+    waited = time.monotonic() - began
+    measuring.join(20)
+    assert loaded.plan.runtime_name == "default" and gone == [True] and waited < 5
+    assert "a request needed the engine" in results[0]["interrupted"] and pool.extras.choices == {}
+    pool.shutdown()
 
 
 def test_a_model_that_goes_back_names_the_real_folder(tmp_path, monkeypatch):
