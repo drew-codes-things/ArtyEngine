@@ -58,8 +58,9 @@ listed in [docs/api.md](docs/api.md)).
 **Who it is for.** People who run Arty, and self-hosters who want a model server for one GPU that is
 Python standard library only (see [License](#license)).
 
-**Version.** 0.1.0, as `GET /api/version` reports it. The engine itself has no tagged release yet; the model runtime
-is published as release `runtime-b12110`.
+**Version.** 1.0.0, as `GET /api/version` reports it. One command makes the files of a release of the engine itself
+([docs/install.md](docs/install.md#making-a-release-of-the-engine)); the model runtime is published apart, as release
+`runtime-b12110`.
 
 - **Its own model store.** Every model has one manifest in the store's `catalog` folder, naming its weights and
   extras (projector, template, parameters, system prompt, license) by sha256; the files themselves sit once each in
