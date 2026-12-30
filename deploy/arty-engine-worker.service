@@ -8,6 +8,7 @@ WorkingDirectory=/srv/ai/arty-engine/src
 ExecStart=/usr/bin/python3 -m arty_engine worker --config /etc/arty-engine/worker.json
 Restart=on-failure
 RestartSec=5
+OOMPolicy=continue
 KillMode=control-group
 NoNewPrivileges=yes
 DynamicUser=yes

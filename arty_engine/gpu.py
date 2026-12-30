@@ -14,6 +14,7 @@ DRM_FOLDER = Path("/sys/class/drm")
 MEMINFO = Path("/proc/meminfo")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 SELF_CGROUP = Path("/proc/self/cgroup")
+FILE_CACHE_KINDS = ("active_file", "inactive_file")
 UUID_PREFIX = "GPU-"
 UNLIMITED_BYTES = 2 ** 60
 LINK_GENERATIONS = {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5, 64.0: 6}
@@ -464,28 +465,37 @@ def _walk_up(folder: Path, root: Path):
         current = current.parent
 
 
-def _room_in(folder: Path, root: Path, limit_file: str, usage_file: str) -> int | None:
+def _file_cache_bytes(level: Path) -> int:
+    numbers = dict(line.split() for line in _text(level / "memory.stat").splitlines())
+    return sum(int(numbers.get(f"total_{kind}", numbers.get(kind, 0))) for kind in FILE_CACHE_KINDS)
+
+
+def _room_in(folder: Path, root: Path, limit_file: str, usage_file: str, file_cache_is_room: bool) -> int | None:
     rooms = []
     for level in _walk_up(folder, root):
         limit, usage = _cgroup_number(level / limit_file), _cgroup_number(level / usage_file)
         if limit is not None and usage is not None:
-            rooms.append(max(0, limit - usage))
+            rooms.append(max(0, limit - usage + (_file_cache_bytes(level) if file_cache_is_room else 0)))
     return min(rooms) // MIB if rooms else None
 
 
-def cgroup_room_mb(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+def cgroup_room_mb(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP, file_cache_is_room: bool = False) -> int | None:
     own = own_cgroup_paths(listing)
+    v2_files, v1_files = ("memory.max", "memory.current"), ("memory.limit_in_bytes", "memory.usage_in_bytes")
     candidates = []
     if "v2" in own:
-        candidates.append(_room_in(root / own["v2"].lstrip("/"), root, "memory.max", "memory.current"))
+        candidates.append(_room_in(root / own["v2"].lstrip("/"), root, *v2_files, file_cache_is_room))
     if "v1" in own:
-        candidates.append(_room_in(root / "memory" / own["v1"].lstrip("/"), root / "memory", "memory.limit_in_bytes",
-                                   "memory.usage_in_bytes"))
+        candidates.append(_room_in(root / "memory" / own["v1"].lstrip("/"), root / "memory", *v1_files, file_cache_is_room))
     if not own:
-        candidates.append(_room_in(root, root, "memory.max", "memory.current"))
-        candidates.append(_room_in(root / "memory", root / "memory", "memory.limit_in_bytes", "memory.usage_in_bytes"))
+        candidates.append(_room_in(root, root, *v2_files, file_cache_is_room))
+        candidates.append(_room_in(root / "memory", root / "memory", *v1_files, file_cache_is_room))
     found = [room for room in candidates if room is not None]
     return min(found) if found else None
+
+
+def room_before_the_kernel_kills_mb() -> int | None:
+    return cgroup_room_mb(file_cache_is_room=True)
 
 
 def cgroup_memory_limit_mb(root: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:

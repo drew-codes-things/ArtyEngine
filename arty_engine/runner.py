@@ -22,7 +22,8 @@ from . import cards as chosen_cards
 from . import gpu, loadmode, rpc, tuning, wsl
 from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING,
                       PLACEMENT_GPU_AND_RAM, UNKNOWN_CACHE_TYPE_BYTES, AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB,
-                      choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
+                      choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_mb,
+                      usable_ram_mb)
 from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, hide, line_to_log, scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
 from .cardchoices import CHOICES_FILE, FROM_FILE, FROM_NOTHING, SET_IN_WORDS, CardChoices, CardSetting, cards_in_words
@@ -96,6 +97,8 @@ SPLIT_MODE_VARIABLE = f"{RUNTIME_VARIABLE_PREFIX}SPLIT_MODE"
 CARD_VARIABLE_PREFIXES = ("CUDA_", "HIP_", "ROCR_", "HSA_")
 DRAFT_DID_NOT_LOAD = "the model did not load with its measured draft model; the engine log has the details"
 DIED_FOR_THIS_REQUEST = "the runtime died with its measured draft model during the request this start answers"
+RUNTIME_RAM_MB = 2048
+CACHE_RAM_FLAGS = ("--cache-ram", "-cram")
 CHECK_HINT = "python3 -m arty_engine check, run on the engine's machine with its settings file, says what is missing"
 
 
@@ -578,6 +581,15 @@ def build_arguments(config: Config, plan: LaunchPlan, port: int, key_file: Path 
     return arguments + passed_on_arguments(plan)
 
 
+def prompt_cache_mb(config: Config, plan: LaunchPlan) -> int:
+    if plan.model.is_embedding:
+        return 0
+    by_hand = flag_value(plan.extra_args, CACHE_RAM_FLAGS) or ""
+    most_mb = int(by_hand) if by_hand.lstrip("-").isdigit() else config.cache_ram_mb
+    has_no_limit = most_mb < 0
+    return Config.cache_ram_mb if has_no_limit else most_mb
+
+
 def launch_fingerprint(config: Config, plan: LaunchPlan, backend_name: str) -> str:
     without_timed_mode = replace(plan, load_choice=LoadChoice(plan.load_choice.why), slot_dir=None)
     arguments = build_arguments(config, without_timed_mode, 0)
@@ -641,6 +653,7 @@ class RunnerPool:
         self.card_links = partial(gpu.card_links, self.backend.memory_backend)
         self.card_metrics = card_metrics or partial(gpu.card_metrics, self.backend.memory_backend)
         self.ram = ram or gpu.host_memory_available_mb
+        self.ram_under_limit = gpu.room_before_the_kernel_kills_mb
         self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
         self.process_memory_by_card = partial(gpu.memory_by_process_and_card, self.backend.name)
@@ -1417,6 +1430,8 @@ class RunnerPool:
         with self.state:
             if not all(self.may_share(plan.model.name, loaded) for loaded in self.runners):
                 return False
+        if self._missing_ram(plan):
+            return False
         estimate = self.estimate_mb(plan)
         if estimate == 0:
             ram = self.ram()
@@ -1894,6 +1909,7 @@ class RunnerPool:
             with self._swap_wait() as marked:
                 self._unload_models_it_cannot_share_with(plan.model.name, marked)
             self._make_room(self.estimate_mb(plan), plan)
+            self._make_room_in_ram(plan)
         chosen = self._with_guess_and_slots(plan)
         if not chosen.guess.draft:
             return self._load_with_fewer_slots(chosen, purpose)
@@ -2639,7 +2655,52 @@ class RunnerPool:
                 victim.stopping = True
                 del self.runners[victim.name]
                 self.evictions += 1
-            log.info("unloading %s to make room for %s", victim.name, for_name)
+            log.info("unloading %s to make room for %s: it needs ~%d MiB on the card", victim.name, for_name, aim_mb)
+            self._stop(victim)
+
+    def _others_loaded(self, plan: LaunchPlan) -> list[Runner]:
+        with self.state:
+            return [runner for runner in self.runners.values() if runner.alive and runner.name != plan.model.name]
+
+    def _part_in_ram_mb(self, plan: LaunchPlan) -> int:
+        if plan.cpu_only:
+            return self.full_estimate_mb(plan)
+        cards = chosen_cards.chosen_memories(plan.card_shares, self.cards()) if plan.card_shares else self.memories()
+        spilled_mb = max(0, self.estimate_mb(plan) - sum(card.free_mb for card in cards)) if cards else 0
+        return max(spilled_mb, experts_in_ram_mb(plan, int(plan.model.gguf.expert_bytes / gpu.MIB)) or 0)
+
+    def ram_needed_mb(self, plan: LaunchPlan) -> int:
+        return RUNTIME_RAM_MB + prompt_cache_mb(self.config, plan) + self._part_in_ram_mb(plan)
+
+    def _may_leave_for(self, plan: LaunchPlan, runner: Runner) -> bool:
+        is_larger_main_model = runner.name == self.main_model() and runner.plan.model.size > plan.model.size
+        return runner.in_flight == 0 and not self.queued(runner.name) and not is_larger_main_model
+
+    def _missing_ram(self, plan: LaunchPlan) -> str:
+        room_mb = self.ram_under_limit() if self._others_loaded(plan) else None
+        if room_mb is None:
+            return ""
+        needed_mb, usable = self.ram_needed_mb(plan), usable_mb(room_mb)
+        return "" if usable >= needed_mb else (f"it needs ~{needed_mb} MiB of the machine's memory and {usable} MiB is usable under "
+                                               "the engine's limit")
+
+    def _make_room_in_ram(self, plan: LaunchPlan) -> None:
+        for_name = plan.model.name
+        while missing := self._missing_ram(plan):
+            with self.state:
+                others = self._others_loaded(plan)
+                if not others:
+                    return
+                idle = [runner for runner in others if self._may_leave_for(plan, runner)]
+                if not idle:
+                    log.warning("%s loads beside %s all the same, because none of them may leave for it now, but %s", for_name,
+                                ", ".join(runner.name for runner in others), missing)
+                    return
+                victim = min(idle, key=lambda runner: runner.last_used)
+                victim.stopping = True
+                del self.runners[victim.name]
+                self.evictions += 1
+            log.info("unloading %s to make room for %s: %s", victim.name, for_name, missing)
             self._stop(victim)
 
     def _log_path(self, name: str) -> Path:

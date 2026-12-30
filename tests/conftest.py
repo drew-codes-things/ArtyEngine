@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import pytest
 
-from arty_engine import backend, extrapath, runner, server
+from arty_engine import backend, extrapath, gpu, runner, server
 
 ONLY_THE_OWNER_WRITES = 0o022
 
@@ -78,3 +78,8 @@ def an_nvidia_machine_unless_a_test_names_another(tmp_path_factory, monkeypatch)
         return resolve(config, chosen or machine)
     monkeypatch.setattr(runner, "resolve_backend", resolve_on_that_machine)
     monkeypatch.setattr(server, "resolve_backend", resolve_on_that_machine)
+
+
+@pytest.fixture(autouse=True)
+def no_memory_limit_of_the_machine_the_tests_run_on(monkeypatch):
+    monkeypatch.setattr(gpu, "room_before_the_kernel_kills_mb", lambda: None)
