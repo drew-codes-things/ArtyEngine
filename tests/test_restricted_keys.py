@@ -72,6 +72,7 @@ def with_a_runtime(engine, tmp_path, clock):
     pool.extras.install(RUNTIME, True)
     assert ask(engine, {"action": "measure", "id": RUNTIME}, MANAGER, "/api/extra-runtimes") == 200
     assert ask(engine, {}) == 200 and runs_on(pool) == RUNTIME
+    wait_until(lambda: not pool.runners[MODEL].in_flight)
     return engine
 
 
@@ -80,6 +81,7 @@ def with_a_pair(engine):
     engine.engine.pool.launcher = TypedLauncher(WINS)
     assert ask(engine, {"draft": DRAFT}, MANAGER, "/api/guess-test") == 200
     assert ask(engine, {}) == 200 and uses_the_pair(engine.engine.pool)
+    wait_until(lambda: not engine.engine.pool.runners[MODEL].in_flight)
     return engine
 
 
