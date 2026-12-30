@@ -111,7 +111,7 @@ def locate_binary(configured: str, role: str) -> str:
 def safe_member(name: str) -> PurePosixPath:
     member = PurePosixPath(name.replace("\\", "/"))
     if member.is_absolute() or ".." in member.parts or not member.parts or any(":" in part for part in member.parts):
-        raise RuntimeInstallError(f"the runtime zip holds an unsafe path {name!r}; nothing was installed")
+        raise RuntimeInstallError(f"the runtime archive holds an unsafe path {name!r}; nothing was installed")
     return member
 
 
