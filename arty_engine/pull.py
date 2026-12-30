@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from http import HTTPStatus
 from pathlib import Path
 
+from . import VERSION
 from .config import DEFAULT_LISTEN
 from .gguf import GgufError
 from .store import (LOCAL_HOST, MODEL_LAYER, PARAMS_LAYER, PROJECTOR_LAYER, SYSTEM_LAYER, TEMPLATE_LAYER, ModelName,
@@ -36,7 +37,7 @@ CHUNK_BYTES = 256 * 1024
 REQUEST_TIMEOUT_SECONDS = 60
 SPLIT_FILE = re.compile(r"-\d{5}-of-\d{5}\.gguf$")
 HELPER_NAME = re.compile(r"(?<![a-z])(draft|mtp|dflash|eagle3|projector|vocoder|vae|imatrix|lora|adapter|embd|embeddings?)(?![a-z])", re.I)
-USER_AGENT = "arty-engine/0.1"
+USER_AGENT = f"arty-engine/{VERSION}"
 MAX_LISTING_BYTES = 16 * 1024 * 1024
 PROJECTOR_PREFERENCE = ("f16", "bf16", "q8_0", "")
 HF_SOURCE = "Hugging Face"

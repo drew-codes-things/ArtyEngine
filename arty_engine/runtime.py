@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
+from . import VERSION
 from .config import load_config
 from .scrub import CORE_WORD
 
@@ -35,7 +36,7 @@ CHECKSUMS_ASSET = "SHA256SUMS"
 DEFAULT_RUNTIME_DIR = "/srv/ai/arty-engine/runtime"
 CHUNK_BYTES = 1024 * 1024
 REQUEST_TIMEOUT_SECONDS = 60
-USER_AGENT = "arty-engine-runtime/0.1"
+USER_AGENT = f"arty-engine-runtime/{VERSION}"
 EXECUTABLE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 CLOSED_FOLDER_MODE = 0o755
 PARTIAL_SUFFIX = ".partial"

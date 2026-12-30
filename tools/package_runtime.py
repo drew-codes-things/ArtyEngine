@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from arty_engine import VERSION
 from arty_engine.runtime import SERVER_BINARY, WINDOWS_SUFFIX, WORKER_BINARY, ReleaseInfo, RuntimeInstallError, asset_name
 
 REPOSITORY = Path(__file__).resolve().parents[1]
@@ -57,7 +58,7 @@ def sha256_of(path: Path) -> str:
 
 
 def fetch(url: str, target: Path) -> None:
-    request = urllib.request.Request(url, headers={"User-Agent": "arty-engine-packager/0.1"})
+    request = urllib.request.Request(url, headers={"User-Agent": f"arty-engine-packager/{VERSION}"})
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response, open(target, "wb") as output:
             shutil.copyfileobj(response, output, CHUNK_BYTES)

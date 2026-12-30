@@ -5,6 +5,7 @@ import urllib.request
 
 import pytest
 
+from arty_engine import VERSION
 from arty_engine.compat import ErrorLineHolder, StreamEndWatcher, ends_the_stream, event_line_scrubbed
 from arty_engine.runner import FOREVER
 from engine_harness import RunningEngine, error_of, http_json
@@ -314,9 +315,9 @@ def test_props_leave_out_the_build_and_the_model_s_path(running):
 
 def test_the_fingerprint_is_the_engine_s_version(running):
     answer = http_json(f"{running.url}/v1/chat/completions", {"model": "qwen3:14b", "messages": [{"role": "user", "content": "hi"}]})
-    assert answer["system_fingerprint"] == "arty-engine/1.0.0"
+    assert answer["system_fingerprint"] == f"arty-engine/{VERSION}"
     events = read_events(f"{running.url}/v1/chat/completions", {"model": "qwen3:14b", "stream": True, "messages": []})
-    assert json.loads(events[0])["system_fingerprint"] == "arty-engine/1.0.0"
+    assert json.loads(events[0])["system_fingerprint"] == f"arty-engine/{VERSION}"
 
 
 def test_status_names_the_runtime_release_not_its_path(running):
