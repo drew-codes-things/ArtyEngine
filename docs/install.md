@@ -153,7 +153,17 @@ python3 -m arty_engine --config /srv/ai/arty-engine/engine.json --verbose
 `ARTY_ENGINE_CONFIG`, and without either it uses the built-in defaults in [Configuration](configuration.md).
 
 The unit runs the engine as root, and its `MemoryMax=5G` also covers the runtime processes the engine starts,
-because they run in the unit's control group.
+because they run in the unit's control group. The engine unloads idle models to stay under it
+([how](configuration.md#memory-outside-the-card)). When the limit is passed all the same, the kernel kills one process, and
+`OOMPolicy=continue` keeps the service running: without that line systemd stops the whole engine. A unit you copied
+earlier does not have the line, so copy it again or add it with `sudo systemctl edit arty-engine`:
+
+```ini
+[Service]
+OOMPolicy=continue
+```
+
+Then restart the service.
 
 Before putting the engine on any address other than loopback, read [Security](security.md).
 

@@ -15,6 +15,8 @@ from engine_harness import RunningEngine
 MODEL = "qwen3:14b"
 WAYS = ("/api/chat", "/v1/chat/completions", "/completion")
 ONCE, ALWAYS = 1, 99
+REPO = Path(__file__).resolve().parents[1]
+STARTS_OF_A_RUNTIME = ("deploy/arty-engine.service", "deploy/arty-engine-worker.service", "tools/container/engine-restart.sh")
 
 
 @pytest.fixture
@@ -91,3 +93,8 @@ def test_a_runtime_killed_every_time_is_tried_twice_and_then_the_error_is_told(e
     assert status == 500 and "the model runner stopped answering" in said
     assert ended_with(engine) == [-signal.SIGKILL, -signal.SIGKILL]
     assert "died too" in caplog.text
+
+
+@pytest.mark.parametrize("start", STARTS_OF_A_RUNTIME)
+def test_a_service_with_a_runtime_goes_on_when_the_kernel_kills_one_process(start):
+    assert "OOMPolicy=continue" in (REPO / start).read_text()
