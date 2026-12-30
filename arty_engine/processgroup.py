@@ -4,6 +4,8 @@ import os
 import signal
 import subprocess
 import threading
+import time
+from pathlib import Path
 
 log = logging.getLogger("arty-engine.runner")
 
@@ -11,6 +13,11 @@ CLOSE_ENDS_ALL = 0x2000
 EXTENDED_LIMITS = 9
 GUARD = ("/bin/sh", "-c", 'read -r group && ! read -r ended && kill -KILL "-$group"')
 HAS_ENDED = b"ended\n"
+GROUP_END_LIMIT_SECONDS = 2
+GROUP_END_POLL_SECONDS = 0.01
+PROCESSES = Path("/proc")
+STATE, GROUP, THREADS = 0, 2, 17
+ENDED_STATES = ("Z", "X")
 
 
 class BasicLimits(ctypes.Structure):
@@ -48,10 +55,29 @@ def start_guard() -> subprocess.Popen:
                             cwd="/", start_new_session=True)
 
 
+def runs_in(group: int, stat: Path) -> bool:
+    try:
+        fields = stat.read_text(errors="replace").rpartition(")")[2].split()
+    except OSError:
+        return False
+    return int(fields[GROUP]) == group and (fields[STATE] not in ENDED_STATES or int(fields[THREADS]) > 1)
+
+
+def still_runs(group: int) -> bool:
+    try:
+        os.killpg(group, 0)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return not PROCESSES.is_dir() or any(runs_in(group, stat) for stat in PROCESSES.glob("[0-9]*/stat"))
+
+
 class ProcessGroup(subprocess.Popen):
     def __init__(self, arguments, **options):
         self.ending = threading.Lock()
         self.has_ended = False
+        self.ended_at = 0.0
+        self.waiting = threading.Lock()
+        self.has_been_waited_for = False
         self.job = None
         self.guard = None if os.name == "nt" else start_guard()
         try:
@@ -100,6 +126,19 @@ class ProcessGroup(subprocess.Popen):
                 kernel.TerminateJobObject(self.job, 1)
                 kernel.CloseHandle(self.job)
             self.has_ended = True
+            self.ended_at = time.monotonic()
+
+    def _wait_for_the_rest(self) -> None:
+        with self.waiting:
+            if self.has_been_waited_for or self.job is not None:
+                return
+            while still_runs(self.pid):
+                if time.monotonic() - self.ended_at >= GROUP_END_LIMIT_SECONDS:
+                    log.warning("process group %d still runs %g s after it was ended, so its memory may still be in use", self.pid,
+                                GROUP_END_LIMIT_SECONDS)
+                    break
+                time.sleep(GROUP_END_POLL_SECONDS)
+            self.has_been_waited_for = True
 
     def poll(self):
         code = super().poll()
@@ -110,6 +149,7 @@ class ProcessGroup(subprocess.Popen):
     def wait(self, timeout=None):
         code = super().wait(timeout)
         self._end_the_rest()
+        self._wait_for_the_rest()
         return code
 
     def terminate(self) -> None:

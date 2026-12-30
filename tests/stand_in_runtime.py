@@ -4,7 +4,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+from contextlib import suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 RECORD, FAULT = "STAND_IN_RECORD", "STAND_IN_FAULT"
@@ -68,6 +70,21 @@ def is_gone(port: int) -> bool:
     while is_listening(port) and time.monotonic() < ends:
         time.sleep(0.1)
     return not is_listening(port)
+
+
+def kills_take_half_a_second(monkeypatch) -> None:
+    killpg = os.killpg
+
+    def kill_what_is_left(group: int) -> None:
+        with suppress(ProcessLookupError):
+            killpg(group, signal.SIGKILL)
+
+    def kill_late(group: int, number: int) -> None:
+        if number == signal.SIGKILL:
+            threading.Timer(0.5, kill_what_is_left, (group,)).start()
+        else:
+            killpg(group, number)
+    monkeypatch.setattr(os, "killpg", kill_late)
 
 
 def handler_for(start: dict, fault: str):
