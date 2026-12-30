@@ -78,6 +78,9 @@ def measure(base_url: str, body: dict) -> int:
     if answer["interrupted"]:
         print(f"{answer['model']}: stopped, nothing was recorded: {answer['interrupted']}")
         return 1
+    if not answer["recorded"]:
+        print(f"{answer['model']}: {answer['why']}")
+        return 1
     print(f"{answer['model']} runs on {answer['runtime'] if answer['helps'] else 'the normal runtime'} from its next load; "
           f"{answer['runtime']} was {answer['why']}")
     return 0

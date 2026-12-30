@@ -161,7 +161,7 @@ def own_memory_mb(pid: int) -> int | None:
         return None
 
 
-def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int, times_thinking: bool, send=post) -> dict:
+def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int, times_thinking: bool, send=post, check=None) -> dict:
     thinks = "thinking" in plan.model.capabilities
     with pool._test_runner(plan, estimate) as runner:
         ask_together(pool, runner, [chat(prompt_for(THROWN_AWAY_KIND, ALL_RUNS + run), thinks)], send)
@@ -175,7 +175,7 @@ def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int, times_t
                     "accepted": {kind: found.get("draft_n_accepted", 0) for kind, found in timings.items()},
                     "written": {kind: found.get("predicted_n") for kind, found in timings.items()},
                     "texts": {kind: said(reply) for kind, reply in replies.items()}}
-        checks = run_checks(pool, runner, slots, send) if run == 0 else {}
+        checks = (check or run_checks)(pool, runner, slots, send) if run == 0 else {}
         return {**measured, "checks": checks, "card_mb": runner.vram_mb() or None, "ram_mb": own_memory_mb(runner.process.pid)}
 
 
@@ -238,7 +238,7 @@ def is_better_at_rest_while_thinking(rounds: list) -> bool:
     return rest_works and gain_of(rounds, THINKING_AT_REST) >= -ACCEPTABLE_LOSS
 
 
-def judged(rounds: list, must_beat_spread: bool = False) -> dict:
+def judged(rounds: list, must_beat_spread: bool = False, must_be_same: bool = True) -> dict:
     kinds = {}
     rests = is_better_at_rest_while_thinking(rounds)
     shown = [kind for kind in rounds[0][0]["texts"] if rests or kind != THINKING_AT_REST]
@@ -253,7 +253,7 @@ def judged(rounds: list, must_beat_spread: bool = False) -> dict:
                     for start in range(0, len(rounds), RUNS_PER_MEASUREMENT)]
     gains_every_time = any(all(gains[kind] >= WORTHWHILE_GAIN for gains in measurements)
                            and kinds[kind]["gain"] > kinds[kind].get("spread", 0) for kind in served)
-    differing = difference(rounds, shown)
+    differing = difference(rounds, shown) if must_be_same else []
     helps = not differing and gains_every_time and min(kinds[kind]["gain"] for kind in served) >= -ACCEPTABLE_LOSS
     listed = ", ".join(f"{kind} {found['gain']:+.0%}" for kind, found in kinds.items())
     if differing:
@@ -266,7 +266,7 @@ def judged(rounds: list, must_beat_spread: bool = False) -> dict:
                f"{', and a gain above the spread of the runs' if must_beat_spread else ''}")
     plain, guessed = rounds[0]
     return {"kinds": kinds, "fewest_tokens": {kind: fewest_tokens(rounds, kind) for kind in shown}, "measurements": measurements,
-            "same_text": not differing, "differs": differing, "helps": helps, "why": why, RESTS_WHILE_THINKING: rests,
+            **({"same_text": not differing, "differs": differing} if must_be_same else {}), "helps": helps, "why": why, RESTS_WHILE_THINKING: rests,
             "extra_card_mb": difference_in_memory(plain["card_mb"], guessed["card_mb"]),
             "extra_ram_mb": difference_in_memory(plain["ram_mb"], guessed["ram_mb"])}
 

@@ -676,11 +676,11 @@ they nor the downloads were ever tried with the real programs.
   before one it can't. When there is none, the list says that the normal runtime stays the best choice.
 - **Faster, or not used.** A runtime only gets a model after a comparison on this machine. `extras measure` loads the
   model six times on the normal runtime, as it would load there with its tuning and its guessing, and six times on the
-  extra one, by turns, with the same context, and asks the same questions as [`guess-test`](#measuring). It times whole
-  answers by its own clock. The rules are the same too: 10% faster in one kind of text in both measurements,
-  by more than the spread of the runs, no loss over 3% in another, and the same answers at temperature 0, also for
-  structured answers, a grammar, tool calls and thinking. A tie goes to the normal runtime. A model that the normal
-  runtime twice fails to start stays on the extra one when that one answers. It unloads idle models, is refused while a model answers, and a request stops it with
+  extra one, by turns, with the same context, and times the same three kinds of text as [`guess-test`](#measuring) by its own
+  clock. The extra one must first answer as well as the normal one ([the 40 questions](#the-40-questions)). Then it must be
+  10% faster in one kind of text in both measurements, by more than the spread of the runs, with no loss over 3% in another. The two
+  need not write the same words, so speeds count the text written, not the tokens a runtime says it wrote. A tie goes to the normal runtime. A model that the normal
+  runtime twice fails to start stays on the extra one when that one answers well enough. It unloads idle models, is refused while a model answers, and a request stops it with
   nothing recorded. `extras use` only notes the pick: the model stays on the normal runtime until it is measured.
 - **What a comparison counts for.** The model and its file, the card, the driver, both runtimes, the settings, the engine
   version and the context. When one changes, the model goes back to the normal runtime until it is measured again. A request with another
@@ -719,6 +719,63 @@ three are filled in. An entry can be started once it has a `launch` with the `bi
 and its `arguments`, and if it needs them a `script` and the `settings` the engine writes as JSON. `{model}`, `{name}`,
 `{port}`, `{context}`, `{context_k}` (such as `32k`, rounded up) and `{key}` are filled in in both, `{key_file}`,
 `{settings_file}` and `{script}` in the arguments. `reads` names the model files it can read.
+
+### The 40 questions
+
+`extras measure` asks both runtimes these questions once, at temperature 0, and code checks the answers. The rule:
+
+- the normal runtime must get at least 30 of them right. Otherwise nothing is decided or recorded, because the model knows too
+  little to compare the two;
+- the extra one may miss at most 2 of those the normal one got right;
+- no answer of the extra one may be empty, hold broken characters or repeat itself, and its JSON and its tool call must be
+  valid. This also holds for the texts that are timed. Only when the normal runtime makes no tool call either may it be missing;
+- when the normal runtime can't start the model, the extra one must get at least 30 right itself.
+
+`why` in the answer says how many were right on each side; `questions` has the numbers and what the extra one `lost`. A pair of a
+model and a [small one that guesses](#a-small-model-that-guesses-for-a-big-one) is held to the stricter rule: the same answers.
+
+| | Question | Right |
+|---|---|---|
+| 1 | What is 7 + 5? Answer with the number only. | 12 or twelve |
+| 2 | What is 48 + 36? Answer with the number only. | 84 |
+| 3 | What is 90 - 27? Answer with the number only. | 63 |
+| 4 | What is 6 times 7? Answer with the number only. | 42 |
+| 5 | What is 12 times 9? Answer with the number only. | 108 |
+| 6 | What is 56 divided by 8? Answer with the number only. | 7 or seven |
+| 7 | What is 15 + 15 + 15? Answer with the number only. | 45 |
+| 8 | What is half of 64? Answer with the number only. | 32 |
+| 9 | What is 100 - 1? Answer with the number only. | 99 |
+| 10 | What is 9 times 9? Answer with the number only. | 81 |
+| 11 | What is the capital of France? Answer with one word only. | Paris |
+| 12 | What is the capital of Japan? Answer with one word only. | Tokyo |
+| 13 | How many days are in a week? Answer with the number only. | 7 or seven |
+| 14 | How many legs does a spider have? Answer with the number only. | 8 or eight |
+| 15 | Which planet is called the Red Planet? Answer with one word only. | Mars |
+| 16 | At how many degrees Celsius does water boil at sea level? Answer with the number only. | 100 |
+| 17 | Which month comes after March? Answer with one word only. | April |
+| 18 | What is the opposite of hot? Answer with one word only. | cold |
+| 19 | How many sides does a triangle have? Answer with the number only. | 3 or three |
+| 20 | What is a young dog called? Answer with one word only. | puppy or pup |
+| 21 | Which day comes after Monday? Answer with one word only. | Tuesday |
+| 22 | What is frozen water called? Answer with one word only. | ice |
+| 23 | Which color do you get when you mix blue and yellow paint? Answer with one word only. | green |
+| 24 | In which country are the pyramids of Giza? Answer with one word only. | Egypt |
+| 25 | Spell the word "recieve" correctly. Answer with one word only. | receive |
+| 26 | Spell the word "freind" correctly. Answer with one word only. | friend |
+| 27 | Spell the word "becuase" correctly. Answer with one word only. | because |
+| 28 | What is the plural of the word "child"? Answer with one word only. | children |
+| 29 | Write the word "cat" backwards. Answer with one word only. | tac |
+| 30 | Which letter comes after B in the alphabet? Answer with the letter only. | C |
+| 31 | Wie heißt die Hauptstadt von Deutschland? Antworte nur mit einem Wort. | Berlin |
+| 32 | Wie viele Tage hat eine Woche? Antworte nur mit der Zahl. | 7 or sieben |
+| 33 | Was ist das Gegenteil von "groß"? Antworte nur mit einem Wort. | klein |
+| 34 | Welche Farbe hat Schnee? Antworte nur mit einem Wort. | weiß or weiss |
+| 35 | Quelle est la capitale de l'Italie ? Réponds avec un seul mot. | Rome |
+| 36 | Quel est le contraire du mot "jour" ? Réponds avec un seul mot. | nuit |
+| 37 | Combien font 8 + 3 ? Réponds avec le nombre seulement. | 11 or onze |
+| 38 | Quel jour vient après lundi ? Réponds avec un seul mot. | mardi |
+| 39 | Someone stays in Oslo for 3 days. Answer only with JSON that has the keys "city" and "days". | `{"city": "Oslo", "days": 3}` |
+| 40 | What is the weather in Paris right now? Use the tool. | a call of `get_weather` with the city Paris |
 
 ## Choosing a card for each model
 

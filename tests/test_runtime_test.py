@@ -11,6 +11,7 @@ from arty_engine.config import Config
 from arty_engine.extrainstall import folder_of
 from arty_engine.extras import CHOICES_FILE, ExtraError
 from arty_engine.gpu import GpuMemory
+from arty_engine.knownanswers import CITY, DAYS, FEWEST_RIGHT, JSON_OBJECT, MOST_LOST, QUESTIONS, TEXT, TOOL_CALL, WEATHER, WEATHER_CITY
 from arty_engine.remote import RemoteModel
 from arty_engine.runner import FOREVER, LoadError, LoadTestRefused, RunnerPool
 from arty_engine.store import ModelStore
@@ -29,6 +30,24 @@ pytestmark = [pytest.mark.usefixtures("fake_runtimes_that_stop_at_once"), pytest
 RUNTIME = "extra-1"
 NORMAL, EXTRA = "normal", "extra"
 WORDS = 50
+BY_PROMPT = {question.prompt: question for question in QUESTIONS}
+SUMS = [question.prompt for question in QUESTIONS if question.kind == TEXT]
+JSON_PROMPT, TOOL_PROMPT = (next(question.prompt for question in QUESTIONS if question.kind == kind) for kind in (JSON_OBJECT, TOOL_CALL))
+
+
+def called(arguments: str, name: str = WEATHER) -> dict:
+    return {"content": None, "tool_calls": [{"type": "function", "function": {"name": name, "arguments": arguments}}]}
+
+
+def right_answer(prompt: str) -> dict:
+    question = BY_PROMPT[prompt]
+    if question.kind == TOOL_CALL:
+        return called(json.dumps({"city": WEATHER_CITY}))
+    return {"content": json.dumps({"city": CITY, "days": DAYS}) if question.kind == JSON_OBJECT else question.answers[0]}
+
+
+def instead(kind: str, prompts, message: dict) -> dict:
+    return {(kind, prompt): message for prompt in prompts}
 
 
 class Clock:
@@ -45,8 +64,9 @@ class Clock:
 
 
 class TwoRuntimes:
-    def __init__(self, clock, extra=2.0, normal=1.0, text=lambda kind, prompt: "same answer", failing=(), written=None):
+    def __init__(self, clock, extra=2.0, normal=1.0, text=lambda kind, prompt: "same answer", failing=(), written=None, answers=None):
         self.clock, self.seconds, self.text, self.failing = clock, {NORMAL: 1 / normal, EXTRA: 1 / extra}, text, failing
+        self.answers = answers or {}
         self.written = written or {NORMAL: WORDS, EXTRA: WORDS}
         self.launched, self.kinds, self.before_an_answer = [], [], lambda kind: None
 
@@ -63,7 +83,8 @@ class TwoRuntimes:
         self.before_an_answer(kind)
         seconds = self.seconds[kind]
         self.clock.pass_by(seconds() if callable(seconds) else seconds)
-        message = {"role": "assistant", "content": self.text(kind, body["messages"][0]["content"])}
+        prompt = body["messages"][0]["content"]
+        message = self.answers.get((kind, prompt)) or (right_answer(prompt) if prompt in BY_PROMPT else {"content": self.text(kind, prompt)})
         return {"json": {"choices": [{"finish_reason": "stop", "message": message}], "usage": {"completion_tokens": self.written[kind]}}}
 
 
@@ -138,11 +159,26 @@ def test_both_runtimes_get_the_same_context_and_questions(tmp_path, clock):
 
 @pytest.mark.parametrize("changes, why", [
     ({"extra": 1.0}, "it needs +10%"), ({"extra": 1.05}, "it needs +10%"),
-    ({"text": lambda kind, prompt: kind}, "the answers at temperature 0 were not the same"),
+    ({"text": lambda kind, prompt: "same" if kind == EXTRA else "same answer, with more text"}, "it needs +10%"),
+    ({"text": lambda kind, prompt: "" if kind == EXTRA else "same answer"}, "it gave an empty answer to a timed question"),
+    ({"text": lambda kind, prompt: "\x00\ufffd\ufffd!" if kind == EXTRA else "same answer"}, "it gave broken characters to a timed question"),
+    ({"text": lambda kind, prompt: "and on " * 20 if kind == EXTRA else "same answer"}, "it gave text that repeats itself to a timed"),
+    ({"answers": instead(EXTRA, SUMS[:MOST_LOST + 1], {"content": "no idea"})}, "it missed 3 answers the normal runtime got right"),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": ""})}, "it gave an empty answer to: What is 7 + 5?"),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": "12 \ufffd\ufffd"})}, "it gave broken characters to: What is 7 + 5?"),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": "12 " * 30})}, "it gave text that repeats itself to: What is 7 + 5?"),
+    ({"answers": instead(EXTRA, SUMS[:1], {"content": ["12"]})}, "it gave no answer to: What is 7 + 5?"),
+    ({"answers": instead(EXTRA, [JSON_PROMPT], {"content": "Oslo, 3 days"})}, "it gave no valid JSON"),
+    ({"answers": instead(EXTRA, [JSON_PROMPT], {"content": "[" * 100_000})}, "it gave text that repeats itself"),
+    ({"answers": instead(EXTRA, [TOOL_PROMPT], {"content": "It is sunny."})}, "it gave no tool call"),
+    ({"answers": instead(EXTRA, [TOOL_PROMPT], called("{city: Paris"))}, "it gave a tool call that is not valid"),
+    ({"answers": instead(EXTRA, [TOOL_PROMPT], called('{"city": "Paris"}', "another_tool"))}, "it gave a tool call that is not valid"),
     ({"failing": (EXTRA,)}, "the runtime failed with it"),
     ({"written": {NORMAL: WORDS, EXTRA: 5 * WORDS}, "extra": 1.0}, "it needs +10%"),
     ({"written": {NORMAL: WORDS, EXTRA: 0}}, "the runtime failed with it"),
-], ids=["a tie", "hardly faster", "other answers", "does not start", "counts more words", "counts no words"])
+], ids=["a tie", "hardly faster", "shorter answers", "empty texts", "broken texts", "looping texts", "three wrong answers", "an empty answer",
+        "a broken answer", "a looping answer", "an unreadable answer", "no JSON", "nested JSON", "no tool call", "a broken tool call",
+        "a call of another tool", "does not start", "counts more words", "counts no words"])
 def test_a_runtime_that_does_not_win_goes_back_to_the_normal_one(tmp_path, clock, changes, why):
     pool = pool_with(tmp_path, TwoRuntimes(clock, **changes))
     result = compare(pool)
@@ -163,7 +199,67 @@ def test_a_model_only_the_other_runtime_can_run_stays_there(tmp_path, clock):
     pool = pool_with(tmp_path, launcher)
     result = compare(pool)
     assert result["helps"] and "the normal runtime cannot run this model" in result["why"] and launcher.kinds == [NORMAL, NORMAL, EXTRA]
-    assert load(pool) == RUNTIME
+    assert "40 of 40 on the extra one" in result["why"] and load(pool) == RUNTIME
+
+
+@pytest.mark.parametrize("changes, why", [
+    ({"text": lambda kind, prompt: ""}, "it gave an empty answer to a timed question"),
+    ({"text": lambda kind, prompt: "\ufffd\x01\ufffd."}, "it gave broken characters to a timed question"),
+    ({"answers": instead(EXTRA, BY_PROMPT, {"content": ""})}, "it gave an empty answer to: "),
+    ({"answers": instead(EXTRA, BY_PROMPT, {"content": "\ufffd\ufffd\ufffd"})}, "it gave broken characters to: "),
+    ({"answers": instead(EXTRA, SUMS[:len(QUESTIONS) - FEWEST_RIGHT + 1], {"content": "no idea"})}, "it must get 30 right"),
+])
+def test_a_model_only_the_other_runtime_starts_is_not_given_to_it_when_it_answers_badly(tmp_path, clock, changes, why):
+    pool = pool_with(tmp_path, TwoRuntimes(clock, failing=(NORMAL,), **changes))
+    result = compare(pool)
+    assert not result["helps"] and why in result["why"] and "of 40 on the extra one" in result["why"]
+    assert load_fails(pool) and MODEL in went_back(pool)
+
+
+def load_fails(pool) -> bool:
+    with pytest.raises(LoadError):
+        load(pool)
+    return True
+
+
+@pytest.mark.parametrize("missed, is_used", [(MOST_LOST, True), (MOST_LOST + 1, False)])
+def test_the_other_runtime_may_miss_two_answers(tmp_path, clock, missed, is_used):
+    pool = pool_with(tmp_path, TwoRuntimes(clock, answers=instead(EXTRA, SUMS[:missed], {"content": "no idea"})))
+    result = compare(pool)
+    assert result["helps"] is is_used and result["questions"] == {"asked": 40, "right_on_normal": 40, "right_on_extra": 40 - missed,
+                                                                  "lost": SUMS[:missed]}
+    assert f"right answers: 40 of 40 on the normal runtime and {40 - missed} of 40 on the extra one" in result["why"]
+
+
+def test_an_answer_the_normal_runtime_got_wrong_too_is_not_a_miss(tmp_path, clock):
+    wrong = {"content": "no idea"}
+    answers = {**instead(NORMAL, SUMS[:10], wrong), **instead(EXTRA, SUMS[:12], wrong)}
+    result = compare(pool_with(tmp_path, TwoRuntimes(clock, answers=answers)))
+    assert result["helps"] and result["questions"]["right_on_normal"] == FEWEST_RIGHT and result["questions"]["lost"] == SUMS[10:12]
+
+
+@pytest.mark.parametrize("was_measured", [False, True])
+def test_nothing_is_decided_when_the_normal_runtime_knows_too_little(tmp_path, clock, was_measured):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher)
+    if was_measured:
+        compare(pool)
+    before = pool.extras.choices
+    launcher.answers = instead(NORMAL, SUMS[:11], {"content": "no idea"})
+    result = compare(pool)
+    assert not result["recorded"] and not result["helps"] and "nothing decided" in result["why"] and "29 of 40 on the normal" in result["why"]
+    assert pool.extras.choices == before and load(pool) == (RUNTIME if was_measured else "default")
+
+
+def test_a_model_without_tools_may_go_without_a_tool_call_on_both(tmp_path, clock):
+    says = {"content": "It is sunny."}
+    result = compare(pool_with(tmp_path, TwoRuntimes(clock, answers={(NORMAL, TOOL_PROMPT): says, (EXTRA, TOOL_PROMPT): says})))
+    assert result["helps"] and result["questions"]["right_on_extra"] == 39
+
+
+def test_other_words_at_temperature_0_do_not_count_against_a_runtime(tmp_path, clock):
+    result = compare(pool_with(tmp_path, TwoRuntimes(clock, text=lambda kind, prompt: f"another answer of {kind}")))
+    assert result["helps"] and "same_text" not in result and "differs" not in result
 
 
 def test_a_model_no_runtime_can_run_is_not_given_to_the_other_one(tmp_path, clock):
@@ -309,6 +405,14 @@ def test_the_comparison_is_asked_for_through_the_api(engine):
     engine.engine.remotes.model = lambda name: RemoteModel(name=name, remote="far", upstream="small", capabilities=[])
     assert error_of(lambda: change(engine, action="measure", id=RUNTIME, model="remote/far/small"))[0] == 400
     assert error_of(lambda: change(engine, action="measure", id="extra-9", model=MODEL))[0] == 404
+
+
+def test_the_command_says_when_nothing_was_decided(engine, tmp_path, capsys):
+    engine.engine.pool.launcher.answers = instead(NORMAL, SUMS[:11], {"content": "no idea"})
+    change(engine, action="install", id=RUNTIME, agreed=True)
+    assert extrascommand.main(["--config", config_file(tmp_path), "--engine", engine.url, "measure", RUNTIME, MODEL]) == 1
+    shown = capsys.readouterr().out
+    assert f"{MODEL}: nothing decided" in shown and "29 of 40 on the normal runtime" in shown and "from its next load" not in shown
 
 
 def test_only_this_machine_may_start_a_comparison(engine, monkeypatch):
