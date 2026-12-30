@@ -131,7 +131,7 @@ def change_the_card(pool, monkeypatch):
 
 
 @pytest.mark.parametrize("change, named", [
-    (replace_the_draft, "draft model"), (touch_the_draft, "draft model file"), (remove_the_draft, "no longer installed"),
+    (replace_the_draft, "the draft model and the "), (touch_the_draft, "the draft model file changed"), (remove_the_draft, "no longer installed"),
     (touch_the_model, "model file"), (change_the_card, "card"),
     (lambda pool, monkeypatch: with_a_driver(pool, "600.1"), "driver"),
     (lambda pool, monkeypatch: monkeypatch.setattr(guessahead, "VERSION", "99"), "engine version"),

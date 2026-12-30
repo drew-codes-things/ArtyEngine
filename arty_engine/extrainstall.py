@@ -114,7 +114,6 @@ def install(entry: ExtraRuntime, package: Package | None, folder: Path, opener=o
     try:
         found = download(package.url, archive, lambda url: SizedResponse(opener(url), package.size_bytes))
         if found != package.sha256:
-            archive.unlink(missing_ok=True)
             raise RuntimeInstallError(f"{package.url} has SHA-256 {found}, expected {package.sha256}; the download was deleted and "
                                       "nothing was installed")
         shutil.rmtree(staging, ignore_errors=True)

@@ -259,6 +259,14 @@ def test_a_request_stops_the_comparison_and_nothing_is_kept(tmp_path, clock):
     assert "a request needed the engine" in result["interrupted"] and pool.extras.choices == {} and pool.holds(MODEL)
 
 
+def test_a_model_spread_over_rpc_workers_is_not_measured(tmp_path, clock):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher, rpc_workers=["127.0.0.1:9"], model_settings={MODEL: {"rpc": "always"}})
+    with pytest.raises(LoadTestRefused, match="rpc workers"):
+        compare(pool)
+    assert launcher.kinds == [] and pool.extras.choices == {}
+
+
 def test_nothing_is_compared_while_a_model_answers(tmp_path, clock):
     launcher = TwoRuntimes(clock)
     pool = pool_with(tmp_path, launcher)
