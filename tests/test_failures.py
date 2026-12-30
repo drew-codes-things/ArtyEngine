@@ -180,7 +180,15 @@ def test_every_wording_of_a_prompt_that_is_too_long_gets_the_same_answer(running
     assert is_the_steady_answer(*fails_with(running, way, stream, {"error": detail}))
 
 
-@pytest.mark.parametrize("status", [200])
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("detail", TOO_LONG_WORDINGS)
+def test_an_error_status_with_any_of_those_wordings_gets_that_answer_too(running, way, detail):
+    running.launcher.replies[WAYS[way][1]] = {"status": 500, "json": {"error": detail}}
+    status, said = answer_to(running, way, False)
+    assert status == 400 and is_the_steady_answer(status, said)
+
+
+@pytest.mark.parametrize("status", [200, 400, 413, 500])
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("way", ["/api/chat", "/api/generate", "/v1/chat/completions"])
 def test_a_remote_server_that_finds_the_prompt_too_long_gets_that_answer_too(running, monkeypatch, way, stream, status):
@@ -192,6 +200,69 @@ def test_a_remote_server_that_finds_the_prompt_too_long_gets_that_answer_too(run
 def test_the_openai_type_of_a_prompt_that_is_too_long_is_steady(running):
     status, said = fails_with(running, "/v1/chat/completions", False, {"error": TOO_LONG_WORDINGS[0]})
     assert json.loads(said)["error"]["type"] == KIND and json.loads(said)["error"]["code"] == status == 400
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_the_token_counts_a_client_reads_are_kept(running, way):
+    detail = {"message": "request (30120 tokens) exceeds the available context size (24576 tokens), try increasing it", "code": 400}
+    running.launcher.replies[WAYS[way][1]] = {"status": 400, "json": {"error": detail}}
+    assert READS_THE_COUNTS.search(answer_to(running, way, False)[1]).groups() == ("30120", "24576")
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("status", [400, 500])
+def test_an_error_status_is_told_in_plain_words_and_logged_whole(running, caplog, way, stream, status):
+    running.launcher.replies[WAYS[way][1]] = {"status": status, "json": {"error": {"message": WHOLE, "type": "server_error"}}}
+    code, said = answer_to(running, way, stream)
+    assert code == status and f"{MODEL_FAILED} (server_error)" in said and not any(private in said for private in PRIVATE)
+    assert "open /srv/x at http://192.0.2.7:8080" in caplog.text and KEY not in caplog.text
+
+
+@pytest.mark.parametrize("path", ["/v1/embeddings", "/tokenize", "/infill", "/v1/messages/count_tokens", "/apply-template"])
+def test_the_other_routes_tell_an_error_status_in_plain_words_too(running, caplog, path):
+    model = "nomic-embed-text" if path == "/v1/embeddings" else MODEL
+    running.launcher.replies[path] = {"status": 500, "json": {"error": {"message": WHOLE}}}
+    status, said = posted(f"{running.url}{path}", {"model": model, "messages": HI, "input": "hi", "content": "hi"})
+    assert status == 500 and MODEL_FAILED in said and not any(private in said for private in PRIVATE)
+    assert "open /srv/x" in caplog.text and KEY not in caplog.text
+
+
+@pytest.mark.parametrize("payload, cause", [
+    ({"detail": WHOLE}, "open /srv/x"), ({"message": WHOLE}, "open /srv/x"), ([WHOLE], "open /srv/x"),
+    (f"<p>{WHOLE}</p>".encode(), "open /srv/x"), (b'{"error": {"message": "open /srv/x', "open /srv/x"),
+])
+def test_an_error_status_in_another_shape_leaks_nothing_and_is_logged(running, caplog, payload, cause):
+    running.launcher.replies[CHAT] = {"status": 500, "json": payload}
+    status, said = answer_to(running, "/api/chat", False)
+    assert status == 500 and not any(private in said for private in PRIVATE)
+    assert cause in caplog.text and KEY not in caplog.text
+
+
+@pytest.mark.parametrize("words, kept", [
+    ("Failed to initialize samplers: failed to parse grammar", "failed to parse grammar"),
+    ("error parsing tool call: /srv/x", "error parsing tool call"),
+    ("model '/srv/x' not found", "not found"),
+    ("/srv/x does not support tools", "does not support tools"),
+    ("/srv/x does not support images", "does not support images"),
+    ("image input is not supported - hint: /srv/x", "image input is not supported"),
+    ("every loaded model is busy at /srv/x", "every loaded model is busy"),
+    ("/srv/x is still answering another request", "is still answering another request"),
+])
+@pytest.mark.parametrize("status", [200, 400])
+@pytest.mark.parametrize("way", ["/api/chat", "/v1/chat/completions", "/v1/responses"])
+def test_the_wordings_a_client_goes_by_are_kept_without_what_stands_around_them(running, way, status, words, kept):
+    running.launcher.replies[WAYS[way][1]] = {"status": status, "json": {"error": {"message": words}}}
+    said = answer_to(running, way, False)[1]
+    assert kept in said and "/srv/x" not in said
+
+
+@pytest.mark.parametrize("status", [401, 403, 404, 429, 500, 503])
+def test_an_error_status_of_a_remote_server_is_told_plainly_and_logged(running, caplog, monkeypatch, status):
+    monkeypatch.setitem(running.upstream.failing, FAILED_IN_THE_ANSWER, (status, {"error": {"message": f"{WHOLE} {GOOD_KEY}"}}))
+    said = answer_to(running, "/api/chat", False, REMOTE_MODEL)[1]
+    assert f"HTTP {status}" in said and not any(private in said for private in PRIVATE)
+    assert "open /srv/x" in caplog.text and GOOD_KEY not in said + caplog.text
 
 
 SECRET_CHAT = "my diary"
@@ -211,7 +282,7 @@ SECRET_CHAT = "my diary"
     (f"template failed for <|im_start|>user {SECRET_CHAT}", "template failed for <|im_start|>(hidden)"),
     (f"open '/srv/x/model.gguf' failed after \"{SECRET_CHAT}\"", "open /srv/x/model.gguf failed after (hidden)"),
 ])
-@pytest.mark.parametrize("status", [200])
+@pytest.mark.parametrize("status", [200, 500])
 def test_chat_text_quoted_in_an_error_is_cut_and_the_cause_is_logged(running, caplog, status, words, logged):
     running.launcher.replies[CHAT] = {"status": status, "json": {"error": {"message": words, "input": SECRET_CHAT}}}
     said = answer_to(running, "/api/chat", False)[1]
@@ -236,7 +307,7 @@ def test_the_engine_shortens_a_chat_on_any_wording_even_in_a_whole_answer(runnin
     assert status == 200 and json.loads(said)["message"]["content"] == "ok"
 
 
-@pytest.mark.parametrize("status", [200])
+@pytest.mark.parametrize("status", [200, 500])
 def test_an_error_nested_very_deeply_is_still_told_plainly(running, caplog, status):
     nested = b'{"error": {"message": ' + b"[" * 900 + b"1" + b"]" * 900 + b"}}"
     running.launcher.replies[CHAT] = {"status": status, "json": nested}

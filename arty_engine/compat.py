@@ -11,11 +11,10 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import remote, streamcalls, toolcalls, translate
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes
-from .failures import ERROR_TOKEN, TOO_LONG_KIND, failure_in, keys_in, with_errors_told_plainly
+from .failures import ERROR_TOKEN, TOO_LONG_KIND, failure_in, keys_in, refusal_in, with_errors_told_plainly
 from .keys import caller_of
 from .promptdisk import MARK_FIELD, MarkedPart, is_fixed_prompt_file, marked_part
 from .runner import CHAT_ROUTE, UNRESTRICTED, CutAnswer, RunnerGone, is_reranker
-from .scrub import scrub
 from .store import TemplateDonors
 from .turns import PRIORITY_FIELD, Preempted, open_stoppable
 
@@ -266,16 +265,12 @@ def openai_error(status: int, message: str) -> dict:
     return {"error": {"message": message, "type": kind, "code": status}}
 
 
-def runner_message(error: urllib.error.HTTPError) -> str:
-    without_words = f"model runner error {error.code}"
-    try:
-        payload = json.loads(error.read() or b"{}")
-    except ValueError:
-        return without_words
-    if not isinstance(payload, dict) or "error" not in payload:
-        return str(payload or without_words)
-    detail = payload["error"]
-    return str((detail.get("message") if isinstance(detail, dict) else detail) or without_words)
+def runner_refusal(error: urllib.error.HTTPError, headers: dict | None) -> tuple[int, str]:
+    failure = refusal_in(error, keys_in(headers))
+    if failure.is_too_long:
+        return failure.status, failure.message
+    status = error.code if error.code < 500 or error.code == HTTPStatus.NOT_IMPLEMENTED else 500
+    return status, failure.message if failure.is_told else f"model runner error {error.code}"
 
 
 def runner_call(runner, path: str, body=None, method: str | None = None, turn=None):
@@ -289,8 +284,7 @@ def runner_call(runner, path: str, body=None, method: str | None = None, turn=No
             return open_stoppable(request.full_url, data, runner.headers, turn, RUNNER_TIMEOUT_SECONDS)
         return urllib.request.urlopen(request, timeout=RUNNER_TIMEOUT_SECONDS)
     except urllib.error.HTTPError as error:
-        raise RelayError(error.code if error.code < 500 or error.code == HTTPStatus.NOT_IMPLEMENTED else 500,
-                         scrub(runner_message(error))) from error
+        raise RelayError(*runner_refusal(error, runner.headers)) from error
     except (urllib.error.URLError, OSError) as error:
         raise RelayUnreachable(500, f"the model runner stopped answering: {error}") from error
 

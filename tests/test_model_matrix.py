@@ -7,6 +7,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 
 import model_matrix
+from arty_engine.failures import MODEL_FAILED
 from arty_engine.scrub import CORE_WORD
 from engine_harness import RunningEngine
 from every_model_type import EXPECTED_RECORDS, PLAIN, PLAIN_TEMPLATE, TENSORS, add_every_type
@@ -102,7 +103,7 @@ def test_every_type_is_checked_for_what_it_can_and_cannot_do(bench, capsys):
     ("reranker:1", "/v1/rerank", {"json": {"results": [{"index": 0, "relevance_score": 0.9}, {"index": 1, "relevance_score": 0.1}]}},
      "reranker", "unrelated"),
     ("reranker:1", "/v1/rerank", {"json": {"results": 3}}, "reranker", "wrong shape"),
-    ("plain:1", "/v1/chat/completions", {"error": "it fell over", "status": 500}, "text", "it fell over"),
+    ("plain:1", "/v1/chat/completions", {"error": "it fell over", "status": 500}, "text", MODEL_FAILED),
 ])
 def test_a_model_that_misbehaves_is_marked_failed(bench, capsys, model, path, reply, check, why):
     status, entries = bench.run({path: reply}, only=model)

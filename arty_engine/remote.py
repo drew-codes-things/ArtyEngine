@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from .failures import Failure, failure_in, keys_in
+from .failures import Failure, failure_in, keys_in, refusal_in
 from .scrub import message_to_log
 
 log = logging.getLogger("arty-engine")
@@ -41,8 +41,8 @@ STANDARD_SAMPLING = ("temperature", "top_p", "presence_penalty", "frequency_pena
 OPENAI_CHAT_FIELDS = ("messages", "stream", "stream_options", "tools", "tool_choice", "response_format", *STANDARD_SAMPLING)
 LOCAL_RUNNER_ONLY = ("chat_template_kwargs", "reasoning_effort")
 OTHERS_CAN_READ = 0o077
-MESSAGE_LIMIT = 300
 KEY_HIDDEN = "[key hidden]"
+LOG_SAYS_MORE = "the engine's log says more"
 GATEWAY_FAILED = 502
 GATEWAY_TIMEOUT = 504
 TOO_MANY_REQUESTS = 429
@@ -248,19 +248,6 @@ def server_sent_events(lines):
         yield json.loads(data)
 
 
-def upstream_detail(error: urllib.error.HTTPError) -> tuple[str, str]:
-    try:
-        payload = json.loads(error.read() or b"{}")
-    except (ValueError, OSError):
-        return "", ""
-    detail = payload.get("error") if isinstance(payload, dict) else payload
-    code = ""
-    if isinstance(detail, dict):
-        code = str(detail.get("code") or "")
-        detail = detail.get("message") or detail
-    return str(detail or "")[:MESSAGE_LIMIT], code
-
-
 def names_a_remote_model(upstream: str) -> bool:
     leading_parts = upstream.split("/")[:-1]
     return REMOTE_PREFIX.strip("/") in (part.strip().lower() for part in leading_parts)
@@ -350,7 +337,9 @@ class Remote:
         try:
             return self.opener(request, timeout=timeout)
         except urllib.error.HTTPError as error:
-            raise self.refusal(error.code, *upstream_detail(error), error.headers, key) from None
+            is_known_offline = body is None and self.list_failure is not None
+            failure = refusal_in(error, keys_in(headers), logging.DEBUG if is_known_offline else logging.WARNING)
+            raise self.refusal(error.code, failure, error.headers) from None
         except (TimeoutError, socket.timeout):
             raise RemoteError(GATEWAY_TIMEOUT, f"{self.label} did not answer within {timeout:g} s") from None
         except (urllib.error.URLError, OSError) as error:
@@ -359,10 +348,11 @@ class Remote:
                 raise RemoteError(GATEWAY_TIMEOUT, f"{self.label} did not answer within {timeout:g} s") from None
             raise RemoteError(GATEWAY_FAILED, self.hidden(f"{self.label} isn't reachable at {self.url}: {reason}", key)) from None
 
-    def refusal(self, status: int, detail: str, code: str, headers, key: str) -> RemoteError:
-        detail = self.hidden(detail, key)
-        said = f": {detail}" if detail else ""
-        if status == SERVICE_UNAVAILABLE and code == MODEL_UNAVAILABLE:
+    def refusal(self, status: int, failure: Failure, headers) -> RemoteError:
+        if failure.is_too_long:
+            return self.failed(failure)
+        said = (f"; {LOG_SAYS_MORE}" if failure.is_told else "") + (f": {failure.words}" if failure.words else "")
+        if status == SERVICE_UNAVAILABLE and failure.code == MODEL_UNAVAILABLE:
             return RemoteError(SERVICE_UNAVAILABLE, f"{self.label} says this model is offline right now (HTTP 503), "
                                                     f"try again later{said}")
         if status == 401:

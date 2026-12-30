@@ -29,7 +29,7 @@ from .callers import VoiceCallers
 from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
 from .cards import listed_card_status
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes, asks_to_carry_on, carried_turn
-from .compat import CompatRoutes, RelayError, openai_error, reports_a_failure, runner_message
+from .compat import CompatRoutes, RelayError, openai_error, reports_a_failure, runner_refusal
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
 from .failures import failure_in, keys_in
@@ -48,7 +48,7 @@ from .promptdisk import ANY_CALLER, MarkedPart, marked_part
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
 from .runner import UNRESTRICTED, CutAnswer, LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
-from .scrub import line_to_show, message_to_log, scrub
+from .scrub import line_to_show, message_to_log
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, TemplateDonors, iso_time, parse_name, roots_in_older_layout
 from .tuning import DEFAULT_TOTAL_SECONDS, DEFAULT_TRY_SECONDS, Limits
 from .turns import BACKGROUND, INTERIM_ANSWER, VOICE, ClientWatch, Preempted, Turn, TurnQueue, TurnRefused, kind_of, open_stoppable
@@ -538,7 +538,7 @@ def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, hea
         with open_upstream(url, body, headers, timeout, turn) as response:
             answer = json.loads(response.read())
     except urllib.error.HTTPError as error:
-        raise ApiError(runner_status(error.code), scrub(runner_message(error))) from error
+        raise ApiError(*runner_refusal(error, headers)) from error
     except (urllib.error.URLError, OSError) as error:
         raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
     except ValueError as error:
@@ -549,15 +549,11 @@ def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, hea
     return answer
 
 
-def runner_status(code: int) -> int:
-    return code if code < 500 or code == NOT_IMPLEMENTED else 500
-
-
 def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn | None = None):
     try:
         response = open_upstream(url, body, headers, UPSTREAM_TIMEOUT_SECONDS, turn)
     except urllib.error.HTTPError as error:
-        raise ApiError(runner_status(error.code), scrub(runner_message(error))) from error
+        raise ApiError(*runner_refusal(error, headers)) from error
     except (urllib.error.URLError, OSError) as error:
         raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
     with response:

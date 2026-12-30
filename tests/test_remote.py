@@ -10,6 +10,7 @@ import pytest
 
 from arty_engine import remote as remote_module
 from arty_engine.config import Config, load_config
+from arty_engine.scrub import HIDDEN
 from engine_harness import RunningEngine, error_of, http_json, stream_chat
 from fake_openai_server import (BROKEN_MODEL, ECHO_KEY_MODEL, FORBIDDEN_MODEL, GOOD_KEY, LIMITED_MODEL, OFFLINE_MODEL,
                                 REDIRECT_MODEL, SLOW_MODEL, FakeOpenAiServer)
@@ -146,7 +147,7 @@ def test_a_wrong_key_is_a_readable_refusal_without_the_key(tmp_path, upstream):
 @pytest.mark.parametrize("model, status, words", [
     (LIMITED_MODEL, 429, "is limiting requests (HTTP 429), try again in 7 s"),
     (FORBIDDEN_MODEL, 502, "refused access (HTTP 403)"),
-    (BROKEN_MODEL, 502, "failed (HTTP 500): upstream crashed"),
+    (BROKEN_MODEL, 502, "failed (HTTP 500); the engine's log says more"),
 ])
 def test_remote_refusals_become_readable_errors(tmp_path, upstream, model, status, words):
     running = make_engine(tmp_path, remote_settings(upstream, tmp_path, models=[model]))
@@ -157,13 +158,14 @@ def test_remote_refusals_become_readable_errors(tmp_path, upstream, model, statu
     assert got_status == status and words in payload["error"]
 
 
-def test_a_key_echoed_back_by_the_remote_server_is_hidden(tmp_path, upstream):
+def test_a_key_echoed_back_by_the_remote_server_is_hidden(tmp_path, upstream, caplog):
     running = make_engine(tmp_path, remote_settings(upstream, tmp_path, models=[ECHO_KEY_MODEL]))
     try:
         status, payload = error_of(lambda: chat(running, f"remote/remote/{ECHO_KEY_MODEL}"))
     finally:
         running.close()
-    assert status == 502 and GOOD_KEY not in payload["error"] and "[key hidden]" in payload["error"]
+    assert status == 502 and GOOD_KEY not in payload["error"] and "bad request" not in payload["error"]
+    assert f"bad request from Bearer {HIDDEN}" in caplog.text and GOOD_KEY not in caplog.text
 
 
 def test_a_redirect_is_not_followed_so_the_key_goes_nowhere_else(tmp_path, upstream):

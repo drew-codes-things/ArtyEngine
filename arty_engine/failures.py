@@ -1,10 +1,12 @@
 import json
 import logging
 import re
+import urllib.error
 from dataclasses import dataclass
 from http import HTTPStatus
+from http.client import HTTPException
 
-from .scrub import failure_to_log, json_text_without_chat, without_chat
+from .scrub import failure_to_log, json_text_without_chat, without_chat, without_quotes
 from .translate import CONTEXT_OVERFLOW
 
 log = logging.getLogger("arty-engine")
@@ -22,7 +24,15 @@ TOO_LONG_KIND = "exceed_context_size_error"
 TOO_LONG = re.compile(r"context (?:size|length|window)|exceeds the available context|longer than the context"
                       r"|exceed_context_size|context_length_exceeded", re.IGNORECASE)
 TOKEN_COUNTS = re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
-WORDS_OF_AN_ERROR = ("message", "type", "code")
+KEPT_WORDINGS = re.compile(
+    r"failed to parse grammar|failed to initialize samplers|error parsing tool call|every loaded model is busy"
+    r"|is still answering another request"
+    r"|(?:image|audio|video) input is not supported(?: - hint: if this is unexpected, you may need to provide the mmproj)?"
+    r"|(?:tools?|tool use|tool calling|function calling|images?|vision|audio|infill) (?:is|are) not supported(?: by this model)?"
+    r"|(?:does not|doesn't) support (?:tools?|tool use|tool calling|function calling|images? input|images?|vision|audio|thinking|chat"
+    r"|completions?|embeddings?)\b"
+    r"|\bnot found\b", re.IGNORECASE)
+WORDS_OF_AN_ERROR = ("message", "detail", "type", "code")
 OWN_WORDS_OF_AN_EVENT = ("message", "param", "code")
 
 
@@ -40,6 +50,7 @@ class Failure:
     code: int | str = ""
     words: str = ""
     is_too_long: bool = False
+    is_told: bool = True
 
     @property
     def known(self) -> str:
@@ -66,10 +77,11 @@ def too_long_words(said: str) -> str:
     return f"the request ({asked} tokens) {CONTEXT_OVERFLOW} ({available} tokens)"
 
 
-def failure_told_by(said: str, kind: str = "", code: int | str = "") -> Failure:
+def failure_told_by(said: str, kind: str = "", code: int | str = "", is_told: bool = True) -> Failure:
     if TOO_LONG.search(said):
         return Failure(TOO_LONG_KIND, HTTPStatus.BAD_REQUEST.value, too_long_words(said), is_too_long=True)
-    return Failure(kind, code)
+    words = ", ".join(dict.fromkeys(found.group(0) for found in KEPT_WORDINGS.finditer(said)))
+    return Failure(kind, code, words, is_told=is_told or bool(words))
 
 
 def written_out(detail, cleaned=lambda detail: detail) -> str:
@@ -84,16 +96,37 @@ def keys_in(headers: dict | None) -> set[str]:
     return {key} if key else set()
 
 
-def logged_failure(detail, keys: set[str] = frozenset()) -> Failure:
+def logged_failure(detail, keys: set[str] = frozenset(), level: int = logging.WARNING) -> Failure:
     told = detail if isinstance(detail, dict) else {"message": detail}
     said = written_out([told.get(name) for name in WORDS_OF_AN_ERROR])
     failure = failure_told_by(said, plain_kind(told.get("type")), plain_code(told.get("code")))
-    log.warning("the model answered with an error%s: %s", failure.known, failure_to_log(written_out(detail, without_chat), keys))
+    log.log(level, "the model answered with an error%s: %s", failure.known, failure_to_log(written_out(detail, without_chat), keys))
     return failure
 
 
-def failure_in(payload: dict, keys: set[str] = frozenset()) -> Failure:
-    return logged_failure(payload.get("error") or payload, keys)
+def failure_in(payload: dict, keys: set[str] = frozenset(), level: int = logging.WARNING) -> Failure:
+    return logged_failure(payload.get("error") or payload, keys, level)
+
+
+def unreadable_failure(text: str, keys: set[str], untold: str, level: int = logging.WARNING) -> Failure:
+    told = TOLD_ERROR.search(text)
+    cause = json_text_without_chat(told.group(0)) if told else untold
+    log.log(level, "the model answered with an error: %s", failure_to_log(cause, keys))
+    return failure_told_by(cause, is_told=False)
+
+
+def refusal_in(error: urllib.error.HTTPError, keys: set[str] = frozenset(), level: int = logging.WARNING) -> Failure:
+    try:
+        text = error.read().decode("utf-8", "replace")
+        payload = json.loads(text or "{}")
+    except (OSError, HTTPException) as broken:
+        log.log(level, "the error of the model could not be read: %s", broken)
+        return Failure(is_told=False)
+    except (ValueError, RecursionError):
+        return unreadable_failure(text, keys, written_out(without_quotes(text)), level)
+    if not payload or payload in ({"error": None}, {"error": {}}):
+        return Failure(is_told=False)
+    return failure_in(payload if isinstance(payload, dict) else {"error": payload}, keys, level)
 
 
 def plain_member(detail, keys: set[str]):
@@ -121,7 +154,4 @@ def with_errors_told_plainly(text: str, keys: set[str] = frozenset()) -> str | N
         payload = told_plainly(json.loads(text), keys)
         return None if payload is None else json.dumps(payload)
     except (ValueError, RecursionError):
-        told = TOLD_ERROR.search(text)
-        cause = json_text_without_chat(told.group(0)) if told else NOT_READABLE
-        log.warning("the model answered with an error: %s", failure_to_log(cause, keys))
-        return json.dumps({"error": failure_told_by(cause).as_member()})
+        return json.dumps({"error": unreadable_failure(text, keys, NOT_READABLE).as_member()})
