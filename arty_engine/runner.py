@@ -2598,6 +2598,7 @@ class RunnerPool:
     def _make_room(self, needed_mb: int, plan: LaunchPlan) -> None:
         if needed_mb == 0:
             return
+        self._wait_for_runtimes_that_died()
         deadline = time.monotonic() + WAIT_FOR_IDLE_SECONDS
         with self._swap_wait() as marked:
             self._evict_until_it_fits(needed_mb, plan, deadline, marked)
@@ -2669,6 +2670,12 @@ class RunnerPool:
                 self.starting -= 1
                 self.state.notify_all()
 
+    def _wait_for_runtimes_that_died(self) -> None:
+        with self.state:
+            died = [runner for runner in self.started if runner.process.poll() is not None]
+        for runner in died:
+            runner.process.wait()
+
     def _launch(self, plan: LaunchPlan, estimate: int, restores_prompt: bool = True) -> Runner:
         if self.closing:
             raise LoadAborted("the engine is stopping")
@@ -2711,6 +2718,7 @@ class RunnerPool:
             launcher = self.extra_launcher if is_extra else self.launcher
             if is_extra and (problem := self.extras.start_problem(plan.runtime_name)):
                 raise LoadError(f"{plan.runtime_name} cannot be started: {problem}")
+            self._wait_for_runtimes_that_died()
             with self._starting():
                 try:
                     process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
@@ -2876,6 +2884,7 @@ class RunnerPool:
 
     def _stop(self, runner: Runner) -> None:
         if runner.process.poll() is not None:
+            runner.process.wait()
             return
         with self.state:
             is_asked, runner.asked_to_end = runner.asked_to_end, True

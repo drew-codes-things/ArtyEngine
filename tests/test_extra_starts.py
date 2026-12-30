@@ -36,7 +36,7 @@ from extra_helpers import (LAUNCH, SERVER, Served, entry_of, every_pick_counts_a
                            tarred)
 from fake_runner import FakeLauncher
 from fake_store import build_store
-from stand_in_runtime import is_gone, is_listening
+from stand_in_runtime import is_gone, is_listening, kills_take_half_a_second
 
 MODEL, CONTEXT = "qwen3:14b", 5000
 STARTABLE = ["extra-1", "extra-2", "extra-3"]
@@ -203,6 +203,44 @@ def test_a_request_does_not_wait_for_a_measured_runtime_that_hangs(tmp_path, mon
     assert loaded.plan.runtime_name == "default" and gone == [True] and waited < 5
     assert "a request needed the engine" in results[0]["interrupted"] and pool.extras.choices == {}
     pool.shutdown()
+
+
+def load_one_that_dies(stand_in: StandIn, monkeypatch) -> int:
+    died, start = stand_in.load(), stand_in.start
+    kills_take_half_a_second(monkeypatch)
+    os.kill(start["pid"], signal.SIGKILL)
+    ends = time.monotonic() + 10
+    while died.alive and time.monotonic() < ends:
+        time.sleep(0.01)
+    return start["child_port"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ends the processes through a job object")
+@pytest.mark.parametrize("step", ["_evict_until_it_fits", "_starting"], ids=["room is measured", "the next one starts"])
+def test_what_a_runtime_that_died_left_running_is_gone_before(tmp_path, monkeypatch, step):
+    stand_in, gone = StandIn(tmp_path, monkeypatch, "extra-2"), []
+    pool, child_port = stand_in.pool, load_one_that_dies(stand_in, monkeypatch)
+    pool.reap_once()
+    take_the_step = getattr(pool, step)
+
+    def look_first(*arguments):
+        gone.append(not is_listening(child_port))
+        return take_the_step(*arguments)
+    monkeypatch.setattr(pool, step, look_first)
+    if step == "_starting":
+        monkeypatch.setattr(pool, "_make_room", lambda *_: None)
+    stand_in.load()
+    assert gone == [True]
+    pool.shutdown()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows ends the processes through a job object")
+def test_a_stop_waits_for_what_a_runtime_that_died_left_running(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    child_port = load_one_that_dies(stand_in, monkeypatch)
+    stand_in.pool.unload(MODEL)
+    assert not is_listening(child_port)
+    stand_in.pool.shutdown()
 
 
 @pytest.mark.time_limit(60)
