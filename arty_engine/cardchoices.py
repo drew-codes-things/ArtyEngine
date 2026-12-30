@@ -51,7 +51,8 @@ def read_choices(path: Path) -> dict:
     except (OSError, ValueError, RecursionError) as error:
         log.warning("could not read the cards chosen in an app in %s (%s); the settings in engine.json count", path, error)
         return {}
-    return {name: value for name, value in saved["models"].items() if display_or_empty(name) and is_choice(value)}
+    full_names_last = sorted(saved["models"].items(), key=lambda entry: entry[0] == display_or_empty(entry[0]))
+    return {display_or_empty(name): value for name, value in full_names_last if display_or_empty(name) and is_choice(value)}
 
 
 class CardChoices:

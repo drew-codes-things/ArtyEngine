@@ -210,6 +210,18 @@ def test_only_the_broken_entries_of_the_file_are_left_out(tmp_path):
     assert CardChoices(path).choices == {FIRST: SMALL}
 
 
+@pytest.mark.parametrize("saved", [{"first": SMALL}, {"first": SMALL, FIRST: BIG}, {FIRST: BIG, "first": SMALL}])
+def test_a_later_choice_counts_over_one_written_by_hand_under_the_short_name(tmp_path, saved):
+    path = tmp_path / CHOICES_FILE
+    path.write_text(json.dumps({"models": saved}))
+    choices = CardChoices(path)
+    assert choices.over({}, FIRST, str).gpu == saved.get(FIRST, SMALL)
+    choices.choose(FIRST, "auto", str)
+    assert choices.over({}, FIRST, str).gpu == "auto" and json.loads(path.read_text()) == {"models": {FIRST: "auto"}}
+    choices.forget(FIRST, str)
+    assert CardChoices(path).choices == {}
+
+
 def test_a_choice_the_file_now_rules_out_is_left_out_and_said_once(tmp_path, caplog):
     pool, launcher = make_pool(tmp_path, {})
     choose_in(pool, SMALL)
