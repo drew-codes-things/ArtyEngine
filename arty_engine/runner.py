@@ -413,14 +413,19 @@ class Runner:
     slots: int = 1
     is_extra: bool = False
     restricted_requests: int = 0
+    was_left_by_a_restricted_key: bool = False
 
     @property
     def uses_what_was_measured(self) -> bool:
         return self.is_extra or bool(self.plan.guess.draft)
 
     @property
+    def may_be_broken_by_a_restricted_key(self) -> bool:
+        return self.restricted_requests > 0 or self.was_left_by_a_restricted_key
+
+    @property
     def died_for_a_restricted_key(self) -> bool:
-        return self.restricted_requests > 0 and self.uses_what_was_measured
+        return self.may_be_broken_by_a_restricted_key and self.uses_what_was_measured
 
     def refusal_of(self, route: str) -> str:
         if not self.is_extra or route == CHAT_ROUTE:
@@ -1894,30 +1899,34 @@ class RunnerPool:
                 and tuning.fits_wholly_on_cards(inputs, total_context(self.config, plan)))
 
     @contextmanager
-    def asked_by(self, runner: Runner, holder: str, was_stopped: Callable[[], bool] = bool):
-        if holder == UNRESTRICTED or not runner.uses_what_was_measured:
+    def asked_by(self, runner: Runner, holder: str, was_stopped: Callable[[], bool] | None = None):
+        if not runner.uses_what_was_measured:
             yield
+            return
+        if holder == UNRESTRICTED:
+            yield
+            if was_stopped is not None and not was_stopped():
+                runner.was_left_by_a_restricted_key = False
             return
         with self.state:
             runner.restricted_requests += 1
         may_have_broken_it = True
         try:
             yield
-            may_have_broken_it = was_stopped()
+            may_have_broken_it = was_stopped is not None and was_stopped()
         except (RunnerGone, OSError):
             raise
         except Exception:
-            may_have_broken_it = was_stopped() or not self.answers(runner)
+            may_have_broken_it = (was_stopped is not None and was_stopped()) or not self.answers(runner)
             raise
         finally:
-            if not may_have_broken_it:
-                with self.state:
-                    runner.restricted_requests -= 1
+            with self.state:
+                runner.restricted_requests -= 1
+                runner.was_left_by_a_restricted_key |= may_have_broken_it
 
     def note_cut_answer(self, runner: Runner) -> None:
         with self.state:
-            if runner.restricted_requests:
-                runner.restricted_requests += 1
+            runner.was_left_by_a_restricted_key |= runner.restricted_requests > 0
 
     def note_reply(self, runner: Runner, timings) -> None:
         if runner.restricted_requests:
@@ -1945,7 +1954,7 @@ class RunnerPool:
         self.note_reply(runner, timings)
 
     def _put_off_draft_that_died(self, runner: Runner) -> None:
-        if runner.plan.guess.draft and not self.closing and not runner.asked_to_end and not runner.restricted_requests:
+        if runner.plan.guess.draft and not self.closing and not runner.asked_to_end and not runner.may_be_broken_by_a_restricted_key:
             self.guesses.put_off(runner.name, f"the runtime died with {runner.process.returncode} while it was in use")
 
     def _split_pair(self, plan: LaunchPlan, mode: str) -> tuple[str, str, list[str]] | None:
@@ -2192,7 +2201,7 @@ class RunnerPool:
                 return False
             self._stop(runner)
         self._put_off_draft_that_died(runner)
-        if not self.closing and not runner.restricted_requests:
+        if not self.closing and not runner.may_be_broken_by_a_restricted_key:
             self.extras.go_back(runner.name, runner.plan.runtime_name, "it stopped answering during a request", self.resolve_name)
         with self.state:
             runner.stopping = True

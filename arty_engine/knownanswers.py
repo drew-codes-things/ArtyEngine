@@ -33,7 +33,7 @@ SPOKEN_NUMBER = re.compile(rf"(?<!\w)(?<!\d[.,])[-\u2212]?\d+(?:[.,]\d+)*|(?<![\
 IN_THOUSANDS = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 SPOKEN_WORD = re.compile(r"[^\W_]+")
 NEGATIONS = frozenset("not no nicht kein pas non".split())
-SMALL_WORDS = frozenset("""a an answer as be correct final in is it its known of s so spelled spelling sure that the to word would yes
+SMALL_WORDS = frozenset("""a an answer as be boxed correct final in is it its known of s so spelled spelling sure text that the to word would yes
 antwort das der die ein eine einer es ist ja lautet c est l la le les oui réponse un une""".split())
 MARKS = r"(?:[^\S\n]|[*_`()\[\]-])*"
 LIST_JOINT = re.compile(rf"{MARKS}(?:(?:[,;/|\n]|\b(?:and|or|und|oder|et|ou)\b){MARKS})+", re.IGNORECASE)

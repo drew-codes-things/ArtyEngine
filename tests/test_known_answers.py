@@ -98,6 +98,7 @@ def test_answers_learned_in_an_order_fail_in_the_next_run():
     ("At how many degrees", "100 degrees Celsius", True), ("How many days are in a week", "A week has seven (7) days.", True),
     ("What is the capital of France", "PARIS!", True), ("What is the capital of France", "The capital of France is **Paris**.", True),
     ("What is the capital of France", "Paris is the capital of France.", True), ("What is the capital of France", "Paris, France", True),
+    ("What is the capital of France", "\\boxed{\\text{Paris}}", True), ("What is the capital of France", "\\boxed{\\text{Rome}}", False),
     ("What is the capital of France", "Parisian", False), ("What is the capital of France", "Not Paris", False),
     ("What is the capital of France", "Rome, Paris", False), ("What is the capital of France", "Paris or Rome", False),
     ("What is the capital of France", "Rome Paris", False), ("What is the capital of France", "Rome\nParis", False),

@@ -214,9 +214,57 @@ def test_only_answers_to_a_managing_key_count_when_a_pair_is_judged_by_its_speed
     assert (kept(tmp_path) == before) is stays
 
 
+def leaves_early(pool, holder="plain") -> None:
+    with pytest.raises(ConnectionResetError), pool.asked_by(pool.runners[MODEL], holder):
+        raise ConnectionResetError("the client went away")
+
+
+def test_a_pair_that_got_slow_is_put_off_though_a_restricted_client_left_early(with_a_pair, tmp_path):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    pool.launcher.answer = lambda kind, body: {"json": {"choices": [{"finish_reason": "stop", "message": {"content": "fine"}}],
+                                                        "timings": timings()}}
+    leaves_early(pool)
+    for _ in range(guessahead.JUDGED_REPLIES):
+        assert ask(with_a_pair, {}, MANAGER) == 200
+    wait_until(lambda: not pool.holds(MODEL))
+    assert kept(tmp_path) != before
+
+
+@pytest.mark.parametrize("is_whole_answer", [True, False])
+def test_a_whole_answer_after_a_restricted_client_left_makes_the_next_death_count(with_a_pair, tmp_path, is_whole_answer):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    leaves_early(pool)
+    if is_whole_answer:
+        assert ask(with_a_pair, {}, MANAGER) == 200
+        wait_until(lambda: not runner.in_flight)
+    else:
+        with pool.asked_by(runner, UNRESTRICTED):
+            pass
+    dies(pool, runner)
+    assert (kept(tmp_path) != before) is is_whole_answer
+
+
+def test_an_answer_of_the_owner_that_was_stopped_proves_nothing(with_a_pair, tmp_path):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    leaves_early(pool)
+    with pool.asked_by(pool.runners[MODEL], UNRESTRICTED, lambda: True):
+        pass
+    dies(pool, pool.runners[MODEL])
+    assert kept(tmp_path) == before
+
+
+def test_a_stopped_request_that_also_failed_may_have_broken_the_pair(with_a_pair, tmp_path):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    with pytest.raises(ValueError), pool.asked_by(pool.runners[MODEL], "plain", lambda: True):
+        raise ValueError("the answer made no sense")
+    dies(pool, pool.runners[MODEL])
+    assert kept(tmp_path) == before
+
+
 def test_a_refused_request_does_not_keep_later_failures_from_counting(with_a_pair):
     pool = with_a_pair.engine.pool
     answer = pool.launcher.answer
     pool.launcher.answer = lambda kind, body: {"error": "bad request"} if DEADLY in json.dumps(body) else answer(kind, body)
     assert ask(with_a_pair, {"messages": [{"role": "user", "content": DEADLY}]}) >= 400
-    assert pool.runners[MODEL].restricted_requests == 0
+    assert not pool.runners[MODEL].may_be_broken_by_a_restricted_key
