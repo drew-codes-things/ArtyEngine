@@ -26,6 +26,10 @@ def test_the_notice_names_the_owner():
     assert (REPOSITORY / "NOTICE").read_text().startswith("ArtyEngine\nCopyright 2026 The Arty author\n")
 
 
+def test_the_notice_says_where_the_model_runtime_comes_from():
+    assert "\nThe model runtime ArtyEngine starts (MIT License, " in (REPOSITORY / "NOTICE").read_text()
+
+
 def test_the_package_and_the_readme_name_the_same_licence():
     package, readme = (REPOSITORY / "pyproject.toml").read_text(), (REPOSITORY / "README.md").read_text()
     assert 'license = "Apache-2.0"\nlicense-files = ["LICENSE", "NOTICE", "THIRD_PARTY_NOTICES"]\n' in package
