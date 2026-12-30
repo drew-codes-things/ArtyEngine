@@ -299,6 +299,8 @@ CUT_ANSWERS = {
     "relayed chat cut": (OPENAI_CHAT, {"stream": True}, OPENAI_CHAT, {"cut_sse": [CHAT_PIECE]}),
     "relayed chat failed": (OPENAI_CHAT, {"stream": True}, OPENAI_CHAT, {"cut_sse": [CHAT_PIECE, FAILED]}),
     "relayed plain chat cut": (OPENAI_CHAT, {}, OPENAI_CHAT, sends(JSON, body=b'{"choices": [')),
+    "relayed plain chat failed": (OPENAI_CHAT, {}, OPENAI_CHAT, {"json": {"error": {"message": "it broke"}}}),
+    "relayed text failed": (OPENAI_TEXT, {"prompt": "hi"}, OPENAI_TEXT, {"json": {"error": "it broke"}}),
     "relayed text cut": (OPENAI_TEXT, STREAMED, OPENAI_TEXT, {"cut_sse": [PIECE]}),
     "relayed text empty": (OPENAI_TEXT, {"prompt": "hi"}, OPENAI_TEXT, sends(JSON, body=b"")),
     "infill cut": (INFILL, {**STREAMED, "input_prefix": "a", "input_suffix": "b"}, INFILL, {"cut_sse": [PIECE]}),
@@ -336,6 +338,14 @@ def test_a_restricted_answer_without_its_end_may_have_broken_the_pair_though_it_
     pool = with_a_pair.engine.pool
     runner = pool.runners[MODEL]
     ends_as(with_a_pair, CUT_ANSWERS[way], PLAIN)
+    assert pool.answers(runner) and runner.was_left_by_a_restricted_key
+
+
+def test_an_unreadable_answer_to_a_restricted_client_may_have_broken_the_pair_though_it_is_healthy(with_a_pair):
+    pool = with_a_pair.engine.pool
+    runner = pool.runners[MODEL]
+    with pytest.raises(json.JSONDecodeError), pool.asked_by(runner, "plain"):
+        json.loads("{")
     assert pool.answers(runner) and runner.was_left_by_a_restricted_key
 
 

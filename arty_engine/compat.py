@@ -326,9 +326,17 @@ def runner_json(runner, path: str, body=None, method: str | None = None, turn=No
     with runner_call(runner, path, body, method, turn) as response:
         raw = response.read()
     try:
-        return json.loads(raw)
+        answer = json.loads(raw)
     except ValueError as error:
         raise RelayCut(500, "the model runner answered with something other than JSON") from error
+    if reports_a_failure(answer):
+        raise RelayCut(500, failure_told_in(answer))
+    return answer
+
+
+def failure_told_in(payload: dict) -> str:
+    detail = payload.get("error")
+    return scrub(str(detail.get("message") if isinstance(detail, dict) else detail))
 
 
 def answered_or_nothing(runner, path: str, body=None) -> dict:
@@ -574,8 +582,7 @@ class CompatRoutes:
             try:
                 for event in events:
                     if event.get("error"):
-                        detail = event["error"]
-                        raise RelayCut(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
+                        raise RelayCut(500, failure_told_in(event))
                     if turn is not None and turn.stopped and not events.ended and not carried:
                         raise Preempted()
                     yield event

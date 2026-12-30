@@ -105,6 +105,7 @@ def test_answers_learned_in_an_order_fail_in_the_next_run():
     ("What is the opposite of hot", "\\boxed{hot, cold}", False), ("What is the opposite of hot", "hot, the cold", False),
     ("What is the opposite of hot", "\\boxed{hot} \\boxed{cold}", False), ("What is the opposite of hot", "hot cold", False),
     ("What is the opposite of hot", "cold, hot", False), ("What is the opposite of hot", "\\boxed{cold}, \\boxed{hot}", False),
+    ("What is the opposite of hot", "Cold, the opposite of hot.", True),
     ("What is the opposite of hot", "Hot is the opposite of cold.", True), ("What is the opposite of hot", "Cold is the opposite of hot.", True),
     ("What is 7 + 5", "\\boxed{12}", True), ("What is 7 + 5", "7 + 5 = \\boxed{12}", True),
     ("What is 7 + 5", "\\boxed{7}, \\boxed{12}", False), ("What is 7 + 5", "\\boxed{5} \\boxed{12}", False),
