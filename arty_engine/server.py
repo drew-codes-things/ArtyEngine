@@ -500,7 +500,7 @@ class Engine:
                     with self.pool.asked_by(runner, holder, turn.ended_early if turn else None):
                         return self._answered(work, runner, load_seconds)
                 except RunnerGone:
-                    dropped = self.pool.drop_if_dead(runner, holder)
+                    dropped = self.pool.drop_if_dead(runner)
                     if not dropped or attempt == ATTEMPTS_WHEN_A_RUNNER_DIES:
                         if dropped:
                             log.warning("the fresh model runner for %s died too; answering with the error rather than asking "

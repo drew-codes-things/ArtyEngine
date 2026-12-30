@@ -7,7 +7,7 @@ import pytest
 from arty_engine import guessahead
 from arty_engine.extras import CHOICES_FILE
 from arty_engine.keys import hash_of
-from arty_engine.runner import EXCUSED_DEATHS_SECONDS, FOREVER, MOST_EXCUSED_DEATHS, UNRESTRICTED
+from arty_engine.runner import FOREVER, UNRESTRICTED
 from arty_engine.turns import BACKGROUND, Turn
 from engine_harness import RunningEngine
 from test_draft_pair import DRAFT, WINS, timings, with_a_driver
@@ -381,68 +381,6 @@ def test_a_failed_restricted_request_counts_as_harmless_only_while_the_runtime_a
         raise ValueError("the request was refused")
     dies(pool, runner)
     assert (kept(tmp_path) != before) is still_answers
-
-
-def dies_for_the_owner_after_a_restricted_client_left(running) -> None:
-    pool = running.engine.pool
-    assert ask(running, {}, MANAGER) == 200
-    wait_until(lambda: not pool.runners[MODEL].in_flight)
-    leaves_early(pool)
-    assert ask(running, {"messages": [{"role": "user", "content": DEADLY}]}, MANAGER) == 200
-    wait_until(lambda: not pool.runners[MODEL].in_flight)
-    pool.unload(MODEL)
-
-
-@pytest.mark.parametrize("measured", ["with_a_pair", "with_a_runtime"])
-def test_the_third_death_within_an_hour_counts_though_a_restricted_client_always_left_first(request, tmp_path, measured):
-    running = request.getfixturevalue(measured)
-    pool, before = running.engine.pool, kept(tmp_path)
-    dies_when_told_to(pool.launcher)
-    for _ in range(MOST_EXCUSED_DEATHS):
-        dies_for_the_owner_after_a_restricted_client_left(running)
-        assert kept(tmp_path) == before
-    dies_for_the_owner_after_a_restricted_client_left(running)
-    assert kept(tmp_path) != before
-
-
-def test_deaths_more_than_an_hour_apart_are_all_excused(with_a_pair, tmp_path):
-    pool, before = with_a_pair.engine.pool, kept(tmp_path)
-    dies_when_told_to(pool.launcher)
-    for _ in range(MOST_EXCUSED_DEATHS + 1):
-        dies_for_the_owner_after_a_restricted_client_left(with_a_pair)
-        pool.excused_deaths[MODEL] = {pid: died_at - EXCUSED_DEATHS_SECONDS for pid, died_at in pool.excused_deaths[MODEL].items()}
-    assert kept(tmp_path) == before
-
-
-def test_no_number_of_deaths_counts_while_a_restricted_request_is_answered(with_a_pair, tmp_path):
-    pool, before = with_a_pair.engine.pool, kept(tmp_path)
-    dies_when_told_to(pool.launcher)
-    for _ in range(MOST_EXCUSED_DEATHS + 1):
-        assert ask(with_a_pair, {}) == 200 and uses_the_pair(pool)
-        assert ask(with_a_pair, {"messages": [{"role": "user", "content": DEADLY}]}) == 200
-        wait_until(lambda: not pool.runners[MODEL].in_flight)
-        pool.unload(MODEL)
-    assert kept(tmp_path) == before and not pool.excused_deaths
-
-
-def test_one_death_that_ends_two_requests_of_the_owner_is_one_death(with_a_pair, tmp_path):
-    pool, before = with_a_pair.engine.pool, kept(tmp_path)
-    runner = pool.runners[MODEL]
-    leaves_early(pool)
-    runner.process.returncode = 139
-    for _ in range(MOST_EXCUSED_DEATHS + 1):
-        assert pool.drop_if_dead(runner, UNRESTRICTED)
-    assert kept(tmp_path) == before
-
-
-def test_a_death_for_the_owner_beside_a_restricted_request_is_always_excused(with_a_pair, tmp_path):
-    pool, before = with_a_pair.engine.pool, kept(tmp_path)
-    runner = pool.runners[MODEL]
-    with pool.asked_by(runner, "plain"):
-        for pid in range(MOST_EXCUSED_DEATHS):
-            runner.process.pid, runner.process.returncode = pid, 139
-            assert pool.drop_if_dead(runner, UNRESTRICTED)
-    assert kept(tmp_path) == before and not pool.excused_deaths
 
 
 def test_a_stopped_request_that_also_failed_may_have_broken_the_pair(with_a_pair, tmp_path):
