@@ -502,6 +502,16 @@ def test_a_lock_refused_in_a_real_load_is_forgotten_and_not_claimed(tmp_path):
     pool.shutdown()
 
 
+@pytest.mark.parametrize("holder, is_kept", [("plain", True), ("", False)])
+def test_what_a_restricted_key_asks_for_never_forgets_locking(tmp_path, holder, is_kept):
+    pool, store, launcher = make_pool(tmp_path, launcher=RefusedLock(tmp_path / "state"))
+    remember(pool, store, {MAPPED: 9.0, LOCKED: 2.0})
+    runner = load_once(pool, store, load_options={"threads": 1}, holder=holder)
+    assert load_mode_flag(launcher.launched[0]) == LOCKED
+    assert (LOCKED in pool.records.timed(pool._load_facts(runner.plan).key)) is is_kept
+    pool.shutdown()
+
+
 def broken(*args, **kwargs):
     raise RuntimeError("made up fault")
 

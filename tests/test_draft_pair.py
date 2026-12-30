@@ -7,21 +7,25 @@ import urllib.request
 import pytest
 
 from arty_engine import cli, guessahead, guesstest
+from arty_engine.backend import Backend
 from arty_engine.gpu import GpuMemory
 from arty_engine.remote import RemoteModel
-from arty_engine.runner import FOREVER, LoadTestRefused
+from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
 from engine_harness import RunningEngine, error_of, http_json
 from fake_runner import FakeProcess
 from fake_store import QWEN3, add_model
+from test_extras import extras_on, folders_need_no_sync, new_files_are_closed_to_others
 from test_guess_types import EQUAL, TypedLauncher, launched_types, type_of
 from test_guessahead import (HELP, MODEL, fake_runtimes_that_stop_at_once, fake_the_machine, make_pool, runtime_binary,
                              wait_until)
+from test_rpc import Listener
 
-__all__ = ["fake_runtimes_that_stop_at_once"]
+__all__ = ["fake_runtimes_that_stop_at_once", "folders_need_no_sync", "new_files_are_closed_to_others"]
 
 pytestmark = pytest.mark.usefixtures("fake_runtimes_that_stop_at_once")
 
 DRAFT = "untemplated:latest"
+RUNTIME = "extra-1"
 PAIR = "draft-simple"
 WINS = {PAIR: 14.0, "ngram-mod": EQUAL}
 SHORT_CHAT = [{"role": "user", "content": "hi"}]
@@ -150,6 +154,85 @@ def test_another_context_runs_without_the_pair(tmp_path):
     runner = load(pool, 2048)
     assert not uses_the_pair(runner) and "void because the context changed" in runner.plan.guess.why
     assert uses_the_pair(load(pool))
+
+
+def test_a_pair_is_not_measured_on_the_processor(tmp_path):
+    pool, launcher = pair_pool(tmp_path)
+    pool.backend = pool.guesses.backend = Backend("cpu", "an example", pool.backend.runner_binary, ())
+    with pytest.raises(LoadTestRefused, match="not used for a load on the processor"):
+        compare(pool)
+    assert not launcher.launched and pool.guesses.records.all() == {}
+
+
+def test_a_load_on_the_processor_runs_without_the_pair(tmp_path):
+    pool, _ = pair_pool(tmp_path)
+    compare(pool)
+    runner, _ = pool.acquire(pool.store.get(MODEL), None, cpu_only=True)
+    assert not uses_the_pair(runner) and runner.plan.guess.why == guessahead.NOT_FOR_THE_PROCESSOR
+    pool.release(runner, FOREVER)
+    pool.unload(MODEL)
+    assert uses_the_pair(load(pool))
+
+
+def on_an_extra_runtime(pool, tmp_path, monkeypatch):
+    monkeypatch.setattr(RunnerPool, "_is_measured_for", lambda pool, plan: True)
+    pool.extras = extras_on(tmp_path)
+    pool.extras.install(RUNTIME, True)
+    pool.extras.use(RUNTIME, pool.store.get(MODEL))
+
+
+def test_a_pair_is_not_measured_for_a_model_on_an_extra_runtime(tmp_path, monkeypatch):
+    pool, launcher = pair_pool(tmp_path)
+    on_an_extra_runtime(pool, tmp_path, monkeypatch)
+    with pytest.raises(LoadTestRefused, match=f"it runs on {RUNTIME}, and only the normal runtime takes a draft model"):
+        compare(pool)
+    assert not launcher.launched and pool.guesses.records.all() == {}
+
+
+def test_a_measured_pair_is_not_given_to_an_extra_runtime(tmp_path, monkeypatch):
+    pool, _ = pair_pool(tmp_path)
+    compare(pool)
+    measured = pool.guesses.choose(pool.plan(pool.store.get(MODEL), None))
+    assert measured.draft == DRAFT
+    on_an_extra_runtime(pool, tmp_path, monkeypatch)
+    monkeypatch.setattr(pool.guesses, "choose", lambda plan, resolve=None: measured)
+    plan = pool.as_it_would_load(pool.plan(pool.store.get(MODEL), None))
+    assert plan.runtime_name == RUNTIME and plan.draft_path is None and not plan.guess.draft
+
+
+def test_a_pair_is_not_measured_for_a_model_spread_over_workers(tmp_path):
+    pool, launcher = pair_pool(tmp_path, rpc_workers=["127.0.0.1:9"], model_settings={MODEL: {"rpc": "always"}})
+    with pytest.raises(LoadTestRefused, match="rpc workers"):
+        compare(pool)
+    assert not launcher.launched and pool.guesses.records.all() == {}
+
+
+def test_a_measured_pair_is_left_out_on_workers(tmp_path, monkeypatch):
+    compared, _ = pair_pool(tmp_path)
+    compare(compared)
+    measured = compared.guesses.choose(compared.plan(compared.store.get(MODEL), None))
+    listener = Listener()
+    try:
+        pool, _ = pair_pool(tmp_path, rpc_workers=[listener.address], model_settings={MODEL: {"rpc": "always"}})
+        monkeypatch.setattr(pool, "has_room_for_both", lambda plan, read=None: True)
+        monkeypatch.setattr(pool.guesses, "choose", lambda plan, resolve=None: measured)
+        runner = load(pool)
+        assert runner.plan.workers and "--rpc" in runner.process.arguments and not uses_the_pair(runner)
+        assert pool.guesses.records.get(MODEL)["helps"]
+    finally:
+        listener.close()
+
+
+def test_a_pair_is_neither_measured_nor_used_while_the_card_cannot_be_read(tmp_path):
+    pool, _ = pair_pool(tmp_path)
+    compare(pool)
+    unread, launcher = pair_pool(tmp_path)
+    unread.guesses.read_cards = lambda backend: []
+    assert not uses_the_pair(load(unread))
+    launcher.launched.clear()
+    with pytest.raises(LoadTestRefused, match="the card, its driver or a file"):
+        compare(unread)
+    assert not launcher.launched and uses_the_pair(load(pool))
 
 
 def test_nothing_is_measured_when_the_driver_cannot_be_told(tmp_path, monkeypatch):

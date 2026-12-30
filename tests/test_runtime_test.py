@@ -3,6 +3,7 @@ import logging
 import os
 import threading
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -15,6 +16,7 @@ from arty_engine.knownanswers import CITY, DAYS, FEWEST_RIGHT, JSON_OBJECT, MOST
 from arty_engine.remote import RemoteModel
 from arty_engine.runner import FOREVER, LoadError, LoadTestRefused, RunnerPool
 from arty_engine.store import ModelStore
+from arty_engine.tuning import TunedChoice
 from engine_harness import RunningEngine, error_of, http_json
 from extra_helpers import SERVER
 from fake_runner import FakeProcess
@@ -265,6 +267,43 @@ def test_other_words_at_temperature_0_do_not_count_against_a_runtime(tmp_path, c
 def test_a_model_no_runtime_can_run_is_not_given_to_the_other_one(tmp_path, clock):
     pool = pool_with(tmp_path, TwoRuntimes(clock, failing=(NORMAL, EXTRA)))
     assert not compare(pool)["helps"] and MODEL in went_back(pool)
+
+
+def test_the_second_try_of_the_normal_runtime_uses_nothing_that_was_chosen_for_the_model(tmp_path, clock, monkeypatch):
+    pool, tried = pool_with(tmp_path, TwoRuntimes(clock, failing=[NORMAL])), []
+    would_load = pool.as_it_would_load
+    chosen = {"tuned": TunedChoice("tuned", {"batch": 256}), "guess": guessahead.Guess(draft="untemplated:latest"), "draft_path": pool.store.get(MODEL).model_path}
+    monkeypatch.setattr(pool, "as_it_would_load", lambda plan: replace(would_load(plan), **chosen))
+    run = runtimetest.run_arm
+    monkeypatch.setattr(runtimetest, "run_arm", lambda pool, plan, *given: (tried.append(plan), run(pool, plan, *given))[1])
+    assert compare(pool)["helps"]
+    first, second, extra = tried
+    assert first.tuned.settings == {"batch": 256} and first.guess.draft and first.draft_path
+    assert second.runtime_name == first.runtime_name and second.tuned.settings == {} and not second.guess.draft and second.draft_path is None
+    assert extra.runtime_name == RUNTIME
+
+
+@pytest.mark.parametrize("card, driver", [([], "590.10"), (["New Card"], "")])
+def test_nothing_is_compared_while_the_card_or_the_driver_cannot_be_read(tmp_path, clock, monkeypatch, card, driver):
+    monkeypatch.setattr(guessahead.gpu, "nvidia_driver", lambda: "")
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher)
+    pool.guesses.read_cards, pool.guesses.read_driver = lambda backend: card, lambda backend: driver
+    with pytest.raises(LoadTestRefused, match="the card, its driver or a file"):
+        compare(pool)
+    assert launcher.kinds == [] and pool.extras.choices == {}
+
+
+def test_a_runtime_whose_files_cannot_be_read_is_not_used(tmp_path, clock, monkeypatch):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    compare(pool)
+
+    def refuse(runtime_id):
+        raise PermissionError("no access")
+    monkeypatch.setattr(pool.extras, "stamp_of", refuse)
+    assert load(pool) == "default" and went_back(pool) == {}
+    with pytest.raises(LoadTestRefused, match="the card, its driver or a file"):
+        compare(pool)
 
 
 def test_a_normal_runtime_that_failed_only_once_decides_nothing(tmp_path, clock):
