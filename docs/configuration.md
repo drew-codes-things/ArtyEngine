@@ -696,7 +696,8 @@ they nor the downloads were ever tried with the real programs.
 - **Keys without `manage`.** Nothing such a key sends changes what was measured, kept or switched on, neither its options nor a
   runtime that fails while it answers that key or after such an answer was cut short, such as by a client that hung up. After
   a cut answer, no failure counts until a key with `manage` gets a whole answer from the model or the model is loaded again.
-  A request that differs from what was measured, or on which the measured
+  The third time within an hour that the runtime dies before it answers a key with `manage`, it counts even after a cut answer,
+  unless a key without `manage` is being answered at that moment. The engine forgets earlier deaths when it restarts. A request that differs from what was measured, or on which the measured
   runtime fails, is answered by the normal one.
 - **Installing** needs `"extra_runtimes": true`, asks first with the size and the licence, and takes only the pinned
   version from the project's own releases, checked against the pinned SHA-256. An entry without a pinned version and

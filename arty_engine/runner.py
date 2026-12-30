@@ -76,6 +76,8 @@ PRIVATE_FOLDER_MODE = 0o700
 LOG_DRAIN_SECONDS = 2
 DEATH_WAIT_SECONDS = 3.0
 DEATH_POLL_SECONDS = 0.1
+MOST_EXCUSED_DEATHS = 2
+EXCUSED_DEATHS_SECONDS = 3600
 LOAD_TIMES_FILE = "load_times.json"
 TUNING_FILE = "tuning.json"
 TUNING_FOLDER = "tuning"
@@ -651,6 +653,7 @@ class RunnerPool:
         self.swap_began = lambda: None
         self.load_needed = lambda: None
         self.crashes: Counter[str] = Counter()
+        self.excused_deaths: dict[str, dict[int, float]] = {}
         self.rested: set[str] = set()
         self.retired: Runner | None = None
         self.evictions = 0
@@ -2199,7 +2202,7 @@ class RunnerPool:
         card = self.memory()
         return busy_mb + needed <= self.config.vram_budget_mb and (card is None or card.free_mb + idle_mb >= needed)
 
-    def drop_if_dead(self, runner: Runner) -> bool:
+    def drop_if_dead(self, runner: Runner, holder: str | None = None) -> bool:
         deadline = time.monotonic() + DEATH_WAIT_SECONDS
         while runner.process.poll() is None and time.monotonic() < deadline:
             time.sleep(DEATH_POLL_SECONDS)
@@ -2207,6 +2210,8 @@ class RunnerPool:
             if not self.extras.is_extra(runner.plan.runtime_name):
                 return False
             self._stop(runner)
+        if holder == UNRESTRICTED and self._died_too_often_to_excuse(runner):
+            runner.was_left_by_a_restricted_key = False
         self._put_off_draft_that_died(runner)
         if not self.closing and not runner.may_be_broken_by_a_restricted_key:
             self.extras.go_back(runner.name, runner.plan.runtime_name, "it stopped answering during a request", self.resolve_name)
@@ -2216,6 +2221,20 @@ class RunnerPool:
                 del self.runners[runner.name]
                 self.crashes[runner.name] += 1
         log.warning("the model runner for %s died with %s while answering a request", runner.name, runner.process.returncode)
+        return True
+
+    def _died_too_often_to_excuse(self, runner: Runner) -> bool:
+        now = time.monotonic()
+        with self.state:
+            if runner.restricted_requests or not runner.died_for_a_restricted_key:
+                return False
+            earlier = self.excused_deaths.get(runner.name, {})
+            deaths = {pid: died_at for pid, died_at in earlier.items() if now - died_at < EXCUSED_DEATHS_SECONDS}
+            deaths.setdefault(runner.process.pid, now)
+            self.excused_deaths[runner.name] = deaths
+            if len(deaths) <= MOST_EXCUSED_DEATHS:
+                return False
+            del self.excused_deaths[runner.name]
         return True
 
     def workers_status(self) -> list[dict]:
