@@ -29,9 +29,10 @@ from .callers import VoiceCallers
 from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
 from .cards import listed_card_status
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes, asks_to_carry_on, carried_turn
-from .compat import CompatRoutes, RelayError, failure_told_in, openai_error, reports_a_failure
+from .compat import CompatRoutes, RelayError, openai_error, reports_a_failure, runner_message
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
+from .failures import failure_in, keys_in
 from .guestdoor import GuestDoor, NoKey
 from .guests import close_door, open_door
 from .gguf import GgufError
@@ -537,13 +538,14 @@ def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, hea
         with open_upstream(url, body, headers, timeout, turn) as response:
             answer = json.loads(response.read())
     except urllib.error.HTTPError as error:
-        raise ApiError(runner_status(error.code), scrub(upstream_message(error))) from error
+        raise ApiError(runner_status(error.code), scrub(runner_message(error))) from error
     except (urllib.error.URLError, OSError) as error:
         raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
     except ValueError as error:
         raise ReplyCut(500, "the model runner answered with something other than JSON") from error
     if reports_a_failure(answer):
-        raise ApiError(500, failure_told_in(answer))
+        failure = failure_in(answer, keys_in(headers))
+        raise ApiError(failure.status, failure.message)
     return answer
 
 
@@ -551,22 +553,11 @@ def runner_status(code: int) -> int:
     return code if code < 500 or code == NOT_IMPLEMENTED else 500
 
 
-def upstream_message(error: urllib.error.HTTPError) -> str:
-    try:
-        payload = json.loads(error.read() or b"{}")
-    except ValueError:
-        return f"model runner error {error.code}"
-    detail = payload.get("error")
-    if isinstance(detail, dict):
-        return str(detail.get("message") or detail)
-    return str(detail or payload)
-
-
 def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn | None = None):
     try:
         response = open_upstream(url, body, headers, UPSTREAM_TIMEOUT_SECONDS, turn)
     except urllib.error.HTTPError as error:
-        raise ApiError(runner_status(error.code), scrub(upstream_message(error))) from error
+        raise ApiError(runner_status(error.code), scrub(runner_message(error))) from error
     except (urllib.error.URLError, OSError) as error:
         raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
     with response:
@@ -574,8 +565,8 @@ def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn 
         try:
             for event in events:
                 if event.get("error"):
-                    detail = event["error"]
-                    raise ReplyCut(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
+                    failure = failure_in(event, keys_in(headers))
+                    raise ReplyCut(failure.status, failure.message)
                 if turn is not None and turn.stopped and not events.ended:
                     raise Preempted()
                 yield event

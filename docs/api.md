@@ -39,23 +39,29 @@
 | Split GGUF files on Hugging Face | Refused by `/api/pull` |
 | Anything else | 404 |
 
-Errors on the `/v1` routes have the OpenAI shape, `{"error": {"message", "type", "code"}}`; the others keep
-`{"error": "<message>"}`. Error messages from the runtime, including an error event in the middle of a stream and the
-`error` member of an answer passed through as it is (`/completion`, `/v1/responses`, `/v1/messages`), have the runtime's
-own names replaced by `runtime`; the generated text is never changed. A stream passed through as it is ends the way
-the runtime ends it (`[DONE]`, `"stop": true`, `message_stop`, `response.completed`); when the runtime stops before
-that, the engine adds an `event: error` with a `{"type": "error", "error": {...}}` body, and when it closed before
-sending anything the request is asked again on a fresh runner. [parity.md](parity.md) lists what the engine covers of
-the common local-model protocols.
+Errors on the `/v1` routes have the OpenAI shape, `{"error": {"message", "type", "code"}}`; the others keep `{"error":
+"<message>"}`. An error the runtime or a remote server sends inside a 200 answer or in the middle of a stream can hold
+paths, addresses and keys, so a client gets plain words with the kind and the code of the error, such as `the model
+failed to answer, and the engine's log says more (server_error, code 500)`, or that the request exceeds the available
+context size. The engine's own log gets the whole error with its keys hidden. A code from 400 to 499, or 501, is also
+the status when nothing was sent yet; any other error is a 500, one of a remote server a 502. The same goes for the
+error in an answer passed through as it is (`/completion`, `/v1/responses`, `/v1/messages`), which keeps its shape,
+`type` and `code`. An error sent with an error status keeps its message, with the runtime's own names replaced by
+`runtime`. The generated text is never changed. A stream passed through as it is ends the way the runtime ends it
+(`[DONE]`, `"stop": true`, `message_stop`, `response.completed`); when the runtime stops before that, the engine adds
+an `event: error` with a `{"type": "error", "error": {...}}` body, and when it closed before sending anything the
+request is asked again on a fresh runner. [parity.md](parity.md) lists what the engine covers of the common local-model
+protocols.
 
 The engine reads each line of a passed-through stream whole, up to 8 MB a line; a longer line is passed on but not
-read. An error event, `data:` with or without the space, is held back until its newline so it can be rewritten whole. The
-whole `"error"` token has to be inside the first read of the line (the first 64 KB), and only a top-level `error`
-member is rewritten. Any held line that is cut off in the middle of its JSON, meaning any `data:` line with `"error"` in its first read and
-not only an error event, has its whole text cleaned of the runtime's names as it stands, and the stream then gets an
-`event: error` anyway. Two by-design edges follow from the 8 MB limit: a stream cut right after a complete
-line over 8 MB gets no `event: error`, because that line may have been the end; and a real end over 8 MB that is
-followed by anything else, such as a keepalive, or that arrives without its newline, gets a false `event: error`.
+read. An error event, `data:` with or without the space, is held back until its newline so it can be rewritten whole.
+The whole `"error"` token has to be inside the first read of the line (the first 64 KB), and only a top-level `error`
+member, the one of a `response` and the words of an event of the type `error` are rewritten. Any held line that is cut
+off in the middle of its JSON, meaning any `data:` line with `"error"` in its first read and not only an error event,
+is replaced by such an error, and the stream then gets an `event: error` anyway. An error line over 8 MB is passed on
+as it is. Two more by-design edges follow from the 8 MB limit: a stream cut right after a complete line over 8 MB gets
+no `event: error`, because that line may have been the end; and a real end over 8 MB that is followed by anything else,
+such as a keepalive, or that arrives without its newline, gets a false `event: error`.
 
 With `api_keys` in the config, a request without a valid key answers 401, one the key may not make 403, and one over the
 key's limits 429 ([configuration.md](configuration.md#api-keys)).

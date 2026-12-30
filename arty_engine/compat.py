@@ -11,10 +11,11 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import remote, streamcalls, toolcalls, translate
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes
+from .failures import ERROR_TOKEN, failure_in, keys_in, with_errors_told_plainly
 from .keys import caller_of
 from .promptdisk import MARK_FIELD, MarkedPart, is_fixed_prompt_file, marked_part
 from .runner import CHAT_ROUTE, UNRESTRICTED, CutAnswer, RunnerGone, is_reranker
-from .scrub import scrub, scrub_strings
+from .scrub import scrub
 from .store import TemplateDonors
 from .turns import PRIORITY_FIELD, Preempted, open_stoppable
 
@@ -53,7 +54,7 @@ JSON_ANSWER = "application/json"
 PASS_THROUGH_CHUNK_BYTES = 65536
 EVENT_DATA_FIELD = b"data:"
 EVENT_DATA_SPACE = b" "
-ERROR_MEMBER = b"\"error\""
+ERROR_MEMBER = ERROR_TOKEN.encode()
 EVENT_LINE_END = b"\n"
 END_OF_EVENTS = b"[DONE]"
 WAITING_COMMENT = b": waiting\n\n"
@@ -91,24 +92,8 @@ class RelayCut(RelayError, CutAnswer):
     pass
 
 
-def with_error_scrubbed(text: str) -> str | None:
-    try:
-        return error_member_scrubbed(json.loads(text))
-    except (ValueError, RecursionError):
-        return None
-
-
-def error_member_scrubbed(payload) -> str | None:
-    if not isinstance(payload, dict) or "error" not in payload:
-        return None
-    scrubbed = scrub_strings(payload["error"])
-    if scrubbed == payload["error"]:
-        return None
-    return json.dumps({**payload, "error": scrubbed})
-
-
-def errors_scrubbed(text: str) -> str:
-    scrubbed = with_error_scrubbed(text)
+def errors_scrubbed(text: str, keys: set[str] = frozenset()) -> str:
+    scrubbed = with_errors_told_plainly(text, keys) if ERROR_TOKEN in text else None
     return text if scrubbed is None else scrubbed
 
 
@@ -118,34 +103,19 @@ def event_data_start(line: bytes) -> int:
     return len(EVENT_DATA_FIELD) + line[len(EVENT_DATA_FIELD):].startswith(EVENT_DATA_SPACE)
 
 
-def event_line_scrubbed(line: bytes) -> bytes:
+def event_line_scrubbed(line: bytes, keys: set[str] = frozenset()) -> bytes:
     data_start = event_data_start(line)
     if not data_start or ERROR_MEMBER not in line or not line.endswith(EVENT_LINE_END):
         return line
-    try:
-        text = line[data_start:].decode("utf-8")
-    except UnicodeDecodeError:
-        return line
-    scrubbed = with_error_scrubbed(text)
+    scrubbed = with_errors_told_plainly(line[data_start:].decode("utf-8", errors="replace"), keys)
     if scrubbed is None:
         return line
     ending = line[len(line.rstrip(b"\r\n")):]
     return line[:data_start] + scrubbed.encode() + ending
 
 
-def holds_complete_json(line: bytes) -> bool:
-    try:
-        json.loads(line[event_data_start(line):])
-    except (ValueError, RecursionError):
-        return False
-    return True
-
-
-def unterminated_line_scrubbed(line: bytes) -> bytes:
-    scrubbed = event_line_scrubbed(line + EVENT_LINE_END)[:-len(EVENT_LINE_END)]
-    if scrubbed != line or holds_complete_json(line):
-        return scrubbed
-    return scrub(line.decode("utf-8", errors="replace")).encode()
+def unterminated_line_scrubbed(line: bytes, keys: set[str] = frozenset()) -> bytes:
+    return event_line_scrubbed(line + EVENT_LINE_END, keys)[:-len(EVENT_LINE_END)]
 
 
 def relay_cut(events, detail: str) -> RelayError:
@@ -244,7 +214,8 @@ class StreamEndWatcher:
 
 
 class ErrorLineHolder:
-    def __init__(self):
+    def __init__(self, keys: set[str] = frozenset()):
+        self.keys = keys
         self.held = bytearray()
         self.holding = False
         self.at_line_start = True
@@ -257,7 +228,7 @@ class ErrorLineHolder:
             return piece
         self.held += piece
         if self.at_line_start:
-            return self._let_go(event_line_scrubbed(bytes(self.held)))
+            return self._let_go(event_line_scrubbed(bytes(self.held), self.keys))
         if len(self.held) > LONGEST_CHECKED_LINE_BYTES:
             return self._let_go(bytes(self.held))
         return b""
@@ -265,7 +236,7 @@ class ErrorLineHolder:
     def rest(self) -> bytes:
         if not self.held:
             return b""
-        return self._let_go(unterminated_line_scrubbed(bytes(self.held)))
+        return self._let_go(unterminated_line_scrubbed(bytes(self.held), self.keys))
 
     def _let_go(self, line: bytes) -> bytes:
         self.held.clear()
@@ -295,14 +266,15 @@ def openai_error(status: int, message: str) -> dict:
 
 
 def runner_message(error: urllib.error.HTTPError) -> str:
+    without_words = f"model runner error {error.code}"
     try:
         payload = json.loads(error.read() or b"{}")
     except ValueError:
-        return f"model runner error {error.code}"
-    detail = payload.get("error") if isinstance(payload, dict) else None
-    if isinstance(detail, dict):
-        return str(detail.get("message") or detail)
-    return str(detail or payload)
+        return without_words
+    if not isinstance(payload, dict) or "error" not in payload:
+        return str(payload or without_words)
+    detail = payload["error"]
+    return str((detail.get("message") if isinstance(detail, dict) else detail) or without_words)
 
 
 def runner_call(runner, path: str, body=None, method: str | None = None, turn=None):
@@ -330,13 +302,9 @@ def runner_json(runner, path: str, body=None, method: str | None = None, turn=No
     except ValueError as error:
         raise RelayCut(500, "the model runner answered with something other than JSON") from error
     if reports_a_failure(answer):
-        raise RelayCut(500, failure_told_in(answer))
+        failure = failure_in(answer, keys_in(runner.headers))
+        raise RelayCut(failure.status, failure.message)
     return answer
-
-
-def failure_told_in(payload: dict) -> str:
-    detail = payload.get("error")
-    return scrub(str(detail.get("message") if isinstance(detail, dict) else detail))
 
 
 def answered_or_nothing(runner, path: str, body=None) -> dict:
@@ -582,7 +550,8 @@ class CompatRoutes:
             try:
                 for event in events:
                     if event.get("error"):
-                        raise RelayCut(500, failure_told_in(event))
+                        failure = failure_in(event, keys_in(runner.headers))
+                        raise RelayCut(failure.status, failure.message)
                     if turn is not None and turn.stopped and not events.ended and not carried:
                         raise Preempted()
                     yield event
@@ -737,22 +706,22 @@ class CompatRoutes:
                 if not content_type.startswith(EVENT_STREAM):
                     text = read_whole_answer(response).decode(errors="replace")
                     is_whole = not content_type.startswith(JSON_ANSWER) or not reports_a_failure(json_answer(text))
-                    self._send_text(200, errors_scrubbed(text), content_type)
+                    self._send_text(200, errors_scrubbed(text, keys_in(runner.headers)), content_type)
                 else:
-                    is_whole = self._pass_events_through(response, turn)
+                    is_whole = self._pass_events_through(response, turn, keys_in(runner.headers))
             if not is_whole:
                 self.engine.pool.note_cut_answer(runner)
                 if turn is not None:
                     turn.was_cut = True
         self._with_local(model, request, keep_alive, run, turn)
 
-    def _pass_events_through(self, response, turn=None) -> bool:
+    def _pass_events_through(self, response, turn=None, keys: set[str] = frozenset()) -> bool:
         line, failure = read_runner_line(response)
         if not line:
             raise RelayUnreachable(500, f"the model runner closed its answer before sending anything{failure}")
         self._start_events()
         watcher = StreamEndWatcher()
-        holder = ErrorLineHolder()
+        holder = ErrorLineHolder(keys)
         stopped = False
         while line:
             watcher.feed(line)

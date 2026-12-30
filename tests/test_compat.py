@@ -7,6 +7,7 @@ import pytest
 
 from arty_engine import VERSION
 from arty_engine.compat import ErrorLineHolder, StreamEndWatcher, ends_the_stream, event_line_scrubbed
+from arty_engine.failures import MODEL_FAILED
 from arty_engine.runner import FOREVER
 from engine_harness import RunningEngine, error_of, http_json
 
@@ -334,17 +335,18 @@ def failing_engine(tmp_path, replies):
     return RunningEngine(tmp_path, replies, vram_budget_mb=100000)
 
 
-def test_an_error_in_the_middle_of_a_relayed_stream_is_scrubbed(tmp_path):
+def test_an_error_in_the_middle_of_a_relayed_stream_is_scrubbed(tmp_path, caplog):
     engine = failing_engine(tmp_path, {"/v1/chat/completions": FAILING_MID_STREAM})
     try:
         events = read_events(f"{engine.url}/v1/chat/completions", {"model": "qwen3:14b", "stream": True, "messages": []})
     finally:
         engine.close()
     errors = [event for event in events if "error" in event]
-    assert errors and UPSTREAM_WORD not in "".join(events) and "runtime_decode failed" in errors[0]
+    assert errors and UPSTREAM_WORD not in "".join(events) and MODEL_FAILED in errors[0]
+    assert "runtime_decode failed" in caplog.text
 
 
-def test_an_error_in_the_middle_of_a_raw_generate_stream_is_scrubbed(tmp_path):
+def test_an_error_in_the_middle_of_a_raw_generate_stream_is_scrubbed(tmp_path, caplog):
     native_failure = {"sse": ['data: {"content":"h","stop":false}', 'data: {"error": {"message": "%s"}}' % RUNTIME_FAILURE]}
     engine = failing_engine(tmp_path, {"/completion": native_failure})
     try:
@@ -354,7 +356,8 @@ def test_an_error_in_the_middle_of_a_raw_generate_stream_is_scrubbed(tmp_path):
             lines = [json.loads(line) for line in response if line.strip()]
     finally:
         engine.close()
-    assert lines[-1]["error"] and UPSTREAM_WORD not in json.dumps(lines) and "runtime_decode failed" in lines[-1]["error"]
+    assert lines[-1]["error"] and UPSTREAM_WORD not in json.dumps(lines) and MODEL_FAILED in lines[-1]["error"]
+    assert "runtime_decode failed" in caplog.text
 
 
 def test_errors_in_passed_through_bodies_and_streams_are_scrubbed_but_answers_are_not(tmp_path):
@@ -530,7 +533,7 @@ def test_deeply_nested_events_are_neither_an_end_nor_a_crash(levels):
     nested = b"[" * levels + b'"x"' + b"]" * levels
     assert not ends_the_stream(b"data: " + nested + b"\n")
     error_line = b'data: {"error": ' + nested + b"}\n"
-    assert event_line_scrubbed(error_line) == error_line
+    assert json.loads(event_line_scrubbed(error_line)[len("data: "):]) == {"error": {"message": MODEL_FAILED}}
 
 
 def scrubbable_error_line(padding: int) -> bytes:
@@ -538,14 +541,15 @@ def scrubbable_error_line(padding: int) -> bytes:
     return b"data: " + json.dumps({"error": {"message": message}}).encode() + b"\n"
 
 
-def test_an_error_event_longer_than_one_read_is_scrubbed_whole(tmp_path):
+def test_an_error_event_longer_than_one_read_is_scrubbed_whole(tmp_path, caplog):
     error_event = scrubbable_error_line(70000).decode().strip()
     engine = failing_engine(tmp_path, {"/completion": {"sse": ['data: {"content": "h", "stop": false}', error_event]}})
     try:
         lines = raw_event_lines(f"{engine.url}/completion", PASS_THROUGH_REQUEST)
     finally:
         engine.close()
-    assert UPSTREAM_WORD not in "".join(lines) and "runtime_decode failed" in lines[-1]
+    assert UPSTREAM_WORD not in "".join(lines) and MODEL_FAILED in lines[-1]
+    assert "runtime_decode failed" in caplog.text
     assert "event: error" not in lines
 
 
@@ -556,13 +560,14 @@ def test_lines_that_are_not_errors_pass_piece_by_piece_unchanged():
     assert holder.rest() == b""
 
 
-def test_an_error_line_is_held_until_its_newline_then_scrubbed():
+def test_an_error_line_is_held_until_its_newline_then_scrubbed(caplog):
     holder = ErrorLineHolder()
     line = scrubbable_error_line(10)
     middle = len(line) // 2
     assert holder.forward(line[:middle]) == b""
     forwarded = holder.forward(line[middle:])
-    assert UPSTREAM_WORD.encode() not in forwarded and forwarded.endswith(b"\n") and b"runtime_decode failed" in forwarded
+    assert UPSTREAM_WORD.encode() not in forwarded and forwarded.endswith(b"\n") and MODEL_FAILED.encode() in forwarded
+    assert "runtime_decode failed" in caplog.text
     assert holder.forward(GOING_ON_LINE) == GOING_ON_LINE
 
 
@@ -576,12 +581,13 @@ def test_an_error_line_past_the_cap_is_let_go_as_it_is(monkeypatch):
     assert holder.forward(tail[10:]) == tail[10:]
 
 
-def test_an_unterminated_error_line_at_the_end_is_scrubbed():
+def test_an_unterminated_error_line_at_the_end_is_scrubbed(caplog):
     holder = ErrorLineHolder()
     line = scrubbable_error_line(10).rstrip(b"\n")
     assert holder.forward(line) == b""
     rest = holder.rest()
-    assert UPSTREAM_WORD.encode() not in rest and not rest.endswith(b"\n") and b"runtime_decode failed" in rest
+    assert UPSTREAM_WORD.encode() not in rest and not rest.endswith(b"\n") and MODEL_FAILED.encode() in rest
+    assert "runtime_decode failed" in caplog.text
 
 
 def test_a_data_piece_that_starts_mid_line_is_not_held_as_an_error_line():
@@ -615,31 +621,35 @@ def error_stream_lines(tmp_path, path, raw_stream):
 
 
 @pytest.mark.parametrize("path", ERROR_PASS_THROUGH_PATHS)
-def test_an_error_event_without_its_newline_at_the_end_is_still_sent_and_scrubbed(tmp_path, path):
+def test_an_error_event_without_its_newline_at_the_end_is_still_sent_and_scrubbed(tmp_path, path, caplog):
     lines = error_stream_lines(tmp_path, path, f"{GOING_ON_EVENT}\n\ndata: {RUNTIME_ERROR_BODY}")
-    assert UPSTREAM_WORD not in "".join(lines) and "runtime_decode failed" in lines[-1]
+    assert UPSTREAM_WORD not in "".join(lines) and MODEL_FAILED in lines[-1]
+    assert "runtime_decode failed" in caplog.text
 
 
 @pytest.mark.parametrize("path", ERROR_PASS_THROUGH_PATHS)
-def test_an_error_event_cut_in_the_middle_of_its_json_carries_no_runtime_names(tmp_path, path):
+def test_an_error_event_cut_in_the_middle_of_its_json_carries_no_runtime_names(tmp_path, path, caplog):
     cut_body = RUNTIME_ERROR_BODY[:RUNTIME_ERROR_BODY.index("decode") + len("dec")]
     lines = error_stream_lines(tmp_path, path, f"{GOING_ON_EVENT}\n\ndata: {cut_body}")
-    assert UPSTREAM_WORD not in "".join(lines) and "runtime_dec" in "".join(lines)
+    assert UPSTREAM_WORD not in "".join(lines) and MODEL_FAILED in "".join(lines)
+    assert "runtime_dec" in caplog.text
     assert "event: error" in lines
 
 
 @pytest.mark.parametrize("path", ERROR_PASS_THROUGH_PATHS)
-def test_an_error_event_with_no_space_after_data_is_scrubbed(tmp_path, path):
+def test_an_error_event_with_no_space_after_data_is_scrubbed(tmp_path, path, caplog):
     lines = error_stream_lines(tmp_path, path, f"{GOING_ON_EVENT}\n\ndata:{RUNTIME_ERROR_BODY}\n\n")
-    assert UPSTREAM_WORD not in "".join(lines) and lines[-1].startswith("data:{") and "runtime_decode failed" in lines[-1]
+    assert UPSTREAM_WORD not in "".join(lines) and lines[-1].startswith("data:{") and MODEL_FAILED in lines[-1]
+    assert "runtime_decode failed" in caplog.text
 
 
-def test_an_unterminated_cut_error_line_is_scrubbed_whole():
+def test_an_unterminated_cut_error_line_is_scrubbed_whole(caplog):
     holder = ErrorLineHolder()
     cut = b'data: {"error": {"message": "' + RUNTIME_FAILURE.encode()
     assert holder.forward(cut) == b""
     rest = holder.rest()
-    assert UPSTREAM_WORD.encode() not in rest and b"runtime_decode failed" in rest and rest.startswith(b'data: {"error"')
+    assert UPSTREAM_WORD.encode() not in rest and MODEL_FAILED.encode() in rest and rest.startswith(b'data: {"error"')
+    assert "runtime_decode failed" in caplog.text
 
 
 def test_a_complete_last_line_without_its_newline_goes_out_unchanged():
@@ -650,11 +660,12 @@ def test_a_complete_last_line_without_its_newline_goes_out_unchanged():
 
 
 @pytest.mark.parametrize("prefix", [b"data: ", b"data:"])
-def test_a_rewritten_error_line_keeps_the_prefix_it_arrived_with(prefix):
+def test_a_rewritten_error_line_keeps_the_prefix_it_arrived_with(prefix, caplog):
     holder = ErrorLineHolder()
     line = prefix + b'{"error": {"message": "' + RUNTIME_FAILURE.encode() + b'"}}\n'
     forwarded = holder.forward(line)
-    assert forwarded.startswith(prefix + b'{"error"') and b"runtime_decode failed" in forwarded
+    assert forwarded.startswith(prefix + b'{"error"') and MODEL_FAILED.encode() in forwarded
+    assert "runtime_decode failed" in caplog.text
 
 
 def test_the_runtime_release_is_the_engine_s_folder_name_or_external():

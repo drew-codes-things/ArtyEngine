@@ -7,6 +7,7 @@ import urllib.request
 import pytest
 
 from arty_engine import translate
+from arty_engine.failures import MODEL_FAILED
 from engine_harness import RunningEngine, error_of, http_json, stream_chat
 
 TIMINGS = {"prompt_n": 40, "prompt_ms": 20.0, "predicted_n": 5, "predicted_ms": 50.0}
@@ -595,7 +596,7 @@ def test_a_caught_leak_is_counted_when_the_runner_fails_after_it(engine, caplog)
     caplog.set_level("INFO")
     lines = streamed_lines(engine, "/api/chat", {"model": "looker:9b", "think": False,
                                                  "messages": [{"role": "user", "content": BROKEN_AFTER_LEAK_PROMPT}]})
-    assert "the runner fell over" in lines[-1]["error"]
+    assert lines[-1] == {"error": MODEL_FAILED} and "the runner fell over" in caplog.text
     assert engine.engine.replies_with_leaks["looker:9b"] == 1
     assert "leak caught: looker:9b" in caplog.text
 

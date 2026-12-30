@@ -1,0 +1,150 @@
+import json
+import urllib.error
+import urllib.request
+
+import pytest
+
+from arty_engine.compat import errors_scrubbed, event_line_scrubbed
+from arty_engine.failures import MODEL_FAILED
+from arty_engine.scrub import CUT, HIDDEN, LONGEST_LINE_BYTES, failure_to_log
+from arty_engine.translate import CONTEXT_OVERFLOW, is_context_overflow
+from engine_harness import RunningEngine
+from fake_openai_server import FAILED_IN_THE_ANSWER, FAILURE, GOOD_KEY, FakeOpenAiServer
+
+MODEL = "qwen3:14b"
+REMOTE_MODEL = f"remote/far/{FAILED_IN_THE_ANSWER}"
+KEY = "sk-abcdefgh12345678"
+PRIVATE = ("/srv/x", "192.0.2.7", KEY)
+KIND = "exceed_context_size_error"
+WHOLE = f"open {PRIVATE[0]} at http://{PRIVATE[1]}:8080, key {KEY}"
+HI = [{"role": "user", "content": "hi"}]
+CHAT, TEXT = "/v1/chat/completions", "/completion"
+WAYS = {
+    "/api/chat": ({"messages": HI}, CHAT),
+    "/api/generate": ({"prompt": "hi"}, CHAT),
+    "/api/generate of a raw text": ({"prompt": "hi", "raw": True}, TEXT),
+    "/v1/chat/completions": ({"messages": HI}, CHAT),
+    "/v1/completions": ({"prompt": "hi"}, "/v1/completions"),
+    "/completion": ({"prompt": "hi"}, TEXT),
+    "/v1/responses": ({"input": "hi"}, "/v1/responses"),
+    "/v1/messages": ({"messages": HI}, "/v1/messages"),
+}
+WITHOUT_A_MESSAGE = [{"code": 5}, {"message": None}, {"message": ""}, [5]]
+
+
+@pytest.fixture(scope="module")
+def running(tmp_path_factory):
+    upstream = FakeOpenAiServer()
+    folder = tmp_path_factory.mktemp("failing")
+    key_file = folder / "far.key"
+    key_file.write_text(GOOD_KEY)
+    key_file.chmod(0o600)
+    engine = RunningEngine(folder, {}, vram_budget_mb=100000, remote_models={
+        "far": {"url": upstream.url, "key_file": str(key_file), "models": [FAILED_IN_THE_ANSWER]}})
+    yield engine
+    engine.close()
+    upstream.close()
+
+
+def answer_to(running, way: str, stream: bool, model: str = MODEL) -> tuple[int, str]:
+    body, _ = WAYS[way]
+    request = urllib.request.Request(f"{running.url}{way.split(' ')[0]}", headers={"Content-Type": "application/json"},
+                                     data=json.dumps({"model": model, "stream": stream, **body}).encode())
+    try:
+        with urllib.request.urlopen(request, timeout=30) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode()
+
+
+def fails_with(running, way: str, stream: bool, payload: dict) -> tuple[int, str]:
+    running.launcher.replies[WAYS[way][1]] = {"sse": [f"data: {json.dumps(payload)}"]} if stream else {"json": payload}
+    return answer_to(running, way, stream)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", WAYS)
+def test_a_client_gets_plain_words_and_the_log_the_whole_error(running, caplog, way, stream):
+    detail = {"message": WHOLE, "type": "server_error", "code": 507, "file": "/srv/x"}
+    status, said = fails_with(running, way, stream, {"error": detail})
+    assert not any(private in said for private in PRIVATE)
+    assert f"{MODEL_FAILED} (server_error, code 507)" in said
+    assert "/srv/x at http://192.0.2.7:8080" in caplog.text and HIDDEN in caplog.text and KEY not in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("detail", WITHOUT_A_MESSAGE)
+def test_an_error_without_a_message_says_something_plain(running, way, stream, detail):
+    status, said = fails_with(running, way, stream, {"error": detail})
+    assert MODEL_FAILED in said and "None" not in said and "null" not in said
+
+
+@pytest.mark.parametrize("way", ["/api/chat", "/v1/chat/completions"])
+def test_a_chat_that_is_too_long_is_still_told_so_with_its_code(running, way):
+    detail = {"message": f"9 tokens {CONTEXT_OVERFLOW} (/srv/x)", "type": KIND, "code": 400}
+    status, said = fails_with(running, way, False, {"error": detail})
+    assert status == 400 and is_context_overflow(said) and KIND in said and "/srv/x" not in said
+
+
+@pytest.mark.parametrize("payload", [{"error": None}, {"error": {}}, {}])
+@pytest.mark.parametrize("status", [400, 500])
+@pytest.mark.parametrize("way", ["/api/chat", "/v1/chat/completions"])
+def test_an_error_status_without_a_message_says_its_number(running, way, status, payload):
+    running.launcher.replies[CHAT] = {"status": status, "json": payload}
+    code, said = answer_to(running, way, False)
+    assert code == status and f"model runner error {status}" in said and "None" not in said
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", ["/api/chat", "/api/generate", "/v1/chat/completions"])
+def test_an_error_in_the_answer_of_a_remote_server_is_told_plainly_too(running, caplog, way, stream):
+    status, said = answer_to(running, way, stream, REMOTE_MODEL)
+    assert status == 502 and MODEL_FAILED in said and "remote server 'far'" in said
+    assert "/srv/far" not in said and FAILURE.split()[0] in caplog.text and "/srv/far" in caplog.text
+    assert GOOD_KEY not in said + caplog.text
+
+
+FAILED_EVENTS = {
+    "inside a response": {"type": "response.failed", "response": {"id": "r1", "error": {"message": WHOLE, "code": "server_error"}}},
+    "as the event itself": {"type": "error", "sequence_number": 3, "message": WHOLE, "param": "/srv/x", "code": "server_error"},
+}
+
+
+@pytest.mark.parametrize("where", FAILED_EVENTS)
+def test_a_failed_event_keeps_its_shape_and_code_but_not_its_words(where):
+    told = json.loads(event_line_scrubbed(f"data: {json.dumps(FAILED_EVENTS[where])}\n".encode())[len("data: "):])
+    plain = {"message": f"{MODEL_FAILED} (code server_error)", "code": "server_error"}
+    assert told == {"inside a response": {"type": "response.failed", "response": {"id": "r1", "error": plain}},
+                    "as the event itself": {"type": "error", "sequence_number": 3, **plain}}[where]
+
+
+@pytest.mark.parametrize("kind, code", [("/srv/x", KEY), ([1], True), (500, "x"), ("x" * 90 + "_y", 7)])
+def test_a_kind_or_code_that_is_no_plain_word_or_number_is_left_out(kind, code):
+    told = errors_scrubbed(json.dumps({"error": {"message": "m", "type": kind, "code": code}}))
+    assert json.loads(told) == {"error": {"message": MODEL_FAILED}}
+
+
+def test_an_error_line_that_can_not_be_read_is_replaced_and_its_answer_text_is_not_logged(caplog):
+    broken = b'data: {"error": {"message": "open /srv/x\n'
+    assert json.loads(event_line_scrubbed(broken)[len("data: "):]) == {"error": {"message": MODEL_FAILED}}
+    assert "open /srv/x" in caplog.text
+    event_line_scrubbed(b'data: {"error": null, "delta": "a private answer\n')
+    assert "a private answer" not in caplog.text
+
+
+@pytest.mark.parametrize("text, shown", [
+    ("open /srv/ai/models/some-long-folder/model.gguf", "open /srv/ai/models/some-long-folder/model.gguf"),
+    ("asked with made-up", f"asked with {HIDDEN}"),
+    ("bearer 0123456789abcdef", f"bearer {HIDDEN}"),
+    ("sent AbCdEf0123456789AbCdEf0123", f"sent {HIDDEN}"),
+    ("GET /keys/AbCdEf0123456789AbCdEf0123/x", f"GET /keys/{HIDDEN}/x"),
+    ("one\ntwo", "one\\ntwo"),
+])
+def test_the_log_keeps_paths_and_hides_keys(text, shown):
+    assert failure_to_log(text, {"made-up"}) == shown
+
+
+def test_a_very_long_error_is_cut_in_the_log():
+    logged = failure_to_log("word " * LONGEST_LINE_BYTES, frozenset())
+    assert logged.endswith(CUT) and len(logged) <= LONGEST_LINE_BYTES

@@ -41,6 +41,7 @@ AUTHORIZATION = re.compile(r"((?:authorization[\"']?\s*[=:]\s*[\"']?(?:(?:bearer
 KNOWN_KEY_SHAPE = re.compile(rf"(?<![A-Za-z0-9])(?:{ENGINE_KEY_PREFIX}|hf_|sk-|[srp]k_|whsec_|gh[a-z]_|github_pat_|"
                              r"gl(?:pat|rt|dt|ft|cbt|soat)-|xox[a-z]-|npm_|pypi-|dop_v1_|shp[a-z]{2}_|SG\.|ya29\.|AIza|AKIA|ASIA|eyJ)[A-Za-z0-9_.-]{8,}")
 LONG_RUN = re.compile(r"[A-Za-z0-9_./+=-]{20,}")
+LONG_STRETCH = re.compile(r"[A-Za-z0-9+=]{20,}")
 OWN_LOGGER = re.compile(r"arty-engine\.[a-z]{1,12}")
 HEADER_VALUE = re.compile(r"((?:(?:authorization|(?<![a-z])o?auth|cookies?|(?<![\w-])(?:x-[\w-]+|user-agent|referer|origin|host|headers?))"
                           r"(?:[\\\"']*\s*[=:]|[\\\"']+\s*,)|\bheader value\b)\s*).*", re.IGNORECASE)
@@ -81,18 +82,22 @@ def hidden_unless_own_logger(found: re.Match) -> str:
     return found.group(0) if OWN_LOGGER.fullmatch(found.group(0)) else HIDDEN
 
 
-def hide_secrets(text: str, known: set[str] = frozenset()) -> str:
+def hidden_unless_a_path(found: re.Match) -> str:
+    return LONG_STRETCH.sub(HIDDEN, found.group(0)) if found.group(0).startswith("/") else hidden_unless_own_logger(found)
+
+
+def hide_secrets(text: str, known: set[str] = frozenset(), long_run=hidden_unless_own_logger) -> str:
     for secret in known:
         text = text.replace(secret, HIDDEN)
     for named in (AUTHORIZATION, NAMED_SECRET, NAMED_TOKEN, SECRET_OPTION, TOKEN_VARIABLE, LINK_LOGIN, LINK_SECRET):
         text = with_hidden(named, text)
-    return LONG_RUN.sub(hidden_unless_own_logger, KNOWN_KEY_SHAPE.sub(HIDDEN, text))
+    return LONG_RUN.sub(long_run, KNOWN_KEY_SHAPE.sub(HIDDEN, text))
 
 
-def capped(line: str) -> str:
-    if len(line) <= MOST_LINE_CHARS:
+def capped(line: str, most_chars: int = MOST_LINE_CHARS) -> str:
+    if len(line) <= most_chars:
         return line
-    return line[:MOST_LINE_CHARS - len(CUT)].rpartition(" ")[0] + CUT
+    return line[:most_chars - len(CUT)].rpartition(" ")[0] + CUT
 
 
 def without_private_end(line: str) -> str:
@@ -113,6 +118,11 @@ def line_to_log(line: str) -> str:
 def message_to_log(text: str) -> str:
     lines = text.split("\n")
     return line_to_log("\n".join(LaterPromptLines().hide(lines))) if len(lines) > 1 else text
+
+
+def failure_to_log(text: str, keys: set[str] = frozenset()) -> str:
+    text = with_hidden(PRIVATE_KEY, scrub(capped(text, LONGEST_LINE_BYTES)))
+    return controls_escaped(hide_secrets(text, keys, hidden_unless_a_path)).encode("utf-8", "replace").decode()
 
 
 def line_to_show(line: str, known: set[str] = frozenset()) -> str:
@@ -136,16 +146,6 @@ class LaterPromptLines:
             return HIDDEN
         self.inside = not ONE_LINE_OF_THE_LOADER.match(line) and bool(PROMPT_TEXT.search(line) or PRIVATE_KEY.search(line))
         return line
-
-
-def scrub_strings(value):
-    if isinstance(value, str):
-        return scrub(value)
-    if isinstance(value, list):
-        return [scrub_strings(item) for item in value]
-    if isinstance(value, dict):
-        return {key: scrub_strings(item) for key, item in value.items()}
-    return value
 
 
 def hide(text: str, secret: str) -> str:

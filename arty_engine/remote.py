@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
+from .failures import failure_in, keys_in
 from .scrub import message_to_log
 
 log = logging.getLogger("arty-engine")
@@ -468,7 +469,13 @@ class Remote:
         return {**{key: value for key, value in body.items() if key in sent}, "model": model.upstream}
 
     def post_chat(self, model: RemoteModel, body: dict) -> dict:
-        return self.json_from("/chat/completions", self.chat_body(model, body), self.timeout)
+        answer = self.json_from("/chat/completions", self.chat_body(model, body), self.timeout)
+        self.refuse_a_failed(answer)
+        return answer
+
+    def refuse_a_failed(self, answer: dict) -> None:
+        if answer.get("error"):
+            raise RemoteError(GATEWAY_FAILED, f"{self.label}: {failure_in(answer, keys_in({'Authorization': self.key()})).message}")
 
     def stream_chat(self, model: RemoteModel, body: dict):
         response = self.open("/chat/completions", self.chat_body(model, body), self.timeout)
@@ -481,10 +488,7 @@ class Remote:
                     raise RemoteError(GATEWAY_FAILED, f"{self.label} sent a stream event that isn't JSON") from None
                 if event is None:
                     return
-                if event.get("error"):
-                    detail = event["error"]
-                    message = detail.get("message") if isinstance(detail, dict) else detail
-                    raise RemoteError(GATEWAY_FAILED, f"{self.label} failed during the answer: {str(message)[:MESSAGE_LIMIT]}")
+                self.refuse_a_failed(event)
                 yield event
 
 

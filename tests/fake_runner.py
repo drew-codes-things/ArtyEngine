@@ -96,7 +96,7 @@ class FakeRunnerServer:
                 elif "error" in reply:
                     self._send(reply.get("status", 400), {"error": {"message": reply["error"]}})
                 else:
-                    self._send(200, reply["json"])
+                    self._send(reply.get("status", 200), reply["json"])
 
         self.http = ThreadingHTTPServer(("127.0.0.1", port), Handler)
         self.thread = threading.Thread(target=self.http.serve_forever, args=(STOP_POLL_SECONDS,), daemon=True)

@@ -9,6 +9,8 @@ LIMITED_MODEL = "limited"
 FORBIDDEN_MODEL = "forbidden"
 SLOW_MODEL = "slow"
 BROKEN_MODEL = "broken"
+FAILED_IN_THE_ANSWER = "fails-inside"
+FAILURE = "couldn't open /srv/far with"
 ECHO_KEY_MODEL = "echo-key"
 REDIRECT_MODEL = "moved"
 OFFLINE_MODEL = "offline"
@@ -71,6 +73,12 @@ class FakeOpenAiServer:
                     self._send(403, {"error": {"message": "this key may not use that model"}})
                 elif model == BROKEN_MODEL:
                     self._send(500, {"error": {"message": "upstream crashed"}})
+                elif model == FAILED_IN_THE_ANSWER:
+                    failure = {"error": {"message": f"{FAILURE} {GOOD_KEY}"}}
+                    if body.get("stream"):
+                        self._send(200, f"data: {json.dumps(failure)}\n\n".encode(), "text/event-stream")
+                    else:
+                        self._send(200, failure)
                 elif model == ECHO_KEY_MODEL:
                     self._send(400, {"error": {"message": f"bad request from {self.headers.get('Authorization')}"}})
                 elif model == OFFLINE_MODEL or model in server.offline:

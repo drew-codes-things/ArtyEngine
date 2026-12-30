@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 
 from arty_engine.compat import PASS_THROUGH_CHUNK_BYTES, event_line_scrubbed
+from arty_engine.failures import MODEL_FAILED
 from arty_engine.scrub import CUT, HIDDEN, LONGEST_LINE_BYTES, copy_scrubbed, scrub, start_scrubbed_log
 
 LIBRARY = "ll" + "ama"
@@ -44,14 +45,15 @@ def test_model_names_architectures_and_the_core_library_are_left_alone(text):
     assert scrub(text) == text
 
 
-def test_an_event_line_is_passed_on_byte_for_byte_unless_its_error_changes():
+def test_an_event_line_is_passed_on_byte_for_byte_unless_its_error_changes(caplog):
     cut_inside_a_character = b'data: {"error": {"message": "' + "\u00e9".encode() * 40000
     cut_inside_a_character = cut_inside_a_character[:PASS_THROUGH_CHUNK_BYTES - 1]
-    untouched = b'data:  {"error" : {"message": "out of memory"} }  \n'
+    untouched = b'data:  {"error" : null, "content": "out of memory" }  \n'
     assert event_line_scrubbed(cut_inside_a_character) == cut_inside_a_character
     assert event_line_scrubbed(untouched) == untouched
     changed = event_line_scrubbed(f'data: {{"error": {{"message": "{LIBRARY}_decode failed"}}}}\n'.encode())
-    assert changed == b'data: {"error": {"message": "runtime_decode failed"}}\n'
+    assert changed == b'data: {"error": {"message": "%s"}}\n' % MODEL_FAILED.encode()
+    assert '{"message": "runtime_decode failed"}' in caplog.text
 
 
 def test_a_log_that_can_not_be_written_still_drains_the_runner_and_warns_once(caplog):

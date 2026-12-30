@@ -6,6 +6,7 @@ import pytest
 
 from arty_engine import guessahead
 from arty_engine.extras import CHOICES_FILE
+from arty_engine.failures import MODEL_FAILED
 from arty_engine.keys import hash_of
 from arty_engine.runner import FOREVER, UNRESTRICTED
 from arty_engine.turns import BACKGROUND, Turn
@@ -406,7 +407,7 @@ def test_an_error_sent_as_the_whole_reply_reaches_the_client_as_its_stream_tells
     replies[asked_path] = reply
     whole = answer_to(with_a_pair, body, path)
     replies[asked_path] = {"cut_sse": [FAILED]}
-    assert whole == answer_to(with_a_pair, {**body, "stream": True}, path) == (500, {"error": "it broke"})
+    assert whole == answer_to(with_a_pair, {**body, "stream": True}, path) == (500, {"error": MODEL_FAILED})
 
 
 @pytest.mark.parametrize("path, body", [(CHAT, {"messages": []}), ("/tokenize", {"content": "hi"})])
