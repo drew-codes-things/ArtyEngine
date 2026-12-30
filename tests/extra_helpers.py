@@ -6,9 +6,12 @@ import tarfile
 import zipfile
 from types import SimpleNamespace
 
+import pytest
+
 from arty_engine import extrapath
 from arty_engine.extracatalogue import read_entry
 from arty_engine.extrafacts import CardFacts, MachineFacts
+from arty_engine.runner import RunnerPool
 
 PROJECT = "https://example.org/some/engine"
 SERVER = "bin/extra-server"
@@ -18,6 +21,11 @@ LAUNCH = {"binaries": EVERYWHERE,
 READ = {"source": f"{PROJECT}/README.md", "read_on": "2026-12-23"}
 NEW_CARD = CardFacts("New Card", "NVIDIA", 16303, "12.0")
 OLDER_CARD = CardFacts("Older Card", "NVIDIA", 12282, "8.6")
+
+
+@pytest.fixture(autouse=True)
+def every_pick_counts_as_measured(monkeypatch):
+    monkeypatch.setattr(RunnerPool, "_is_measured_for", lambda pool, plan: True)
 
 
 def machine(**changes) -> MachineFacts:

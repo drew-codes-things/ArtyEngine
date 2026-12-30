@@ -3,6 +3,7 @@ import logging
 import pytest
 
 from arty_engine import expertcache, tuning
+from extra_helpers import every_pick_counts_as_measured
 from fake_runner import FakeLauncher
 from test_expert_cache import CACHE, pool_with, times_asked
 from test_expert_cache_options import HELP, HELP_WITHOUT, OPTION, known
@@ -10,7 +11,7 @@ from test_extras import (CHAT, extras_on, folders_need_no_sync, is_extra_launch,
                          went_back)
 from test_tuning import MIX, MODEL, OTHER, load_once, value_of
 
-__all__ = ["folders_need_no_sync", "known", "new_files_are_closed_to_others"]
+__all__ = ["every_pick_counts_as_measured", "folders_need_no_sync", "known", "new_files_are_closed_to_others"]
 
 pytestmark = pytest.mark.time_limit(120)
 

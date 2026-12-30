@@ -22,7 +22,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import VERSION, advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate, wsl
+from . import VERSION, advisor, gpu, guesstest, layout, recipes, remote, runtimetest, streamcalls, suggest, toolcalls, translate, wsl
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .callers import VoiceCallers
@@ -1025,15 +1025,24 @@ def make_handler(engine: Engine):
             if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
                 raise ApiError(403, "extra runtimes are only changed by a request from the engine's own machine")
             request, extras = self._body(), engine.pool.extras
+            if request.get("action") == "measure":
+                self._run_test("runtime test", self._compare_runtimes, request)
+                return
             changes = {"check": lambda: extras.listing(again=True, model=engine.model(request["model"]) if request.get("model") else None),
                        "install": lambda: extras.install(request.get("id"), request.get("agreed")),
                        "use": lambda: extras.use(request.get("id"), engine.runnable_model(request.get("model"))),
                        "normal": lambda: extras.use_normal(engine.model(request.get("model")), engine.resolved_name)}
             change = changes.get(str(request.get("action")))
             if change is None:
-                raise ApiError(400, f"action must be one of {', '.join(changes)}")
+                raise ApiError(400, f"action must be one of {', '.join([*changes, 'measure'])}")
             try:
                 self._send_json(200, change())
+            except ExtraError as error:
+                raise ApiError(error.status, str(error)) from error
+
+        def _compare_runtimes(self, model, request: dict) -> dict:
+            try:
+                return runtimetest.measure(engine.pool, model, request.get("id"))
             except ExtraError as error:
                 raise ApiError(error.status, str(error)) from error
 
@@ -1134,12 +1143,12 @@ def make_handler(engine: Engine):
             return engine.pool.tune(model, limits, options.get("num_gpu") == 0, translate.load_settings(options),
                                     ClientWatch(self.connection, self._begin_answer).gone)
 
-        def _run_test(self, test: str, run) -> None:
+        def _run_test(self, test: str, run, request: dict | None = None) -> None:
             if not is_this_machine(self.client_address[0]):
                 raise ApiError(403, f"a {test} unloads idle models, so only a request from the engine's own machine starts one")
             if came_through_a_proxy(self.headers):
                 raise ApiError(403, f"a {test} unloads idle models, so a request passed on by a proxy does not start one")
-            request = self._body()
+            request = self._body() if request is None else request
             model = engine.runnable_model(request.get("model"))
             if remote.is_remote(model):
                 raise ApiError(400, f"{model.name} is loaded by a remote server, so there is nothing to time here")

@@ -30,7 +30,8 @@ from arty_engine.runner import FOREVER, RunnerPool
 from arty_engine.scrub import HIDDEN, LIBRARY_WORD
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
-from extra_helpers import LAUNCH, SERVER, Served, entry_of, list_accounts, machine, needs, package_of, tarred
+from extra_helpers import (LAUNCH, SERVER, Served, entry_of, every_pick_counts_as_measured, list_accounts, machine, needs, package_of,
+                           tarred)
 from fake_runner import FakeLauncher
 from fake_store import build_store
 from stand_in_runtime import is_gone, is_listening
@@ -38,6 +39,8 @@ from stand_in_runtime import is_gone, is_listening
 MODEL, CONTEXT = "qwen3:14b", 5000
 STARTABLE = ["extra-1", "extra-2", "extra-3"]
 BY_HAND = "extra-4"
+
+__all__ = ["every_pick_counts_as_measured"]
 
 
 @pytest.fixture(autouse=True)

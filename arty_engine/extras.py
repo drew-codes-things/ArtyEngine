@@ -36,6 +36,8 @@ NEEDS_PINNING_NOTE = "it needs pinning: this engine does not hold the size and t
 NO_DOWNLOAD = "there is no download of it for this machine that this engine can check"
 OWN_PATH = f"install it yourself and give its path under {PATHS} in engine.json"
 FILES_MISSING = "its files are missing"
+NOT_MEASURED = "not measured against the normal runtime yet, so the model stays on the normal one"
+MEASURE_HINT = "python3 -m arty_engine extras measure"
 NOTHING_FITS = "no extra runtime that can be installed from here fits this machine; the normal runtime stays the best choice"
 
 
@@ -45,8 +47,14 @@ class ExtraError(RuntimeError):
         self.status = status
 
 
+def is_measurement(value) -> bool:
+    return value == {} or (isinstance(value, dict) and isinstance(value.get("identity"), dict) and value.get("helps") is True
+                           and isinstance(value.get("why"), str))
+
+
 def is_choice(value) -> bool:
-    return isinstance(value, dict) and isinstance(value.get("runtime"), str) and isinstance(value.get("went_back"), str)
+    return (isinstance(value, dict) and isinstance(value.get("runtime"), str) and isinstance(value.get("went_back"), str)
+            and is_measurement(value.get("measurement", {})))
 
 
 def read_choices(path: Path) -> dict:
@@ -181,7 +189,9 @@ class ExtraRuntimes:
         fits, unreadable = can_run(lines), self._unreadable(entry, model) if model else ""
         own_problem = self.problem_with(entry) if entry.id in self.own_paths else ""
         with self.lock:
-            models = {name: choice["went_back"] for name, choice in self.choices.items() if choice["runtime"] == entry.id}
+            chosen = {name: choice for name, choice in self.choices.items() if choice["runtime"] == entry.id}
+        models = {name: choice["went_back"] for name, choice in chosen.items()}
+        measured = {name: choice["measurement"]["why"] for name, choice in sorted(chosen.items()) if choice.get("measurement")}
         return {"id": entry.id, "name": entry.display_name, "summary": entry.summary, "version": entry.version,
                 "licence": entry.licence, "licence_notice": entry.licence_notice, "official_project": entry.official_project,
                 "download_mb": round(package.size_bytes / MB) if package and isinstance(package.size_bytes, int) else None,
@@ -191,7 +201,9 @@ class ExtraRuntimes:
                 "can_be_installed": fits and entry.is_installable(package), "installed": self.is_installed(entry),
                 "install_note": f"the path given under {PATHS} cannot be used: {own_problem}" if own_problem else
                                 install_note(entry, package), "start_note": start_note(entry),
-                "models": sorted(name for name, went_back in models.items() if not went_back),
+                "models": sorted(name for name, went_back in models.items() if not went_back and name in measured),
+                "not_measured": sorted(name for name, went_back in models.items() if not went_back and name not in measured),
+                "measured": measured,
                 "went_back": {name: went_back for name, went_back in sorted(models.items()) if went_back}}
 
     def listing(self, again: bool = False, model: Model | None = None) -> dict:
@@ -243,7 +255,7 @@ class ExtraRuntimes:
         log.info("installed extra runtime %s %s", entry.id, entry.version)
         return {"id": entry.id, "version": entry.version, "installed": True}
 
-    def use(self, runtime_id, model) -> dict:
+    def check_usable(self, runtime_id, model) -> ExtraRuntime:
         entry, facts = self._allowed(runtime_id)
         if entry.id in self.taken_names:
             raise ExtraError(409, f"named_runtimes already uses the name {entry.id}; give that runtime another name first")
@@ -258,8 +270,26 @@ class ExtraRuntimes:
             raise ExtraError(409, f"{model.name} needs the normal runtime: extra runtimes only run plain chat models")
         if unreadable := self._unreadable(entry, model):
             raise ExtraError(409, f"{entry.id} cannot run {model.name}: {unreadable}")
+        return entry
+
+    def use(self, runtime_id, model) -> dict:
+        entry = self.check_usable(runtime_id, model)
         self._save(lambda choices: {**choices, model.name: {"runtime": entry.id, "went_back": ""}})
-        return {"model": model.name, "runtime": entry.id}
+        return {"model": model.name, "runtime": entry.id, "note": f"{NOT_MEASURED}; run {MEASURE_HINT} {entry.id} {model.name}"}
+
+    def note_measurement(self, runtime_id: str, model_name: str, found: dict) -> None:
+        choice = {"runtime": runtime_id, "went_back": "" if found["helps"] else found["why"]}
+        self._save(lambda choices: {**choices, model_name: {**choice, **({"measurement": found} if found["helps"] else {})}})
+        log.info("%s on %s: %s", model_name, runtime_id, found["why"])
+
+    def measurement_of(self, model_name: str, resolve) -> dict:
+        choice = configured_for(self.choices, model_name, resolve) or {}
+        return choice.get("measurement", {})
+
+    def stamp_of(self, runtime_id: str) -> list:
+        entry = self.catalogue[runtime_id]
+        found = self.server_of(entry).stat()
+        return [entry.id, entry.version, found.st_size, found.st_mtime_ns]
 
     def use_normal(self, model, resolve) -> dict:
         self._save(lambda choices: {name: choice for name, choice in choices.items() if model.name not in (name, resolve(name))})

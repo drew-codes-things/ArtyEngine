@@ -97,7 +97,8 @@ whether the machine is in use.
 An [extra runtime](configuration.md#extra-runtimes) is another project's program, and it runs with the engine's rights.
 That is why `extra_runtimes` is off by default, why only a request from the engine's own machine can install or pick
 one, and why only the pinned version from the project's own releases is taken, checked against the SHA-256 in
-`arty_engine/extra_runtimes.json`. The checksum proves that it is the listed file, not that the file is harmless. The
+`arty_engine/extra_runtimes.json` before anything is unpacked. Unpacking refuses paths that leave the folder, links,
+device files and more than 16 GB. The checksum proves that it is the listed file, not that the file is harmless. The
 same limits on loopback callers and proxies apply as for the load test below.
 
 A program you installed yourself is only taken from `extra_runtime_paths` in engine.json, never from a request, and only

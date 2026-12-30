@@ -372,7 +372,8 @@ a restricted one also has `"restricted": true`, installed or not.
 and `why`) and `runtimes`. Each runtime has `id`, `name`, `version`, `licence`, `licence_notice`, `official_project`,
 `download_mb` (null when the project lists none for this machine), `requirements` (`needs`, `has`, `status` as `met`,
 `not met` or `not sure`, `source`, `read_on`), `not_stated`, `reads` (kinds of model files), `can_run`, `greyed_out`, `why_not`, `can_be_installed`,
-`install_note`, `installed`, `start_note`, `models` that use it and `went_back` (model and reason)
+`install_note`, `installed`, `start_note`, `models` that use it, `measured` (model and what was measured), `not_measured`
+(models it was picked for that still wait for a comparison) and `went_back` (model and reason)
 ([how it works](configuration.md#extra-runtimes)). With `?model=<model>`, or `model` in the `check` below, a runtime that
 can't read that model's file is greyed out too.
 
@@ -382,10 +383,11 @@ can't read that model's file is greyed out too.
 |---|---|
 | `{"action": "check"}` | Reads the hardware again and answers with the list |
 | `{"action": "install", "id": "extra-3", "agreed": true}` | Installs one. Without `agreed` true it answers 428 with the size and the licence to show, and downloads nothing. 409 when this machine cannot run it, nothing is pinned or it is already there; 502 when the download fails or is not the pinned one; 507 when the disk is too full |
-| `{"action": "use", "id": "extra-3", "model": "<model>"}` | The model runs on it from its next load; 409 with the reason when it can't |
+| `{"action": "use", "id": "extra-3", "model": "<model>"}` | Notes the pick; the model stays on the normal runtime until `measure` finds this one faster. 409 with the reason when it can't run there |
+| `{"action": "measure", "id": "extra-3", "model": "<model>"}` | Compares both runtimes and answers when it is done, which can take long. The model runs on the extra one from its next load when `helps` is true, otherwise on the normal one; `why` says it in words, `kinds` has the speeds, and `interrupted` says what stopped it, with nothing recorded. 409 while a model answers or another test runs, 400 for a remote model |
 | `{"action": "normal", "model": "<model>"}` | The model runs on the normal runtime again |
 
-`install` and `use` answer 403 while `extra_runtimes` is not `true` in engine.json. With
+`install`, `use` and `measure` answer 403 while `extra_runtimes` is not `true` in engine.json. With
 [`api_keys`](configuration.md#api-keys) set, both routes need a key with `manage`.
 
 ## Model names

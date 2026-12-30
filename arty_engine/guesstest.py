@@ -130,12 +130,12 @@ def post(runner: Runner, body: dict) -> dict:
         return json.loads(response.read())
 
 
-def ask_together(pool: RunnerPool, runner: Runner, bodies: list) -> list:
+def ask_together(pool: RunnerPool, runner: Runner, bodies: list, send=post) -> list:
     replies: list = [None] * len(bodies)
 
     def ask(position: int) -> None:
         try:
-            replies[position] = post(runner, bodies[position])
+            replies[position] = send(runner, bodies[position])
         except REQUEST_FAILURES as error:
             replies[position] = error
 
@@ -161,36 +161,36 @@ def own_memory_mb(pid: int) -> int | None:
         return None
 
 
-def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int, times_thinking: bool) -> dict:
+def run_arm(pool: RunnerPool, plan, run: int, estimate: int, slots: int, times_thinking: bool, send=post) -> dict:
     thinks = "thinking" in plan.model.capabilities
     with pool._test_runner(plan, estimate) as runner:
-        ask_together(pool, runner, [chat(prompt_for(THROWN_AWAY_KIND, ALL_RUNS + run), thinks)])
+        ask_together(pool, runner, [chat(prompt_for(THROWN_AWAY_KIND, ALL_RUNS + run), thinks)], send)
         chats = {kind: chat(prompt_for(kind, run), thinks) for kind in KIND_PROMPTS}
         if thinks and times_thinking:
             chats.update(thinking_chats(run))
-        replies = {kind: ask_together(pool, runner, [body])[0] for kind, body in chats.items()}
+        replies = {kind: ask_together(pool, runner, [body], send)[0] for kind, body in chats.items()}
         timings = {kind: reply["timings"] for kind, reply in replies.items()}
         measured = {"speeds": {kind: found["predicted_per_second"] for kind, found in timings.items()},
                     "drafted": {kind: found.get("draft_n", 0) for kind, found in timings.items()},
                     "accepted": {kind: found.get("draft_n_accepted", 0) for kind, found in timings.items()},
                     "written": {kind: found.get("predicted_n") for kind, found in timings.items()},
                     "texts": {kind: said(reply) for kind, reply in replies.items()}}
-        checks = run_checks(pool, runner, slots) if run == 0 else {}
+        checks = run_checks(pool, runner, slots, send) if run == 0 else {}
         return {**measured, "checks": checks, "card_mb": runner.vram_mb() or None, "ram_mb": own_memory_mb(runner.process.pid)}
 
 
-def run_checks(pool: RunnerPool, runner: Runner, slots: int) -> dict:
+def run_checks(pool: RunnerPool, runner: Runner, slots: int, send) -> dict:
     capabilities = runner.plan.model.capabilities
     asked = {name: [body] for name, body in feature_checks(capabilities).items()}
     if slots > 1:
         asked["several slots"] = [chat(prompt_for(kind, TOGETHER_RUN), "thinking" in capabilities)
                                   for kind in list(KIND_PROMPTS)[:slots]]
-    return {name: answers_or_none(pool, runner, bodies) for name, bodies in asked.items()}
+    return {name: answers_or_none(pool, runner, bodies, send) for name, bodies in asked.items()}
 
 
-def answers_or_none(pool: RunnerPool, runner: Runner, bodies: list) -> list | None:
+def answers_or_none(pool: RunnerPool, runner: Runner, bodies: list, send) -> list | None:
     try:
-        return [said(reply) for reply in ask_together(pool, runner, bodies)]
+        return [said(reply) for reply in ask_together(pool, runner, bodies, send)]
     except REQUEST_FAILURES as error:
         log.warning("a check of %s failed: %s", runner.name, error)
         return None
@@ -360,7 +360,8 @@ def worth_of(found: dict) -> tuple[bool, float]:
     return found["helps"], sum(gains) / len(gains) if gains else -math.inf
 
 
-def compared(arm, without: LaunchPlan, with_types: dict[str, LaunchPlan], judge=judged) -> dict[str, dict]:
+def compared(arm, without: LaunchPlan, with_types: dict[str, LaunchPlan], judge=judged,
+             first_arm: str = "without guessing") -> dict[str, dict]:
     name = without.model.name
     rounds: dict[str, list] = {kind: [] for kind in with_types}
     failed: dict[str, dict] = {}
@@ -368,14 +369,14 @@ def compared(arm, without: LaunchPlan, with_types: dict[str, LaunchPlan], judge=
         try:
             plain = arm(without, run)
         except REQUEST_FAILURES as error:
-            raise LoadError(f"{name} could not be measured without guessing: {error}") from error
+            raise LoadError(f"{name} could not be measured {first_arm}: {error}") from error
         for kind in [kind for kind in with_types if kind not in failed]:
             try:
                 rounds[kind].append((plain, arm(with_types[kind], run)))
             except LoadAborted:
                 raise
             except (LoadError, *REQUEST_FAILURES) as error:
-                log.warning("guessing ahead with %s failed for %s: %s", kind, name, error)
+                log.warning("measuring %s with %s failed: %s", name, kind, error)
                 failed[kind] = {"helps": False, "why": FAILED}
         if len(failed) == len(with_types):
             break

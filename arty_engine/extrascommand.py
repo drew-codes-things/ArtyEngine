@@ -6,7 +6,8 @@ import urllib.request
 
 from .config import load_config
 from .extracheck import MET
-from .extras import ExtraError, ExtraRuntimes
+from .extras import NOT_MEASURED, ExtraError, ExtraRuntimes
+from .guesstest import WHOLE_TEST_TIMEOUT_SECONDS
 from .keys import client_headers
 from .rename import error_text
 
@@ -33,6 +34,10 @@ def report(listing: dict) -> None:
             print(f"  its project gives no number for: {', '.join(entry['not_stated'])}")
         for note in filter(None, dict.fromkeys((entry["install_note"], entry["start_note"]))):
             print(f"  note: {note}")
+        for model, why in entry["measured"].items():
+            print(f"  {model}: {why}")
+        for model in entry["not_measured"]:
+            print(f"  {model}: {NOT_MEASURED}")
         for model, why in entry["went_back"].items():
             print(f"  {model} went back to the normal runtime: {why}")
     best = listing["best_pick"]
@@ -58,14 +63,24 @@ def install(extras: ExtraRuntimes, runtime_id: str, agreed: bool) -> None:
         if not agrees("Install it"):
             raise ExtraError(409, "nothing was downloaded") from question
         extras.install(runtime_id, True)
-    print(f"installed {runtime_id}; every model stays on the normal runtime until you pick this one for it")
+    print(f"installed {runtime_id}; every model stays on the normal runtime until measure finds this one faster for it")
 
 
-def ask_engine(base_url: str, body: dict) -> dict:
+def ask_engine(base_url: str, body: dict, timeout_seconds: int = TIMEOUT_SECONDS) -> dict:
     request = urllib.request.Request(f"{base_url.rstrip('/')}{ROUTE}", data=json.dumps(body).encode(),
                                      headers=client_headers(), method="POST")
-    with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS) as response:
+    with urllib.request.urlopen(request, timeout=timeout_seconds) as response:
         return json.loads(response.read())
+
+
+def measure(base_url: str, body: dict) -> int:
+    answer = ask_engine(base_url, body, WHOLE_TEST_TIMEOUT_SECONDS)
+    if answer["interrupted"]:
+        print(f"{answer['model']}: stopped, nothing was recorded: {answer['interrupted']}")
+        return 1
+    print(f"{answer['model']} runs on {answer['runtime'] if answer['helps'] else 'the normal runtime'} from its next load; "
+          f"{answer['runtime']} was {answer['why']}")
+    return 0
 
 
 def main(argv: list[str]) -> int:
@@ -78,17 +93,23 @@ def main(argv: list[str]) -> int:
     installing = actions.add_parser("install", help="download one, after showing its size and licence and asking")
     installing.add_argument("id")
     installing.add_argument("--yes", action="store_true", help="agree to the size and the licence without being asked")
-    using = actions.add_parser("use", help="run a model on an installed one; the engine must be running")
-    using.add_argument("id")
-    using.add_argument("model")
+    for action, meaning in (("use", "pick an installed one for a model; it runs there once measure finds it faster"),
+                            ("measure", "compare an installed one with the normal runtime for a model and keep it only when it is "
+                                        "clearly faster; unloads idle models, and any request stops it")):
+        using = actions.add_parser(action, help=meaning)
+        using.add_argument("id")
+        using.add_argument("model")
     actions.add_parser("normal", help="run a model on the normal runtime again").add_argument("model")
     arguments = parser.parse_args(argv)
     try:
         config = load_config(arguments.config)
-        if arguments.action in ("use", "normal"):
+        if arguments.action in ("use", "normal", "measure"):
             body = {key: value for key, value in vars(arguments).items() if key in ("action", "id", "model")}
-            answer = ask_engine(arguments.engine or f"http://{config.listen}", body)
-            print(f"{answer['model']} runs on {answer['runtime']} from its next load")
+            base_url = arguments.engine or f"http://{config.listen}"
+            if arguments.action == "measure":
+                return measure(base_url, body)
+            answer = ask_engine(base_url, body)
+            print(answer.get("note") or f"{answer['model']} runs on {answer['runtime']} from its next load")
         elif arguments.action == "install":
             install(ExtraRuntimes(config), arguments.id, arguments.yes)
         else:

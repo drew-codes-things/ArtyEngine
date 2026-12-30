@@ -631,14 +631,15 @@ on its own.
 ```bash
 python3 -m arty_engine extras
 python3 -m arty_engine extras install extra-3
-python3 -m arty_engine extras use extra-3 example-model:8b
+python3 -m arty_engine extras measure extra-3 example-model:8b
 python3 -m arty_engine extras normal example-model:8b
 ```
 
-**State of this version.** None can be installed from here yet: `extra-2` and `extra-3` still need the size and the
-checksum of their downloads in the list, `extra-1` publishes no checksum, and `extra-4` is set up by hand and only listed.
-The first three can be used once you installed them yourself and gave their path in engine.json. Their start commands
-follow the projects' own pages and were never tried with the real programs.
+**State of this version.** The downloads of `extra-1`, `extra-2` and `extra-3` are pinned to one version with their size and
+SHA-256. Only `extra-1` can be installed from here. The downloads of `extra-2` and `extra-3` hold just the part that
+computes; the rest comes from an installer of their own that this engine can't check, so install those yourself and give their path in
+engine.json. `extra-4` is set up by hand and only listed. The start commands follow the projects' own pages, and neither
+they nor the downloads were ever tried with the real programs.
 
 ```json
 "extra_runtimes": true,
@@ -673,9 +674,22 @@ follow the projects' own pages and were never tried with the real programs.
   model's file. `extra-1` reads only its own format, which the engine's store does not hold, so no stored model can use it.
 - **The best pick** is one runtime that meets every requirement and can be installed from here, one the engine can start
   before one it can't. When there is none, the list says that the normal runtime stays the best choice.
+- **Faster, or not used.** A runtime only gets a model after a comparison on this machine. `extras measure` loads the
+  model six times on the normal runtime, as it would load there with its tuning and its guessing, and six times on the
+  extra one, by turns, with the same context, and asks the same questions as [`guess-test`](#measuring). It times whole
+  answers by its own clock. The rules are the same too: 10% faster in one kind of text in both measurements,
+  by more than the spread of the runs, no loss over 3% in another, and the same answers at temperature 0, also for
+  structured answers, a grammar, tool calls and thinking. A tie goes to the normal runtime. A model that the normal
+  runtime twice fails to start stays on the extra one when that one answers. It unloads idle models, is refused while a model answers, and a request stops it with
+  nothing recorded. `extras use` only notes the pick: the model stays on the normal runtime until it is measured.
+- **What a comparison counts for.** The model and its file, the card, the driver, both runtimes, the settings, the engine
+  version and the context. When one changes, the model goes back to the normal runtime until it is measured again. A request with another
+  context runs on the normal runtime and changes nothing else.
 - **Installing** needs `"extra_runtimes": true`, asks first with the size and the licence, and takes only the pinned
   version from the project's own releases, checked against the pinned SHA-256. An entry without a pinned version and
-  checksum for this machine is shown but can't be installed. The files go to `extra/<id>-<version>` in the runtime
+  checksum for this machine, or whose download is not the whole program, is shown with the reason but can't be installed.
+  A download with another checksum is deleted before anything is unpacked. An archive that holds a path outside its
+  folder, a link or a device file, or that unpacks to more than 16 GB or more than the disk has free, is refused. The files go to `extra/<id>-<version>` in the runtime
   folder; remove that folder to uninstall it.
 - **Starting.** Every start gets a free port, a new random key and only this machine's own address. A key or a settings file
   goes through a file only the engine's user can read, deleted when loading ends; `extra-1` and `extra-2` take the key only
@@ -691,7 +705,7 @@ follow the projects' own pages and were never tried with the real programs.
 - **Going back.** When an extra runtime does not start, does not answer a first short chat after loading, or stops
   answering during a request, the model goes back to the normal runtime, the request is answered there when no part of
   the answer was sent yet, and the engine log says so once. The list keeps the reason under `went_back`; the model stays
-  on the normal runtime until you pick the extra one again. A runtime that hangs while loading is given
+  on the normal runtime until you measure the extra one again. A runtime that hangs while loading is given
   `load_timeout_seconds` first. An error answer to a single request does not count as a failure of the runtime.
 - Only plain chat models can use one: no embeddings, no image projector, no adapters. Only chats are answered
   (`/api/chat`, `/api/generate` without `raw` or `suffix`, `/v1/chat/completions`); everything else that needs the
@@ -699,7 +713,8 @@ follow the projects' own pages and were never tried with the real programs.
   `gpu_layers` and `extra_args` are not passed on.
 
 The list is `arty_engine/extra_runtimes.json`. Every requirement there names the page of the official project it comes
-from and the day it was read. A download whose `url`, `size_bytes` or `sha256` says `needs pinning` is refused until all
+from and the day it was read. A download may say what it `lacks`, which keeps it from being installed, or what is left to
+do `afterwards`. A download whose `url`, `size_bytes` or `sha256` says `needs pinning` is refused until all
 three are filled in. An entry can be started once it has a `launch` with the `binaries` (one per system) inside its folder
 and its `arguments`, and if it needs them a `script` and the `settings` the engine writes as JSON. `{model}`, `{name}`,
 `{port}`, `{context}`, `{context_k}` (such as `32k`, rounded up) and `{key}` are filled in in both, `{key_file}`,

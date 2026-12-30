@@ -32,7 +32,7 @@ from .expertcache import ExpertCacheOptions
 from .extras import KEY_ENDING, ExtraRuntimes, needed_environment
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
-from .guessahead import NO_ROOM_FOR_BOTH, Guess, GuessAhead, installed_server
+from .guessahead import (CHANGED_PARTS, NO_ROOM_FOR_BOTH, PLACE_PARTS, Guess, GuessAhead, changed_parts, installed_server)
 from .keys import EVERYBODY, OWNER, caller_of
 from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
@@ -82,7 +82,7 @@ REFUSED_SPLITS_FILE = "refused_splits.json"
 MEASURE_POLL_SECONDS = 0.1
 FIRST_ANSWER_TIMEOUT_SECONDS = 120
 WARM, TEST, HELD = "warm", "test", "held"
-LOAD_TEST, GUESS_TEST, TUNING = "load test", "guess test", "tuning"
+LOAD_TEST, GUESS_TEST, TUNING, RUNTIME_TEST = "load test", "guess test", "tuning", "runtime test"
 UNRESTRICTED = ""
 LOADED, BUSY, NO_ROOM = "loaded", "busy", "no room"
 TOOL_TO_JSON = re.compile(r"\btool\s*\|\s*tojson(?:\(((?:[^()]|\([^()]*\))*)\))?")
@@ -652,10 +652,41 @@ class RunnerPool:
 
     def plan(self, model: Model, ctx: int | None, cpu_only: bool = False, load_options: dict | None = None) -> LaunchPlan:
         cpu_only = cpu_only or self.backend.runs_everything_on_the_cpu
+        extra = self.extras.chosen_for(model, cpu_only, self.resolve_name)
+        if extra:
+            plan = self.plan_on(extra, model, ctx, cpu_only, load_options)
+            if self._is_measured_for(plan):
+                return plan
+        return self.plan_on(self.normal_runtime_of(model), model, ctx, cpu_only, load_options)
+
+    def normal_runtime_of(self, model: Model) -> str:
+        return self.config.settings_for(model.name, self.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+
+    def measured_place(self, plan: LaunchPlan) -> dict | None:
+        name = self.normal_runtime_of(plan.model)
+        found = self.guesses.identity(replace(plan, runtime_name=name, runtime=self._configured_runtime(name)))
+        place = self.guesses.place(plan)
+        try:
+            return {**found, **place, "extra": self.extras.stamp_of(plan.runtime_name)} if found and place else None
+        except OSError:
+            return None
+
+    def _is_measured_for(self, plan: LaunchPlan) -> bool:
+        measurement = self.extras.measurement_of(plan.model.name, self.resolve_name)
+        place = self.measured_place(plan) if measurement else None
+        if place is None:
+            return False
+        changed = changed_parts(measurement["identity"], place, {**CHANGED_PARTS, **PLACE_PARTS, "extra": "extra runtime"})
+        if changed and changed != [PLACE_PARTS["context"]]:
+            self.extras.go_back(plan.model.name, plan.runtime_name, f"the measurement is void because the {' and the '.join(changed)} "
+                                "changed", self.resolve_name)
+        return not changed
+
+    def plan_on(self, runtime_name: str, model: Model, ctx: int | None, cpu_only: bool = False,
+                load_options: dict | None = None) -> LaunchPlan:
         settings = self.config.settings_for(model.name, self.resolve_name)
         resolve = self.resolve_name
         speculative = SpeculativeSettings() if model.is_embedding or cpu_only else self.config.speculative_for(model.name, resolve)
-        runtime_name = self.extras.chosen_for(model, cpu_only, resolve) or settings.get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
         sized_by = without_expert_cache(settings) if self.extras.is_extra(runtime_name) else settings
         chosen = self._choose_context(model, ctx, sized_by, speculative, cpu_only, dict(load_options or {}))
         ctx = chosen.ctx
@@ -1301,7 +1332,7 @@ class RunnerPool:
     @contextmanager
     def _test_turn(self, test: str, prepare: Callable[[], None] = lambda: None):
         if not self.test_lock.acquire(blocking=False):
-            raise LoadTestRefused("a load test, a guess test or a tuning is already running")
+            raise LoadTestRefused("a load test, a guess test, a runtime test or a tuning is already running")
         try:
             prepare()
             if not self.load_lock.acquire(timeout=STOP_GRACE_SECONDS):
@@ -1314,7 +1345,7 @@ class RunnerPool:
             self.test_lock.release()
 
     def _plan_on_its_normal_runtime(self, model: Model) -> LaunchPlan:
-        name = self.config.settings_for(model.name, self.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
+        name = self.normal_runtime_of(model)
         return LaunchPlan(model=model, ctx=0, speculative=SpeculativeSettings(), runtime=self._configured_runtime(name),
                           runtime_name=name)
 
@@ -1408,6 +1439,8 @@ class RunnerPool:
     @contextmanager
     def _test_runner(self, plan: LaunchPlan, estimate: int):
         runner = self._launch_test(replace(self._without_what_is_refused(plan), purpose=TEST), estimate)
+        if runner.is_extra:
+            self._check_it_answers(runner)
         with self.state:
             self.loading[id(runner)] = runner
         try:
@@ -1544,6 +1577,11 @@ class RunnerPool:
         largest = max(kinds, key=lambda kind: KV_BYTES_PER_ELEMENT.get(kind, UNKNOWN_CACHE_TYPE_BYTES))
         return self._sizing_inputs(plan.model, {**run, "kv_cache_type": largest}, self._cache_shapes(plan.model, run, plan.guessing),
                                    self._weights_mb(plan.model, plan.guessing), reading, plan.cpu_only)
+
+    def as_it_would_load(self, plan: LaunchPlan) -> LaunchPlan:
+        plan = self._with_guess_and_slots(plan)
+        plan = self._with_tuned(plan, self._tuned_choice(plan))
+        return replace(plan, thread_choice=self._thread_choice(plan))
 
     def _shortage(self, plan: LaunchPlan, settings: dict) -> str:
         inputs = self._inputs_with(plan, settings)

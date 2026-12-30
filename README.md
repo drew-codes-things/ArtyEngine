@@ -73,7 +73,8 @@ is published as release `runtime-b12110`.
   shows which runtime each loaded model runs on ([docs/configuration.md](docs/configuration.md#a-second-runtime-for-some-models)).
 - **Extra runtimes, off by default.** `python3 -m arty_engine extras` lists other projects' runtimes with what each one
   needs, what this machine has and the reason when it cannot be picked. One is only downloaded after you agree to its
-  size and licence, and a model whose extra runtime fails goes back to the normal one
+  size and licence and checked against a pinned SHA-256. A model runs on one only while it is measured faster on this
+  machine, and goes back to the normal one when it fails
   ([docs/configuration.md](docs/configuration.md#extra-runtimes)).
 - **VRAM budget swapping.** Before a model loads, the engine estimates what it needs (weights, KV cache, overhead)
   and unloads the least recently used idle models until it fits `vram_budget_mb` and the card's free memory.

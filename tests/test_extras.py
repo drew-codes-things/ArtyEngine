@@ -17,7 +17,8 @@ from arty_engine.runner import FOREVER, LoadAborted, LoadError, RunnerPool
 from arty_engine.runtime import RuntimeInstallError
 from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
-from extra_helpers import LAUNCH, SERVER, Served, entry_of, list_accounts, machine, needs, package_of, tarred, zipped
+from extra_helpers import (LAUNCH, SERVER, Served, entry_of, every_pick_counts_as_measured, list_accounts, machine, needs, package_of,
+                           tarred, zipped)
 from fake_runner import FakeLauncher
 from fake_store import build_store
 
@@ -28,6 +29,8 @@ ARCHIVE = zipped(FILES)
 ANSWER = {"json": {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "ok"}}]}}
 CHAT = {"/v1/chat/completions": lambda body: ANSWER}
 MODEL, OTHER = "qwen3:14b", "looker:9b"
+
+__all__ = ["every_pick_counts_as_measured"]
 
 
 @pytest.fixture(autouse=True)

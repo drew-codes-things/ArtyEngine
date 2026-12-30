@@ -1,0 +1,321 @@
+import json
+import logging
+import os
+import threading
+import time
+
+import pytest
+
+from arty_engine import extrascommand, guessahead, guesstest, runner, runtimetest
+from arty_engine.config import Config
+from arty_engine.extrainstall import folder_of
+from arty_engine.extras import CHOICES_FILE, ExtraError
+from arty_engine.gpu import GpuMemory
+from arty_engine.remote import RemoteModel
+from arty_engine.runner import FOREVER, LoadError, LoadTestRefused, RunnerPool
+from arty_engine.store import ModelStore
+from engine_harness import RunningEngine, error_of, http_json
+from extra_helpers import SERVER
+from fake_runner import FakeProcess
+from fake_store import build_store
+from test_extras import (MODEL, change, config_file, extras_on, folders_need_no_sync, is_extra_launch, new_files_are_closed_to_others,
+                         settings, went_back)
+from test_guessahead import fake_runtimes_that_stop_at_once, fake_the_machine, runtime_binary
+
+__all__ = ["fake_runtimes_that_stop_at_once", "folders_need_no_sync", "new_files_are_closed_to_others"]
+
+pytestmark = [pytest.mark.usefixtures("fake_runtimes_that_stop_at_once"), pytest.mark.time_limit(90)]
+
+RUNTIME = "extra-1"
+NORMAL, EXTRA = "normal", "extra"
+WORDS = 50
+
+
+class Clock:
+    def __init__(self):
+        self.now = 1000.0
+        self.lock = threading.Lock()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def pass_by(self, seconds: float) -> None:
+        with self.lock:
+            self.now += seconds
+
+
+class TwoRuntimes:
+    def __init__(self, clock, extra=2.0, normal=1.0, text=lambda kind, prompt: "same answer", failing=(), written=None):
+        self.clock, self.seconds, self.text, self.failing = clock, {NORMAL: 1 / normal, EXTRA: 1 / extra}, text, failing
+        self.written = written or {NORMAL: WORDS, EXTRA: WORDS}
+        self.launched, self.kinds, self.before_an_answer = [], [], lambda kind: None
+
+    def __call__(self, arguments, **kwargs):
+        kind = EXTRA if is_extra_launch(arguments) else NORMAL
+        self.kinds.append(kind)
+        if kind in self.failing:
+            return FakeProcess(arguments, {}, fail=True)
+        process = FakeProcess(arguments, {"/v1/chat/completions": lambda body: self.answer(kind, body)})
+        self.launched.append(process)
+        return process
+
+    def answer(self, kind, body):
+        self.before_an_answer(kind)
+        seconds = self.seconds[kind]
+        self.clock.pass_by(seconds() if callable(seconds) else seconds)
+        message = {"role": "assistant", "content": self.text(kind, body["messages"][0]["content"])}
+        return {"json": {"choices": [{"finish_reason": "stop", "message": message}], "usage": {"completion_tokens": self.written[kind]}}}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    found = Clock()
+    monkeypatch.setattr(runtimetest, "time", type("Time", (), {"monotonic": staticmethod(found.monotonic), "time": staticmethod(time.time)}))
+    return found
+
+
+def pool_with(tmp_path, launcher, **changes):
+    if not (tmp_path / "other").exists():
+        build_store(tmp_path / "other")
+    config = Config(**{"store": str(tmp_path / "own"), "model_roots": [str(tmp_path / "other")], "load_overhead_mb": 100, "auto_ctx": False,
+                       **settings(tmp_path), "runner_binary": str(runtime_binary(tmp_path)), **changes})
+    pool = RunnerPool(config, ModelStore(config.roots), launcher=launcher, memory=lambda: GpuMemory(total_mb=12288, used_mb=0))
+    fake_the_machine(pool)
+    pool.guesses.read_driver = lambda backend: "590.10"
+    pool.extras = extras_on(tmp_path)
+    if not pool.extras.is_installed(pool.extras.catalogue[RUNTIME]):
+        pool.extras.install(RUNTIME, True)
+    return pool
+
+
+def compare(pool):
+    return runtimetest.measure(pool, pool.store.get(MODEL), RUNTIME)
+
+
+def load(pool, ctx=None) -> str:
+    loaded, _ = pool.acquire(pool.store.get(MODEL), ctx)
+    pool.release(loaded, FOREVER)
+    pool.unload(MODEL)
+    return loaded.plan.runtime_name
+
+
+def choose_by_file(pool, tmp_path, choice: dict) -> None:
+    (tmp_path / "state").mkdir(exist_ok=True)
+    (tmp_path / "state" / CHOICES_FILE).write_text(json.dumps({"models": {MODEL: choice}}))
+    pool.extras = extras_on(tmp_path)
+
+
+def shown(pool) -> dict:
+    return pool.extras.listing()["runtimes"][0]
+
+
+def test_a_pick_alone_does_not_move_the_model(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    assert "not measured" in pool.extras.use(RUNTIME, pool.store.get(MODEL))["note"]
+    assert load(pool) == "default" and shown(pool)["not_measured"] == [MODEL] and shown(pool)["models"] == [] and went_back(pool) == {}
+
+
+def test_a_runtime_that_is_clearly_faster_is_used_from_then_on(tmp_path, clock):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher)
+    result = compare(pool)
+    assert launcher.kinds == [NORMAL, EXTRA] * guesstest.ALL_RUNS and result["recorded"] and result["helps"]
+    assert result["kinds"]["free chat"]["gain"] == pytest.approx(1.0) and load(pool) == RUNTIME
+    assert shown(pool)["models"] == [MODEL] and shown(pool)["measured"] == {MODEL: result["why"]}
+    assert load(pool_with(tmp_path, TwoRuntimes(clock))) == RUNTIME
+
+
+def test_both_runtimes_get_the_same_context_and_questions(tmp_path, clock):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher, model_settings={MODEL: {"ctx": 5000}})
+    assert compare(pool)["context_length"] == 5000
+    normal, extra = launcher.launched[:2]
+    asked = [[request["body"] for request in process.server.requests if request["body"].get("max_tokens") == guesstest.ANSWER_TOKENS]
+             for process in (normal, extra)]
+    assert normal.arguments[normal.arguments.index("-c") + 1] == "5000" and asked[0] and sorted(map(json.dumps, asked[0])) == sorted(map(json.dumps, asked[1]))
+    assert {body["temperature"] for body in asked[0]} == {0}
+
+
+@pytest.mark.parametrize("changes, why", [
+    ({"extra": 1.0}, "it needs +10%"), ({"extra": 1.05}, "it needs +10%"),
+    ({"text": lambda kind, prompt: kind}, "the answers at temperature 0 were not the same"),
+    ({"failing": (EXTRA,)}, "the runtime failed with it"),
+    ({"written": {NORMAL: WORDS, EXTRA: 5 * WORDS}, "extra": 1.0}, "it needs +10%"),
+    ({"written": {NORMAL: WORDS, EXTRA: 0}}, "the runtime failed with it"),
+], ids=["a tie", "hardly faster", "other answers", "does not start", "counts more words", "counts no words"])
+def test_a_runtime_that_does_not_win_goes_back_to_the_normal_one(tmp_path, clock, changes, why):
+    pool = pool_with(tmp_path, TwoRuntimes(clock, **changes))
+    result = compare(pool)
+    assert not result["helps"] and why in result["why"]
+    assert load(pool) == "default" and went_back(pool) == {MODEL: result["why"]} and shown(pool)["measured"] == {}
+
+
+def test_a_gain_smaller_than_the_spread_does_not_count(tmp_path, clock):
+    launcher = TwoRuntimes(clock)
+    launcher.seconds[EXTRA] = lambda: (0.5, 0.87, 0.87)[launcher.kinds.count(EXTRA) % 3]
+    pool = pool_with(tmp_path, launcher)
+    result = compare(pool)
+    assert not result["helps"] and all(found["spread"] > found["gain"] > 0.1 for found in result["kinds"].values())
+
+
+def test_a_model_only_the_other_runtime_can_run_stays_there(tmp_path, clock):
+    launcher = TwoRuntimes(clock, failing=(NORMAL,))
+    pool = pool_with(tmp_path, launcher)
+    result = compare(pool)
+    assert result["helps"] and "the normal runtime cannot run this model" in result["why"] and launcher.kinds == [NORMAL, NORMAL, EXTRA]
+    assert load(pool) == RUNTIME
+
+
+def test_a_model_no_runtime_can_run_is_not_given_to_the_other_one(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock, failing=(NORMAL, EXTRA)))
+    assert not compare(pool)["helps"] and MODEL in went_back(pool)
+
+
+def test_a_normal_runtime_that_failed_only_once_decides_nothing(tmp_path, clock):
+    launcher = TwoRuntimes(clock, failing=[NORMAL])
+    pool = pool_with(tmp_path, launcher)
+    start = pool.launcher
+
+    def recovers(arguments, **kwargs):
+        process = start(arguments, **kwargs)
+        launcher.failing = ()
+        return process
+    pool.launcher = recovers
+    with pytest.raises(LoadError, match="only the second time"):
+        compare(pool)
+    assert pool.extras.choices == {}
+
+
+def touch_the_program(pool, monkeypatch):
+    os.utime(folder_of(pool.extras.catalogue[RUNTIME], pool.extras.folder) / SERVER, ns=(1, 1))
+
+
+@pytest.mark.parametrize("change, named", [
+    (lambda pool, monkeypatch: os.utime(pool.store.get(MODEL).model_path, ns=(1, 1)), "model file"),
+    (lambda pool, monkeypatch: setattr(pool.guesses, "cards", ["another card"]), "card"),
+    (lambda pool, monkeypatch: setattr(pool.guesses, "read_driver", lambda backend: "600.1"), "driver"),
+    (lambda pool, monkeypatch: monkeypatch.setattr(guessahead, "VERSION", "99"), "engine version"),
+    (lambda pool, monkeypatch: os.utime(pool.config.runner_binary, ns=(1, 1)), "runtime version"),
+    (touch_the_program, "extra runtime"),
+])
+def test_a_change_of_what_it_was_measured_for_sends_the_model_back(tmp_path, clock, monkeypatch, caplog, change, named):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    compare(pool)
+    change(pool, monkeypatch)
+    with caplog.at_level(logging.WARNING):
+        assert load(pool) == load(pool) == "default"
+    assert f"void because the {named} changed" in went_back(pool)[MODEL] and caplog.text.count("went back to the normal runtime") == 1
+
+
+def test_another_context_runs_on_the_normal_runtime_and_the_measured_one_still_counts(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    compare(pool)
+    assert load(pool, 2048) == "default" and went_back(pool) == {} and load(pool) == RUNTIME
+
+
+def test_a_measured_runtime_that_fails_later_goes_back(tmp_path, clock):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher)
+    compare(pool)
+    launcher.failing = (EXTRA,)
+    assert load(pool) == "default" and MODEL in went_back(pool)
+    launcher.failing = ()
+    assert load(pool) == "default"
+
+
+def test_a_choice_kept_by_an_older_version_waits_for_a_measurement(tmp_path, clock):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    choose_by_file(pool, tmp_path, {"runtime": RUNTIME, "went_back": ""})
+    assert load(pool) == "default" and shown(pool)["not_measured"] == [MODEL]
+
+
+@pytest.mark.parametrize("measurement", ["yes", {"helps": True}, {"helps": False, "why": "", "identity": {}}])
+def test_a_broken_measurement_is_not_believed(tmp_path, clock, measurement):
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    choose_by_file(pool, tmp_path, {"runtime": RUNTIME, "went_back": "", "measurement": measurement})
+    assert pool.extras.choices == {} and load(pool) == "default"
+
+
+def test_a_runtime_open_without_its_key_is_not_measured(tmp_path, clock, monkeypatch):
+    def open_to_all(*_):
+        raise ValueError("it answers without its key")
+    monkeypatch.setattr(runner, "check_it_is_closed_to_others", open_to_all)
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    assert not compare(pool)["helps"] and load(pool) == "default"
+
+
+def test_a_request_stops_the_comparison_and_nothing_is_kept(tmp_path, clock):
+    launcher, asking = TwoRuntimes(clock), []
+    pool = pool_with(tmp_path, launcher)
+
+    def someone_asks(kind):
+        if kind == EXTRA and not asking:
+            asking.append(threading.Thread(target=lambda: pool.acquire(pool.store.get(MODEL), None), daemon=True))
+            asking[0].start()
+            threading.Event().wait(0.3)
+    launcher.before_an_answer = someone_asks
+    result = compare(pool)
+    asking[0].join(20)
+    assert "a request needed the engine" in result["interrupted"] and pool.extras.choices == {} and pool.holds(MODEL)
+
+
+def test_nothing_is_compared_while_a_model_answers(tmp_path, clock):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher)
+    pool.acquire(pool.store.get(MODEL), None)
+    with pytest.raises(LoadTestRefused, match="answering a request"):
+        compare(pool)
+    assert launcher.kinds == [NORMAL]
+
+
+@pytest.mark.parametrize("prepare, message", [
+    (lambda pool: setattr(pool.extras, "is_on", False), "switched off"),
+    (lambda pool: setattr(pool.extras, "catalogue", {}), "no extra runtime"),
+])
+def test_a_runtime_that_cannot_be_picked_is_not_compared(tmp_path, clock, prepare, message):
+    launcher = TwoRuntimes(clock)
+    pool = pool_with(tmp_path, launcher)
+    prepare(pool)
+    with pytest.raises(ExtraError, match=message):
+        compare(pool)
+    assert launcher.kinds == []
+
+
+@pytest.fixture
+def engine(tmp_path, clock):
+    running = RunningEngine(tmp_path, {}, auto_ctx=False, extra_runtimes=True, runner_binary=str(runtime_binary(tmp_path)))
+    pool = running.engine.pool
+    fake_the_machine(pool)
+    pool.guesses.read_driver = lambda backend: "590.10"
+    pool.launcher = pool.extra_launcher = TwoRuntimes(clock)
+    pool.extras = extras_on(tmp_path)
+    yield running
+    running.close()
+
+
+def test_the_comparison_is_asked_for_through_the_api(engine):
+    assert error_of(lambda: change(engine, action="measure", id=RUNTIME, model=MODEL))[0] == 409
+    change(engine, action="install", id=RUNTIME, agreed=True)
+    assert change(engine, action="measure", id=RUNTIME, model=MODEL)["helps"]
+    assert http_json(f"{engine.url}/api/extra-runtimes")["runtimes"][0]["models"] == [MODEL]
+    engine.engine.remotes.model = lambda name: RemoteModel(name=name, remote="far", upstream="small", capabilities=[])
+    assert error_of(lambda: change(engine, action="measure", id=RUNTIME, model="remote/far/small"))[0] == 400
+    assert error_of(lambda: change(engine, action="measure", id="extra-9", model=MODEL))[0] == 404
+
+
+def test_only_this_machine_may_start_a_comparison(engine, monkeypatch):
+    monkeypatch.setattr("arty_engine.server.is_this_machine", lambda address: False)
+    assert error_of(lambda: change(engine, action="measure", id=RUNTIME, model=MODEL))[0] == 403
+    assert engine.engine.pool.launcher.kinds == []
+
+
+@pytest.mark.parametrize("extra_speed, runs_on", [(2.0, RUNTIME), (1.0, "the normal runtime")])
+def test_the_command_compares_and_says_where_the_model_runs(engine, tmp_path, capsys, extra_speed, runs_on):
+    engine.engine.pool.launcher.seconds[EXTRA] = 1 / extra_speed
+    change(engine, action="install", id=RUNTIME, agreed=True)
+    command = ["--config", config_file(tmp_path), "--engine", engine.url]
+    assert extrascommand.main([*command, "use", RUNTIME, MODEL]) == 0 and "not measured" in capsys.readouterr().out
+    assert extrascommand.main([*command, "measure", RUNTIME, MODEL]) == 0
+    assert f"{MODEL} runs on {runs_on} from its next load" in capsys.readouterr().out
+    extrascommand.report(engine.engine.pool.extras.listing())
+    assert ("used: measured" if runs_on == RUNTIME else "went back to the normal runtime") in capsys.readouterr().out
