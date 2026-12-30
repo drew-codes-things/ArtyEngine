@@ -25,6 +25,7 @@ from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_
                       choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_ram_mb)
 from .scrub import LIBRARY_WORD, UPSTREAM_VARIABLES, hide, line_to_log, scrub, start_scrubbed_log
 from .backend import Backend, resolve_backend
+from .cardchoices import CHOICES_FILE, FROM_FILE, FROM_NOTHING, SET_IN_WORDS, CardChoices, CardSetting, cards_in_words
 from .config import (DEFAULT_RUNTIME_NAME, RELEASE_FOLDER_DEPTH, Config, Runtime, SpeculativeSettings, configured_for,
                      depth_below)
 from .durations import FOREVER, parse_keep_alive
@@ -36,7 +37,7 @@ from .guessahead import (CHANGED_PARTS, NO_ROOM_FOR_BOTH, PLACE_PARTS, Guess, Gu
 from .keys import EVERYBODY, OWNER, caller_of
 from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
-from .model_settings import (AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING, INSIDE_LAYERS,
+from .model_settings import (AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB, FAIL, GUESS_AHEAD, IDLE_SETTING, INSIDE_LAYERS,
                              LIST_SEPARATOR, LOADS_WITH, NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
                              SPLIT_MODE, CardShare, card_shares, expert_cache_refusal, extra_args_refusal, layout_arguments, layout_for,
                              run_arguments, run_settings, sizing_slots, split_layout, split_refusal, whole_split_refusal)
@@ -233,6 +234,10 @@ def gate_slots(asked) -> int:
     return count if count > 0 else MOST_AUTO_SLOTS
 
 
+def is_on_the_same_cards(settings: dict, others: dict) -> bool:
+    return card_shares(settings) == card_shares(others)
+
+
 def lays_out_by_hand(settings: dict, load_options: dict) -> bool:
     return (any(key in settings for key in BY_HAND_SETTINGS) or settings.get("fit") is False
             or "gpu_layers" in load_options or len(card_shares(settings)) > 1)
@@ -262,6 +267,7 @@ class LaunchPlan:
     may_leak_thinking: bool = False
     named_thinking_leaker: bool = False
     settings: dict = field(default_factory=dict)
+    cards_set_by: str = FROM_FILE
     load_options: dict = field(default_factory=dict)
     workers: tuple = ()
     slot_dir: Path | None = None
@@ -653,6 +659,7 @@ class RunnerPool:
         self.drop_cache = drop_cache or (loadmode.drop_from_cache if hasattr(os, "posix_fadvise") else None)
         self.state_dir = Path(config.state_dir)
         self.extras = ExtraRuntimes(config)
+        self.card_choices = CardChoices(self.state_dir / CHOICES_FILE)
         self.expert_cache = ExpertCacheOptions(self.backend.name)
         self.records = LoadRecords(self.state_dir / LOAD_TIMES_FILE)
         self.tuning = TuningRecords(self.state_dir / TUNING_FILE)
@@ -682,6 +689,15 @@ class RunnerPool:
                 return plan
         plan = self.plan_on(self.normal_runtime_of(model), model, ctx, cpu_only, load_options)
         return replace(plan, without_measured=without_measured)
+
+    def card_setting(self, name: str) -> CardSetting:
+        return self.card_choices.over(self.config.settings_for(name, self.resolve_name), name, self.resolve_name)
+
+    def card_settings(self) -> dict[str, CardSetting]:
+        named = {parse_name(self.resolve_name(parse_name(name).display)).display
+                 for name in [*self.config.model_settings, *self.card_choices.choices]}
+        found = {name: self.card_setting(name) for name in sorted(named)}
+        return {name: setting for name, setting in found.items() if setting.set_by != FROM_NOTHING or setting.note}
 
     def normal_runtime_of(self, model: Model) -> str:
         return self.config.settings_for(model.name, self.resolve_name).get(RUNTIME_CHOICE, DEFAULT_RUNTIME_NAME)
@@ -722,7 +738,8 @@ class RunnerPool:
 
     def plan_on(self, runtime_name: str, model: Model, ctx: int | None, cpu_only: bool = False,
                 load_options: dict | None = None) -> LaunchPlan:
-        settings = self.config.settings_for(model.name, self.resolve_name)
+        card_setting = self.card_setting(model.name)
+        settings = card_setting.settings
         resolve = self.resolve_name
         speculative = SpeculativeSettings() if model.is_embedding or cpu_only else self.config.speculative_for(model.name, resolve)
         sized_by = without_expert_cache(settings) if self.extras.is_extra(runtime_name) else settings
@@ -735,6 +752,7 @@ class RunnerPool:
             load_options["batch"] = ctx
         plan = LaunchPlan(model=model, ctx=ctx, speculative=speculative, runtime=self._configured_runtime(runtime_name),
                           runtime_name=runtime_name, cpu_only=cpu_only, settings=settings, load_options=load_options,
+                          cards_set_by=card_setting.set_by,
                           slot_dir=self.state_dir / SLOTS_FOLDER / safe_file_name(model.name),
                           extra_args=self.config.extra_args_for(model.name, resolve), capped_from=chosen.capped_from,
                           ctx_origin=chosen.origin, ctx_free_mb=chosen.free_mb, ctx_placement=chosen.placement,
@@ -790,13 +808,16 @@ class RunnerPool:
                       load_options: dict) -> tuple[AutoContext | None, str]:
         if not self.config.auto_sizing:
             return None, ""
+        held = self._held_on_its_earlier_cards(model.name, cpu_only, settings, load_options)
+        if held:
+            return held, ""
         if lays_out_by_hand(settings, load_options):
             return None, LAYOUT_NOTE
-        held = self._held_auto_runner(model.name, cpu_only)
+        held = self._held_auto_runner(model.name, cpu_only, settings)
         if held:
             return held, ""
         with self._wanted_lock(model.name):
-            held = self._held_auto_runner(model.name, cpu_only)
+            held = self._held_auto_runner(model.name, cpu_only, settings)
             if held:
                 return held, ""
             return self._measured_context(model, settings, speculative, cpu_only)
@@ -816,10 +837,18 @@ class RunnerPool:
         finally:
             self.load_lock.release()
 
-    def _held_auto_runner(self, name: str, cpu_only: bool) -> AutoContext | None:
+    def _held_on_its_earlier_cards(self, name: str, cpu_only: bool, settings: dict, load_options: dict) -> AutoContext | None:
         with self.state:
             held = self.runners.get(name)
-            if held and held.alive and held.plan.ctx_origin in SIZED_BY_THE_ENGINE and held.plan.cpu_only == cpu_only:
+            if held is None or held.plan.load_options != load_options or is_on_the_same_cards(held.plan.settings, settings):
+                return None
+            return self._held_auto_runner(name, cpu_only, held.plan.settings)
+
+    def _held_auto_runner(self, name: str, cpu_only: bool, settings: dict) -> AutoContext | None:
+        with self.state:
+            held = self.runners.get(name)
+            if (held and held.alive and held.plan.ctx_origin in SIZED_BY_THE_ENGINE and held.plan.cpu_only == cpu_only
+                    and is_on_the_same_cards(held.plan.settings, settings)):
                 return AutoContext(held.plan.ctx, True, held.plan.ctx_placement, held.plan.ctx_free_mb or 0, held.plan.ctx_note,
                                    held.plan.ctx_origin, held=True)
         return None
@@ -1053,7 +1082,7 @@ class RunnerPool:
         shares = () if cpu_only else card_shares(plan.settings)
         problem = chosen_cards.problem_with(shares, self.cards(), self.backend, os.environ) if shares else ""
         if problem:
-            raise LoadError(f"{plan.model.name} is set to run on chosen cards ({GPU_CHOICE} in model_settings), but {problem}")
+            raise LoadError(f"{plan.model.name} is set to run on chosen cards ({SET_IN_WORDS[plan.cards_set_by]}), but {problem}")
 
     def _room_mb(self, shares: tuple[CardShare, ...]) -> int | None:
         if shares:
@@ -1126,7 +1155,8 @@ class RunnerPool:
                 runner = self._reuse(plan)
                 if runner:
                     return runner, 0.0
-                if plan.ctx_held and not self._is_loaded(model.name):
+                is_outdated = plan.settings != self.card_setting(model.name).settings
+                if is_outdated or (plan.ctx_held and not self._is_loaded(model.name)):
                     continue
                 self._check_chosen_cards(plan, cpu_only)
                 plan = self._on_installed_runtime(plan)
@@ -2595,7 +2625,8 @@ class RunnerPool:
         return self.state_dir / "logs" / f"{safe_file_name(name)}.log"
 
     def _cards_to_split_over(self, plan: LaunchPlan) -> list[gpu.Card]:
-        is_beside_chosen_cards = any(card_shares(settings) for settings in self.config.model_settings.values())
+        is_beside_chosen_cards = (self.card_choices.names_a_card()
+                                  or any(card_shares(settings) for settings in self.config.model_settings.values()))
         return self.cards() if is_beside_chosen_cards and not plan.card_shares and not plan.cpu_only else []
 
     def log_reader(self, name: str) -> LogFileReader:
@@ -2652,6 +2683,8 @@ class RunnerPool:
             arguments = build_arguments(self.config, plan, port, key_file)
         log.info("loading %s (ctx %d, ~%d MiB here%s): %s", plan.model.name, plan.ctx, estimate, on_workers,
                  hide(" ".join(arguments[1:]), api_key))
+        if plan.cards_set_by != FROM_NOTHING and not plan.cpu_only:
+            log.info("%s goes on %s (%s)", plan.model.name, cards_in_words(plan.settings), SET_IN_WORDS[plan.cards_set_by])
         runner = None
         try:
             cards_at_launch = self._cards_to_split_over(plan)

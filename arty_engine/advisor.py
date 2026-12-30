@@ -386,7 +386,7 @@ def advise(engine, request: dict) -> dict:
     installed = installed_from(engine, repo)
     named = installed_model(engine, name)
     settings_name = named.name if named else name
-    settings = engine.config.settings_for(settings_name, engine.resolved_name)
+    settings = engine.pool.card_setting(settings_name).settings
     helpers = {offer.file for offer in offers if offer.helper}
     models = ([named] if named else []) + [model for file, model in installed.items() if file not in helpers]
     ctx, cache_mb, context_note = context_cost(engine, models, settings, asked)
