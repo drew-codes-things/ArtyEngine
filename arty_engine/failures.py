@@ -4,7 +4,7 @@ import re
 from dataclasses import dataclass
 from http import HTTPStatus
 
-from .scrub import failure_to_log
+from .scrub import failure_to_log, json_text_without_chat, without_chat
 from .translate import CONTEXT_OVERFLOW
 
 log = logging.getLogger("arty-engine")
@@ -53,9 +53,9 @@ class Failure:
         return {"message": self.message, **({"type": self.kind} if self.kind else {}), **({"code": self.code} if self.code else {})}
 
 
-def written_out(detail) -> str:
+def written_out(detail, cleaned=lambda detail: detail) -> str:
     try:
-        return json.dumps(detail, ensure_ascii=False)
+        return json.dumps(cleaned(detail), ensure_ascii=False)
     except RecursionError:
         return TOO_DEEP
 
@@ -68,7 +68,7 @@ def keys_in(headers: dict | None) -> set[str]:
 def logged_failure(detail, keys: set[str] = frozenset()) -> Failure:
     told = detail if isinstance(detail, dict) else {"message": detail}
     failure = Failure(plain_kind(told.get("type")), plain_code(told.get("code")), CONTEXT_OVERFLOW in str(told.get("message")))
-    log.warning("the model answered with an error%s: %s", failure.known, failure_to_log(written_out(detail), keys))
+    log.warning("the model answered with an error%s: %s", failure.known, failure_to_log(written_out(detail, without_chat), keys))
     return failure
 
 
@@ -102,5 +102,6 @@ def with_errors_told_plainly(text: str, keys: set[str] = frozenset()) -> str | N
         return None if payload is None else json.dumps(payload)
     except (ValueError, RecursionError):
         told = TOLD_ERROR.search(text)
-        log.warning("the model answered with an error: %s", failure_to_log(told.group(0), keys) if told else NOT_READABLE)
+        log.warning("the model answered with an error: %s",
+                    failure_to_log(json_text_without_chat(told.group(0)), keys) if told else NOT_READABLE)
         return json.dumps({"error": Failure().as_member()})

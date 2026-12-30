@@ -48,6 +48,18 @@ HEADER_VALUE = re.compile(r"((?:(?:authorization|(?<![a-z])o?auth|cookies?|(?<![
 PROMPT_TEXT = re.compile(r"((?:(?:prompt|messages|content|(?<!con)text|input|instructions|documents?|query|suffix|system|user|assistant)"
                          r"(?:[\\\"']*\s*[=:]|\s+[\"'])|(?:request|response|body)\s*[=:]\s*(?=[\[{\"'])"
                          r"|<\|(?:im_start|start_header_id|system|user|assistant)\|>|<start_of_turn>|\[INST\])\s*).*", re.IGNORECASE)
+CHAT_FIELDS = frozenset(("prompt", "messages", "content", "text", "input", "instructions", "document", "documents", "query", "suffix",
+                         "system", "user", "assistant", "request", "body"))
+CHAT_FIELD_IN_JSON = re.compile(rf'("(?:{"|".join(sorted(CHAT_FIELDS))})"\s*:\s*).*', re.DOTALL)
+UNQUOTED_CHAT = re.compile(r"(\bparse input at pos(?:ition)? \d+:\s*|\b(?:prompt|messages|content)\s*[=:]\s*"
+                           r"|<\|(?:im_start|start_header_id|system|user|assistant)\|>|<start_of_turn>|\[INST\]).+", re.IGNORECASE | re.DOTALL)
+JSON_STRING = re.compile(r'"((?:[^"\\]|\\.)*)("|\\?\Z)', re.DOTALL)
+QUOTED_PATH = re.compile(r"((?<!\\)\\*[\"'`])(/[\w+-]+[/.][\w./+-]*)\1")
+QUOTE_MARK = re.compile(r"(?<!\\)\\*[\"'`\u201c\u201d\u201e\u00ab\u00bb\u2018\u2019]")
+OPENING_QUOTES = {"\u201c": '"', "\u201e": '"', "\u00ab": '"', "\u2018": "'"}
+CLOSING_QUOTES = {"\u201d": '"', "\u00bb": '"', "\u2019": "'"}
+BEFORE_AN_OPENING_QUOTE = "([{=:"
+DEEPEST_QUOTES = 50
 PRIVATE_KEY = re.compile(r"(-----BEGIN ).*")
 RUNTIME_LINE_START = re.compile(r"(?:\d[\d.]* )?(?:[DIWE] )?\w{2}[\w ]{2} (?=[\w() ]{12,}:) *[\w()]+: ")
 ONE_LINE_OF_THE_LOADER = re.compile(rf"(?:\d[\d.]* )?(?:[DIWE] )?(?:{NEUTRAL_WORD}_model_loader|print_info|load): ")
@@ -118,6 +130,51 @@ def line_to_log(line: str) -> str:
 def message_to_log(text: str) -> str:
     lines = text.split("\n")
     return line_to_log("\n".join(LaterPromptLines().hide(lines))) if len(lines) > 1 else text
+
+
+def closes_a_quote(mark: str, before: str, after: str) -> bool:
+    if mark in OPENING_QUOTES or mark in CLOSING_QUOTES:
+        return mark in CLOSING_QUOTES
+    return bool(before.strip()) and before not in BEFORE_AN_OPENING_QUOTE and not after.isalnum()
+
+
+def without_quotes(text: str) -> str:
+    text = QUOTED_PATH.sub(r"\2", UNQUOTED_CHAT.sub(lambda found: found.group(1) + HIDDEN, capped(text, LONGEST_LINE_BYTES)))
+    kept, opened, rest = [], [], 0
+    for found in QUOTE_MARK.finditer(text):
+        mark, before, after = found.group(0)[-1], text[max(found.start() - 1, 0):found.start()], text[found.end():found.end() + 1]
+        quote = OPENING_QUOTES.get(mark) or CLOSING_QUOTES.get(mark) or mark
+        if quote == "'" and before.isalnum() and after.isalnum():
+            continue
+        is_closing = closes_a_quote(mark, before, after)
+        is_stray = is_closing and not opened
+        if is_closing and quote in opened:
+            while opened.pop() != quote:
+                pass
+        elif not is_closing or is_stray and quote != "'":
+            if not opened:
+                kept.append(text[rest:found.start()])
+            opened.append(quote)
+        if not opened and (kept or not is_stray):
+            rest = found.end()
+        if len(opened) > DEEPEST_QUOTES:
+            break
+    return HIDDEN.join([*kept, "" if opened else text[rest:]])
+
+
+def without_chat(detail):
+    if isinstance(detail, str):
+        return without_quotes(detail)
+    if isinstance(detail, list):
+        return [without_chat(item) for item in detail]
+    if isinstance(detail, dict):
+        return {name: HIDDEN if name in CHAT_FIELDS else without_chat(value) for name, value in detail.items()}
+    return detail
+
+
+def json_text_without_chat(text: str) -> str:
+    text = with_hidden(CHAT_FIELD_IN_JSON, capped(text, LONGEST_LINE_BYTES))
+    return JSON_STRING.sub(lambda found: f'"{without_quotes(found.group(1))}{found.group(2)}', text)
 
 
 def failure_to_log(text: str, keys: set[str] = frozenset()) -> str:

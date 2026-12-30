@@ -6,7 +6,7 @@ import pytest
 
 from arty_engine.compat import errors_scrubbed, event_line_scrubbed
 from arty_engine.failures import MODEL_FAILED
-from arty_engine.scrub import CUT, HIDDEN, LONGEST_LINE_BYTES, failure_to_log
+from arty_engine.scrub import CUT, HIDDEN, LONGEST_LINE_BYTES, failure_to_log, json_text_without_chat, without_quotes
 from arty_engine.translate import CONTEXT_OVERFLOW, is_context_overflow
 from engine_harness import RunningEngine
 from fake_openai_server import FAILED_IN_THE_ANSWER, FAILURE, GOOD_KEY, FakeOpenAiServer
@@ -41,15 +41,18 @@ def running(tmp_path_factory):
     key_file.chmod(0o600)
     engine = RunningEngine(folder, {}, vram_budget_mb=100000, remote_models={
         "far": {"url": upstream.url, "key_file": str(key_file), "models": [FAILED_IN_THE_ANSWER]}})
+    engine.upstream = upstream
     yield engine
     engine.close()
     upstream.close()
 
 
 def answer_to(running, way: str, stream: bool, model: str = MODEL) -> tuple[int, str]:
-    body, _ = WAYS[way]
-    request = urllib.request.Request(f"{running.url}{way.split(' ')[0]}", headers={"Content-Type": "application/json"},
-                                     data=json.dumps({"model": model, "stream": stream, **body}).encode())
+    return posted(f"{running.url}{way.split(' ')[0]}", {"model": model, "stream": stream, **WAYS[way][0]})
+
+
+def posted(url: str, body: dict) -> tuple[int, str]:
+    request = urllib.request.Request(url, headers={"Content-Type": "application/json"}, data=json.dumps(body).encode())
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
             return response.status, response.read().decode()
@@ -148,3 +151,52 @@ def test_the_log_keeps_paths_and_hides_keys(text, shown):
 def test_a_very_long_error_is_cut_in_the_log():
     logged = failure_to_log("word " * LONGEST_LINE_BYTES, frozenset())
     assert logged.endswith(CUT) and len(logged) <= LONGEST_LINE_BYTES
+
+
+SECRET_CHAT = "my diary"
+
+
+@pytest.mark.parametrize("words, logged", [
+    (f'failed to parse "{SECRET_CHAT}" at line 3', "failed to parse (hidden) at line 3"),
+    (f"failed to parse '{SECRET_CHAT}' at line 3", "failed to parse (hidden) at line 3"),
+    (f"failed to parse `{SECRET_CHAT}` at line 3", "failed to parse (hidden) at line 3"),
+    (f"failed to parse \u201c{SECRET_CHAT}\u201d at line 3", "failed to parse (hidden) at line 3"),
+    (f"couldn't parse 'I don't share {SECRET_CHAT}' at line 3", "couldn't parse (hidden) at line 3"),
+    (f'failed to parse "he said "hi" about {SECRET_CHAT}" at line 3', "failed to parse (hidden) at line 3"),
+    (f"failed to parse 'the dogs' bone, {SECRET_CHAT}' at line 3", "failed to parse (hidden) at line 3"),
+    (f'unexpected end; last read: "{SECRET_CHAT}', "unexpected end; last read: (hidden)"),
+    (f'unexpected end; last read: "one\ntwo {SECRET_CHAT}" here', "unexpected end; last read: (hidden) here"),
+    (f"Failed to parse input at pos 12: {SECRET_CHAT}", "Failed to parse input at pos 12: (hidden)"),
+    (f"template failed for <|im_start|>user {SECRET_CHAT}", "template failed for <|im_start|>(hidden)"),
+    (f"open '/srv/x/model.gguf' failed after \"{SECRET_CHAT}\"", "open /srv/x/model.gguf failed after (hidden)"),
+])
+@pytest.mark.parametrize("status", [200])
+def test_chat_text_quoted_in_an_error_is_cut_and_the_cause_is_logged(running, caplog, status, words, logged):
+    running.launcher.replies[CHAT] = {"status": status, "json": {"error": {"message": words, "input": SECRET_CHAT}}}
+    said = answer_to(running, "/api/chat", False)[1]
+    assert SECRET_CHAT not in said + caplog.text and logged in caplog.text
+
+
+@pytest.mark.parametrize("line", [
+    b'data: {"error": {"message": "open /srv/x failed on \\"my diary\\"", "code": 5\n',
+    b'data: {"error": {"message": "open /srv/x"}, "content": "my diary\n',
+    b'data: {"error": {"message": "open /srv/x at \\"my diary\n',
+])
+def test_chat_text_in_an_error_line_that_can_not_be_read_is_cut_too(caplog, line):
+    event_line_scrubbed(line)
+    assert "open /srv/x" in caplog.text and SECRET_CHAT not in caplog.text
+
+
+@pytest.mark.parametrize("status", [200])
+def test_an_error_nested_very_deeply_is_still_told_plainly(running, caplog, status):
+    nested = b'{"error": {"message": ' + b"[" * 900 + b"1" + b"]" * 900 + b"}}"
+    running.launcher.replies[CHAT] = {"status": status, "json": nested}
+    code, said = answer_to(running, "/api/chat", False)
+    assert code == 500 and MODEL_FAILED in said and "the model answered with an error" in caplog.text
+
+
+@pytest.mark.time_limit(10)
+@pytest.mark.parametrize("piece", ['"', "'", ' "a', '" ', "\\", '\\"', " '\"", '"/a/', "content:"])
+def test_an_error_full_of_quotes_is_cut_fast(piece):
+    without_quotes(piece * LONGEST_LINE_BYTES)
+    json_text_without_chat(piece * LONGEST_LINE_BYTES)
