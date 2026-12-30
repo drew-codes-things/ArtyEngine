@@ -4,12 +4,13 @@ import threading
 
 import pytest
 
-from arty_engine import cli, server, store
+from arty_engine import advisor, cardchoices, cli, server, store
 from arty_engine.autoctx import usable_mb
 from arty_engine.cardchoices import CHOICES_FILE, CardChoices
 from arty_engine.config import Config
 from arty_engine.gpu import Card, GpuMemory
 from arty_engine.layout import need_of
+from arty_engine.remote import RemoteModel
 from arty_engine.runner import FOREVER, LoadError
 from engine_harness import RunningEngine, error_of, http_json
 from test_api_keys import KEYS, MANAGER, PLAIN, ask
@@ -18,6 +19,7 @@ from test_draft_pair import compare as compare_pair
 from test_draft_pair import load as load_with_pair
 from test_draft_pair import pair_pool, uses_the_pair
 from test_extras import new_files_are_closed_to_others
+from test_formats_advice import LISTING, REPO
 from test_guessahead import MODEL, fake_runtimes_that_stop_at_once
 from test_runtime_test import EXTRA, RUNTIME, TwoRuntimes, clock, pool_with, went_back
 from test_runtime_test import compare as compare_runtimes
@@ -75,6 +77,10 @@ def choose_in(pool, gpu, name=FIRST):
     pool.card_choices.choose(name, gpu, pool.resolve_name)
 
 
+def total_for(room_mb: int) -> int:
+    return next(total for total in range(1, 100_000) if usable_mb(total) == room_mb)
+
+
 def small_card():
     return [a_card(SMALL, "Small Card", 12288)]
 
@@ -118,6 +124,16 @@ def test_a_model_on_auto_is_judged_by_every_card_the_runtime_can_use(engine_for,
     running = engine_for()
     running.engine.pool.memories = lambda: memories
     assert listed(running)["fits"] is fits
+
+
+@pytest.mark.parametrize("short_mb, fits", [(0, True), (1, False)])
+def test_a_model_on_auto_needs_the_room_kept_free_on_every_card(engine_for, short_mb, fits):
+    running = engine_for()
+    needed, kept_free = listed(running)["needed_mb"], running.config.load_overhead_mb
+    totals = [GpuMemory(total_for(room_mb), 0) for room_mb in (needed, kept_free - short_mb)]
+    running.engine.pool.memories = lambda: totals
+    entry = listed(running)
+    assert entry["fits"] is fits and f"needs {needed + kept_free} MiB" in entry["fits_why"]
 
 
 def test_a_card_without_readable_memory_leaves_the_fit_unknown(engine_for):
@@ -222,6 +238,41 @@ def test_a_later_choice_counts_over_one_written_by_hand_under_the_short_name(tmp
     assert CardChoices(path).choices == {}
 
 
+def test_two_choices_at_once_are_both_kept(tmp_path, monkeypatch):
+    choices, write = CardChoices(tmp_path / CHOICES_FILE), cardchoices.write_json
+    first_is_writing, second_is_done = threading.Event(), threading.Event()
+
+    def slowly(path, value):
+        if not first_is_writing.is_set():
+            first_is_writing.set()
+            second_is_done.wait(0.5)
+        write(path, value)
+
+    def choose_second():
+        choices.choose("second:latest", BIG, str)
+        second_is_done.set()
+    monkeypatch.setattr(cardchoices, "write_json", slowly)
+    second = threading.Thread(target=choose_second)
+    first = threading.Thread(target=choices.choose, args=(FIRST, SMALL, str))
+    first.start()
+    assert first_is_writing.wait(20)
+    second.start()
+    first.join(20)
+    second.join(20)
+    assert choices.choices == CardChoices(choices.path).choices == {FIRST: SMALL, "second:latest": BIG}
+
+
+def test_a_choice_that_cannot_be_written_down_is_refused_and_does_not_count(engine_for, monkeypatch):
+    running = engine_for()
+    choose(running, BIG)
+
+    def full_disk(path, value):
+        raise OSError("no space left on device")
+    monkeypatch.setattr(cardchoices, "write_json", full_disk)
+    status, words = refusal(running, {"model": CHAT, "gpu": SMALL})
+    assert status == 500 and "no space left" in words and listed(running)["gpu"] == BIG
+
+
 def test_a_choice_the_file_now_rules_out_is_left_out_and_said_once(tmp_path, caplog):
     pool, launcher = make_pool(tmp_path, {})
     choose_in(pool, SMALL)
@@ -313,6 +364,17 @@ def test_a_model_loaded_with_other_options_on_its_new_card_is_sized_for_that_car
     pool.shutdown()
 
 
+def test_the_log_names_no_card_for_a_model_nobody_put_on_one(tmp_path, caplog):
+    pool, _ = make_pool(tmp_path, {"second": {"gpu": SMALL}})
+    with caplog.at_level(logging.INFO):
+        load(pool, "first")
+        load(pool, "second", cpu_only=True)
+        assert "goes on" not in caplog.text
+        load(pool, "second")
+    assert f"second:latest goes on {SMALL} (gpu in model_settings)" in caplog.text
+    pool.shutdown()
+
+
 def test_an_answer_under_way_is_finished_where_it_is(engine_for):
     started, may_finish, answers = threading.Event(), threading.Event(), []
 
@@ -388,6 +450,26 @@ def test_a_card_is_only_chosen_from_the_engine_s_own_machine(engine_for, monkeyp
     headers = {"Authorization": f"Bearer {MANAGER}", **elsewhere}
     status, answer = ask(running, ROUTE, body={"model": CHAT, "gpu": SMALL}, headers=headers)
     assert status == 403 and "own machine" in answer["error"] and running.engine.pool.card_choices.choices == {}
+
+
+def test_a_model_on_a_remote_server_gets_no_card(engine_for):
+    running = engine_for()
+    running.engine.remotes.model = lambda name: RemoteModel(name=name, remote="far", upstream="small", capabilities=[])
+    status, words = refusal(running, {"model": "remote/far/small", "gpu": SMALL})
+    assert status == 400 and "remote server" in words and running.engine.pool.card_choices.choices == {}
+
+
+def test_the_advice_counts_the_card_an_app_chose(engine_for, monkeypatch):
+    running = engine_for(lambda: [a_card(BIG, "Big Card", 24576), a_card(SMALL, "Small Card", 9000)])
+    monkeypatch.setattr(advisor, "repo_of", lambda engine, name: advisor.parse_name(f"hf.co/{REPO}"))
+    monkeypatch.setattr(advisor, "listed_files", lambda engine, repo: LISTING)
+
+    def recommended() -> str:
+        return http_json(f"{running.url}/api/formats", {"model": CHAT, "num_ctx": 2048})["recommended"]["format"]
+    choose(running, BIG)
+    assert recommended() == "Q8_0"
+    choose(running, SMALL)
+    assert recommended() == "Q4_K_M"
 
 
 @pytest.mark.usefixtures("fake_runtimes_that_stop_at_once")
