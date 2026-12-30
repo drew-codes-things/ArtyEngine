@@ -127,7 +127,7 @@ def relay_cut(events, detail: str) -> RelayError:
 def read_whole_answer(response) -> bytes:
     try:
         return response.read()
-    except OSError as error:
+    except (OSError, http.client.HTTPException) as error:
         raise RelayUnreachable(500, f"the model runner stopped answering: {error}") from error
 
 
@@ -296,7 +296,7 @@ def runner_call(runner, path: str, body=None, method: str | None = None, turn=No
 
 def runner_json(runner, path: str, body=None, method: str | None = None, turn=None):
     with runner_call(runner, path, body, method, turn) as response:
-        raw = response.read()
+        raw = read_whole_answer(response)
     try:
         answer = json.loads(raw)
     except ValueError as error:

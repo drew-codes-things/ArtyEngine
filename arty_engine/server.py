@@ -1,4 +1,5 @@
 import argparse
+import http.client
 import ipaddress
 import itertools
 import json
@@ -539,7 +540,7 @@ def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, hea
             answer = json.loads(response.read())
     except urllib.error.HTTPError as error:
         raise ApiError(runner_status(error.code), scrub(runner_message(error))) from error
-    except (urllib.error.URLError, OSError) as error:
+    except (OSError, http.client.HTTPException) as error:
         raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
     except ValueError as error:
         raise ReplyCut(500, "the model runner answered with something other than JSON") from error
