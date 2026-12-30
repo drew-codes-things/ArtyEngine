@@ -90,6 +90,9 @@ class FakeRunnerServer:
                     self._send_live_stream(reply["live_sse"], reply.get("ending", "\n\n"))
                 elif "raw_sse" in reply:
                     self._send_cut_stream(reply["raw_sse"].encode())
+                elif "by_hand" in reply:
+                    self.close_connection = True
+                    reply["by_hand"](self)
                 elif "error" in reply:
                     self._send(reply.get("status", 400), {"error": {"message": reply["error"]}})
                 else:

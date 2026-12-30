@@ -13,7 +13,7 @@ from . import remote, streamcalls, toolcalls, translate
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes
 from .keys import caller_of
 from .promptdisk import MARK_FIELD, MarkedPart, is_fixed_prompt_file, marked_part
-from .runner import CHAT_ROUTE, UNRESTRICTED, RunnerGone, is_reranker
+from .runner import CHAT_ROUTE, UNRESTRICTED, CutAnswer, RunnerGone, is_reranker
 from .scrub import scrub, scrub_strings
 from .store import TemplateDonors
 from .turns import PRIORITY_FIELD, Preempted, open_stoppable
@@ -49,6 +49,7 @@ ERROR_TYPES = {400: "invalid_request_error", 401: "authentication_error", 403: "
                429: "rate_limit_error", 501: "not_supported_error", 503: "unavailable_error"}
 OWNER = "arty-engine"
 EVENT_STREAM = "text/event-stream"
+JSON_ANSWER = "application/json"
 PASS_THROUGH_CHUNK_BYTES = 65536
 EVENT_DATA_FIELD = b"data:"
 EVENT_DATA_SPACE = b" "
@@ -58,6 +59,8 @@ END_OF_EVENTS = b"[DONE]"
 WAITING_COMMENT = b": waiting\n\n"
 GOING_ON_COMMENT = b": going on\n\n"
 LONGEST_CHECKED_LINE_BYTES = 8 * 1024 * 1024
+FAILED_EVENT_TYPES = ("response.failed", "error")
+FAILURE_SIGNS = (ERROR_MEMBER, b"response.failed")
 LAST_EVENT_TYPES = ("message_stop", "response.completed", "response.incomplete", "response.failed", "error")
 PRIVATE_PROPS = ("build_info", "model_path")
 PUBLIC_PROP_TEXTS = ("model_alias", "chat_template", "bos_token", "eos_token")
@@ -81,6 +84,10 @@ class RelayError(Exception):
 
 
 class RelayUnreachable(RelayError, RunnerGone):
+    pass
+
+
+class RelayCut(RelayError, CutAnswer):
     pass
 
 
@@ -144,7 +151,7 @@ def unterminated_line_scrubbed(line: bytes) -> bytes:
 def relay_cut(events, detail: str) -> RelayError:
     if not events.received:
         return RelayUnreachable(500, f"the model runner closed its answer before sending anything{detail}")
-    return RelayError(500, f"the model runner's answer stopped before its end{detail}")
+    return RelayCut(500, f"the model runner's answer stopped before its end{detail}")
 
 
 def read_whole_answer(response) -> bytes:
@@ -162,19 +169,36 @@ def read_runner_line(response) -> tuple[bytes, str]:
 
 
 def ends_the_stream(line: bytes) -> bool:
-    text = line.strip()
-    if not text.startswith(EVENT_DATA_FIELD):
-        return False
-    data = text[len(EVENT_DATA_FIELD):].strip()
-    if data == END_OF_EVENTS:
+    if event_data(line) == END_OF_EVENTS:
         return True
+    event = event_in(line)
+    return remote.is_last_event(event) or event.get("type") in LAST_EVENT_TYPES or bool(event.get("error"))
+
+
+def event_data(line: bytes) -> bytes:
+    text = line.strip()
+    return text[len(EVENT_DATA_FIELD):].strip() if text.startswith(EVENT_DATA_FIELD) else b""
+
+
+def event_in(line: bytes) -> dict:
     try:
-        event = json.loads(data)
+        event = json.loads(event_data(line))
     except (ValueError, RecursionError):
-        return False
-    if not isinstance(event, dict):
-        return False
-    return remote.is_last_event(event) or event.get("type") in LAST_EVENT_TYPES or "error" in event
+        return {}
+    return event if isinstance(event, dict) else {}
+
+
+def reports_a_failure(payload) -> bool:
+    return isinstance(payload, dict) and (bool(payload.get("error")) or payload.get("type") in FAILED_EVENT_TYPES)
+
+
+def json_answer(text: str):
+    try:
+        return json.loads(text)
+    except RecursionError:
+        return None
+    except ValueError as error:
+        raise RelayCut(500, "the model runner answered with something other than JSON") from error
 
 
 class StreamEndWatcher:
@@ -182,8 +206,13 @@ class StreamEndWatcher:
         self.current = bytearray()
         self.oversized = False
         self.ended = False
+        self.failed = False
         self.unchecked_line_last = False
         self.at_line_start = True
+
+    @property
+    def saw_a_whole_answer(self) -> bool:
+        return self.ended and not self.failed
 
     def feed(self, piece: bytes) -> None:
         self.at_line_start = piece.endswith(EVENT_LINE_END)
@@ -206,7 +235,9 @@ class StreamEndWatcher:
         if self.oversized:
             self.unchecked_line_last = True
         elif self.current.strip():
-            self.ended = self.ended or ends_the_stream(bytes(self.current))
+            line = bytes(self.current)
+            self.ended = self.ended or ends_the_stream(line)
+            self.failed = self.failed or any(sign in line for sign in FAILURE_SIGNS) and reports_a_failure(event_in(line))
             self.unchecked_line_last = False
         self.current.clear()
         self.oversized = False
@@ -295,9 +326,9 @@ def runner_json(runner, path: str, body=None, method: str | None = None, turn=No
     with runner_call(runner, path, body, method, turn) as response:
         raw = response.read()
     try:
-        return json.loads(raw) if raw else {}
+        return json.loads(raw)
     except ValueError as error:
-        raise RelayError(500, "the model runner answered with something other than JSON") from error
+        raise RelayCut(500, "the model runner answered with something other than JSON") from error
 
 
 def answered_or_nothing(runner, path: str, body=None) -> dict:
@@ -544,7 +575,7 @@ class CompatRoutes:
                 for event in events:
                     if event.get("error"):
                         detail = event["error"]
-                        raise RelayError(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
+                        raise RelayCut(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
                     if turn is not None and turn.stopped and not events.ended and not carried:
                         raise Preempted()
                     yield event
@@ -695,12 +726,17 @@ class CompatRoutes:
 
         def run(runner, load_seconds):
             with runner_call(runner, path, body, turn=turn) as response:
-                content_type = response.headers.get("Content-Type") or "application/json"
+                content_type = response.headers.get("Content-Type") or JSON_ANSWER
                 if not content_type.startswith(EVENT_STREAM):
-                    self._send_text(200, errors_scrubbed(read_whole_answer(response).decode(errors="replace")), content_type)
-                    return
-                if not self._pass_events_through(response, turn):
-                    self.engine.pool.note_cut_answer(runner)
+                    text = read_whole_answer(response).decode(errors="replace")
+                    is_whole = not content_type.startswith(JSON_ANSWER) or not reports_a_failure(json_answer(text))
+                    self._send_text(200, errors_scrubbed(text), content_type)
+                else:
+                    is_whole = self._pass_events_through(response, turn)
+            if not is_whole:
+                self.engine.pool.note_cut_answer(runner)
+                if turn is not None:
+                    turn.was_cut = True
         self._with_local(model, request, keep_alive, run, turn)
 
     def _pass_events_through(self, response, turn=None) -> bool:
@@ -724,7 +760,7 @@ class CompatRoutes:
         elif not watcher.finished():
             self._write_chunk((b"" if watcher.at_line_start else EVENT_LINE_END) + cut_stream_event(failure))
         self._end_stream()
-        return watcher.finished()
+        return watcher.saw_a_whole_answer
 
     def _write_chunk(self, chunk: bytes) -> None:
         if not chunk:

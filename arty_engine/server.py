@@ -45,7 +45,7 @@ from .naming import DerivedName, derive_model_name, derive_name, names_a_restric
 from .processor import cpu_load_choice, read_processor, summary
 from .promptdisk import ANY_CALLER, MarkedPart, marked_part
 from .pull import HF_HOSTS, HF_NAME_FORM, Puller, PullError, load_short_names
-from .runner import UNRESTRICTED, LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
+from .runner import UNRESTRICTED, CutAnswer, LoadError, LoadTestRefused, Runner, RunnerGone, RunnerPool, WorkersDown, parse_keep_alive
 from .runtime import SERVER, locate_binary
 from .scrub import line_to_show, message_to_log, scrub
 from .store import ModelName, ModelNotFound, ModelStore, NotOwned, TemplateDonors, iso_time, parse_name, roots_in_older_layout
@@ -89,6 +89,10 @@ class ApiError(Exception):
 
 
 class RunnerUnreachable(ApiError, RunnerGone):
+    pass
+
+
+class ReplyCut(ApiError, CutAnswer):
     pass
 
 
@@ -493,7 +497,7 @@ class Engine:
                 try:
                     if turn is not None:
                         self.turns.start(turn)
-                    with self.pool.asked_by(runner, holder, lambda: turn is not None and turn.stopped):
+                    with self.pool.asked_by(runner, holder, turn.ended_early if turn else None):
                         return self._answered(work, runner, load_seconds)
                 except RunnerGone:
                     dropped = self.pool.drop_if_dead(runner)
@@ -536,6 +540,8 @@ def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, hea
         raise ApiError(runner_status(error.code), scrub(upstream_message(error))) from error
     except (urllib.error.URLError, OSError) as error:
         raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
+    except ValueError as error:
+        raise ReplyCut(500, "the model runner answered with something other than JSON") from error
 
 
 def runner_status(code: int) -> int:
@@ -566,7 +572,7 @@ def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn 
             for event in events:
                 if event.get("error"):
                     detail = event["error"]
-                    raise ApiError(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
+                    raise ReplyCut(500, scrub(str(detail.get("message") if isinstance(detail, dict) else detail)))
                 if turn is not None and turn.stopped and not events.ended:
                     raise Preempted()
                 yield event
@@ -579,7 +585,7 @@ def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn 
 def stream_cut(events: remote.EventStream, detail: str) -> ApiError:
     if not events.received:
         return RunnerUnreachable(500, f"the model runner closed its answer before sending anything{detail}")
-    return ApiError(500, f"the model runner's answer stopped before its end{detail}")
+    return ReplyCut(500, f"the model runner's answer stopped before its end{detail}")
 
 
 @dataclass(frozen=True)

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import socket
 import threading
@@ -7,9 +8,10 @@ from urllib.parse import urlsplit
 import pytest
 
 from arty_engine import turns
-from arty_engine.carryon import NOTE_SECONDS, Form, PlainText, WaitNotes, Written
+from arty_engine.carryon import NOTE_SECONDS, Form, PlainText, Route, WaitNotes, Written, carried_turn
 from arty_engine.config import Config
-from arty_engine.turns import Turn, TurnQueue
+from arty_engine.translate import CONTEXT_OVERFLOW
+from arty_engine.turns import Preempted, Turn, TurnQueue, TurnRefused, too_late
 from engine_harness import RunningEngine, error_of, http_json
 from stand_in_model import LOST, StandInModel
 from test_turns import MAIN, OTHER, WAIT_SECONDS, Call, OneModelAtATime, OneSlotPool, assert_nothing_is_left, until
@@ -537,3 +539,38 @@ def test_a_guest_loads_no_model_while_the_owner_is_being_answered(start):
     with_owner.done()
     assert gathered(call, COMPATIBLE, False)["text"] == STORY
     assert_nothing_is_left(engine)
+
+
+SAID_ONCE = {"choices": [{"index": 0, "delta": {"content": "one"}}]}
+ENDED = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}
+MORE, NO_MORE = {"content": " two", "tokens_predicted": 1}, {"content": "", "stop": True, "stop_type": "eos"}
+
+
+def told(route_events: list, limit: int, goes: int) -> Turn:
+    turn = carried_turn("background", lambda: False)
+    body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": limit}
+    answers_left = iter(route_events)
+
+    def events(path, asked):
+        for event in next(answers_left):
+            if isinstance(event, Exception):
+                raise event
+            yield event
+    route = Route(events, lambda path, asked=None: {"prompt": "hi", "chat_template": ""})
+    for go in range(goes):
+        if go:
+            turn.line_up_again()
+        turn.carried.begin_attempt()
+        with contextlib.suppress(Preempted, TurnRefused):
+            list(turn.carried.stream(route, body))
+    return turn
+
+
+@pytest.mark.parametrize("route_events, limit, goes, was_cut", [
+    ([[SAID_ONCE, ENDED]], 9, 1, False), ([[SAID_ONCE, too_late("it is late")]], 9, 1, True),
+    ([[SAID_ONCE, Preempted()], [MORE, NO_MORE]], 9, 2, False), ([[SAID_ONCE, Preempted()], [MORE]], 2, 2, True),
+    ([[SAID_ONCE, Preempted()], [ValueError(CONTEXT_OVERFLOW)]], 9, 2, True), ([[SAID_ONCE, Preempted()]], 1, 2, True),
+    ([[SAID_ONCE, ENDED]], 9, 2, True)],
+    ids=["whole", "cut by time", "went on to its end", "cut by its limit", "no room to go on", "nothing left to ask", "told again"])
+def test_an_answer_only_counts_as_whole_when_the_runtime_said_its_last_event(route_events, limit, goes, was_cut):
+    assert told(route_events, limit, goes).ended_early() is was_cut

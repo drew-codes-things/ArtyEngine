@@ -254,6 +254,135 @@ def test_an_answer_of_the_owner_that_was_stopped_proves_nothing(with_a_pair, tmp
     assert kept(tmp_path) == before
 
 
+def sends(content_type: str, *headers, body: bytes) -> dict:
+    def answer(handler):
+        handler.send_response(200)
+        for name, value in (("Content-Type", content_type), *headers):
+            handler.send_header(name, value)
+        handler.end_headers()
+        handler.wfile.write(body)
+    return {"by_hand": answer}
+
+
+def chunk(text: str) -> bytes:
+    return f"{len(text):x}\r\n{text}\r\n".encode()
+
+
+CHAT, OPENAI_CHAT, OPENAI_TEXT = "/api/chat", "/v1/chat/completions", "/v1/completions"
+MESSAGES, RESPONSES, TEXT, INFILL, GENERATE = "/v1/messages", "/v1/responses", "/completion", "/infill", "/api/generate"
+PIECE, LAST_PIECE = 'data: {"content": "fi"}', 'data: {"content": "", "stop": true}'
+CHAT_PIECE = 'data: {"choices": [{"index": 0, "delta": {"content": "fi"}}]}'
+FAILED = 'data: {"error": {"message": "it broke"}}'
+JSON, EVENTS, CHUNKED = "application/json", "text/event-stream", ("Transfer-Encoding", "chunked")
+STREAMED = {"stream": True, "prompt": "hi"}
+RAW = {"prompt": "hi", "raw": True}
+CUT_ANSWERS = {
+    "text cut": (TEXT, STREAMED, TEXT, {"cut_sse": [PIECE]}),
+    "messages cut": (MESSAGES, STREAMED, MESSAGES, {"cut_sse": ['data: {"type": "message_start"}']}),
+    "responses cut": (RESPONSES, STREAMED, RESPONSES, {"cut_sse": ['data: {"type": "response.created"}']}),
+    "text cut between chunks": (TEXT, STREAMED, TEXT, sends(EVENTS, CHUNKED, body=chunk(f"{PIECE}\n\n"))),
+    "text cut inside a chunk": (TEXT, STREAMED, TEXT, sends(EVENTS, CHUNKED, body=b"99\r\n" + PIECE.encode())),
+    "text cut with empty errors": (TEXT, STREAMED, TEXT, {"cut_sse": ['data: {"content": "fi", "error": null}']}),
+    "text failed": (TEXT, STREAMED, TEXT, {"cut_sse": [PIECE, FAILED]}),
+    "text failed after its last event": (TEXT, STREAMED, TEXT, {"cut_sse": [LAST_PIECE, FAILED]}),
+    "messages failed": (MESSAGES, STREAMED, MESSAGES, {"cut_sse": ['data: {"type": "message_start"}', 'data: {"type": "error"}']}),
+    "responses failed": (RESPONSES, STREAMED, RESPONSES, {"cut_sse": ['data: {"type": "response.failed", "response": {}}']}),
+    "plain text cut": (TEXT, {"prompt": "hi"}, TEXT, sends(JSON, body=b'{"content": "fi')),
+    "plain text shorter than said": (TEXT, {"prompt": "hi"}, TEXT, sends(JSON, ("Content-Length", "99"), body=b'{"content": "fi"}')),
+    "plain responses failed": (RESPONSES, {"input": "hi"}, RESPONSES, {"json": {"status": "failed", "error": {"message": "it broke"}}}),
+    "chat cut": (CHAT, {"stream": True}, OPENAI_CHAT, {"cut_sse": [CHAT_PIECE]}),
+    "chat failed": (CHAT, {"stream": True}, OPENAI_CHAT, {"cut_sse": [CHAT_PIECE, FAILED]}),
+    "chat cut between chunks": (CHAT, {"stream": True}, OPENAI_CHAT, sends(EVENTS, CHUNKED, body=chunk(f"{CHAT_PIECE}\n\n"))),
+    "plain chat cut": (CHAT, {}, OPENAI_CHAT, sends(JSON, body=b'{"choices": [')),
+    "plain chat cut inside a letter": (CHAT, {}, OPENAI_CHAT, sends(JSON, body='{"choices": "\u00fc'.encode()[:-1])),
+    "raw text cut": (GENERATE, {**RAW, "stream": True}, TEXT, {"cut_sse": [PIECE]}),
+    "relayed chat cut": (OPENAI_CHAT, {"stream": True}, OPENAI_CHAT, {"cut_sse": [CHAT_PIECE]}),
+    "relayed chat failed": (OPENAI_CHAT, {"stream": True}, OPENAI_CHAT, {"cut_sse": [CHAT_PIECE, FAILED]}),
+    "relayed plain chat cut": (OPENAI_CHAT, {}, OPENAI_CHAT, sends(JSON, body=b'{"choices": [')),
+    "relayed text cut": (OPENAI_TEXT, STREAMED, OPENAI_TEXT, {"cut_sse": [PIECE]}),
+    "relayed text empty": (OPENAI_TEXT, {"prompt": "hi"}, OPENAI_TEXT, sends(JSON, body=b"")),
+    "infill cut": (INFILL, {**STREAMED, "input_prefix": "a", "input_suffix": "b"}, INFILL, {"cut_sse": [PIECE]}),
+}
+WHOLE_ANSWERS = {
+    "text": (TEXT, STREAMED, TEXT, {"cut_sse": [PIECE, LAST_PIECE]}),
+    "text in chunks": (TEXT, STREAMED, TEXT, sends(EVENTS, CHUNKED, body=chunk(f"{PIECE}\n\n{LAST_PIECE}\n\n") + b"0\r\n\r\n")),
+    "messages": (MESSAGES, STREAMED, MESSAGES, {"cut_sse": ['data: {"type": "message_stop"}']}),
+    "responses at the limit": (RESPONSES, STREAMED, RESPONSES, {"cut_sse": ['data: {"type": "response.incomplete"}']}),
+    "plain responses": (RESPONSES, {"input": "hi"}, RESPONSES, {"json": {"status": "completed", "error": None}}),
+    "raw text": (GENERATE, {**RAW, "stream": True}, TEXT, {"cut_sse": [PIECE, LAST_PIECE]}),
+}
+
+
+def ends_as(running, way: tuple, key: str) -> None:
+    path, body, asked_path, reply = way
+    runner = running.engine.pool.runners[MODEL]
+    runner.process.server.replies[asked_path] = reply
+    ask(running, body, key, path)
+    wait_until(lambda: not runner.in_flight)
+
+
+@pytest.mark.parametrize("way", CUT_ANSWERS)
+def test_an_answer_of_the_owner_without_its_end_proves_nothing(with_a_pair, tmp_path, way):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    leaves_early(pool)
+    ends_as(with_a_pair, CUT_ANSWERS[way], MANAGER)
+    dies(pool, runner)
+    assert kept(tmp_path) == before
+
+
+@pytest.mark.parametrize("way", CUT_ANSWERS)
+def test_a_restricted_answer_without_its_end_may_have_broken_the_pair_though_it_is_healthy(with_a_pair, way):
+    pool = with_a_pair.engine.pool
+    runner = pool.runners[MODEL]
+    ends_as(with_a_pair, CUT_ANSWERS[way], PLAIN)
+    assert pool.answers(runner) and runner.was_left_by_a_restricted_key
+
+
+@pytest.mark.parametrize("way", WHOLE_ANSWERS)
+def test_every_whole_answer_of_the_owner_makes_the_next_death_count(with_a_pair, tmp_path, way):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    ends_as(with_a_pair, WHOLE_ANSWERS[way], PLAIN)
+    assert not runner.may_be_broken_by_a_restricted_key
+    leaves_early(pool)
+    ends_as(with_a_pair, WHOLE_ANSWERS[way], MANAGER)
+    dies(pool, runner)
+    assert kept(tmp_path) != before
+
+
+@pytest.mark.parametrize("path, body", [(CHAT, {"messages": []}), ("/tokenize", {"content": "hi"})])
+def test_a_request_of_the_owner_that_the_model_did_not_answer_proves_nothing(with_a_pair, tmp_path, path, body):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    runner.process.server.replies["/tokenize"] = {"json": {"tokens": [1]}}
+    leaves_early(pool)
+    assert ask(with_a_pair, body, MANAGER, path) == 200
+    wait_until(lambda: not runner.in_flight)
+    dies(pool, runner)
+    assert kept(tmp_path) == before
+
+
+@pytest.mark.parametrize("is_beside_a_restricted_request", [True, False])
+def test_a_cut_answer_of_the_owner_only_excuses_the_pair_beside_a_restricted_request(with_a_pair, is_beside_a_restricted_request):
+    pool = with_a_pair.engine.pool
+    runner = pool.runners[MODEL]
+    with pool.asked_by(runner, "plain" if is_beside_a_restricted_request else UNRESTRICTED):
+        ends_as(with_a_pair, CUT_ANSWERS["text cut"], MANAGER)
+    assert runner.was_left_by_a_restricted_key is is_beside_a_restricted_request
+
+
+@pytest.mark.parametrize("still_answers", [True, False])
+def test_a_failed_restricted_request_counts_as_harmless_only_while_the_runtime_answers(with_a_pair, tmp_path, still_answers):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    runner.process.server.loading = not still_answers
+    with pytest.raises(ValueError), pool.asked_by(runner, "plain"):
+        raise ValueError("the request was refused")
+    dies(pool, runner)
+    assert (kept(tmp_path) != before) is still_answers
+
+
 def test_a_stopped_request_that_also_failed_may_have_broken_the_pair(with_a_pair, tmp_path):
     pool, before = with_a_pair.engine.pool, kept(tmp_path)
     with pytest.raises(ValueError), pool.asked_by(pool.runners[MODEL], "plain", lambda: True):

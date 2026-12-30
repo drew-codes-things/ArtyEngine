@@ -85,7 +85,11 @@ class Turn:
         self.waited = False
         self.stoppable = False
         self.stopped = False
+        self.was_cut = False
         self.hang_up = do_nothing
+
+    def ended_early(self) -> bool:
+        return self.stopped or self.was_cut
 
     def stop(self) -> None:
         self.stopped = True
@@ -95,7 +99,7 @@ class Turn:
         self.carried.stops += 1
         self.is_back = True
         self.granted.clear()
-        self.started = self.needs_load = self.stoppable = self.stopped = False
+        self.started = self.needs_load = self.stoppable = self.stopped = self.was_cut = False
         self.hang_up = do_nothing
 
 

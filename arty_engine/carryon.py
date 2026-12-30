@@ -299,6 +299,7 @@ class Part:
     def events(self, route: Route):
         yield from list(self.kept)
         if self.is_done:
+            self.carried.note_end(is_whole=False)
             return
         if self.form is None:
             self.form = form_of(route, self.body)
@@ -342,6 +343,7 @@ class Part:
                 yield from self._shown(event, delta, calls, count, bool(finish))
                 if finish:
                     yield reshaped(event, {}, finish, keep_stats=True)
+            self.carried.note_end(is_whole=True)
         except Preempted:
             self.spent.add(timings, self.written.tokens)
             raise
@@ -366,6 +368,7 @@ class Part:
         before, limit = self.written.tokens, limit_of(self.body)
         left = -1 if limit is None else limit - before
         if limit is not None and left <= 0:
+            self.carried.note_end(is_whole=False)
             yield from self._ending(LENGTH_STOP)
             return
         text = PlainText(self.form, self.written)
@@ -390,6 +393,8 @@ class Part:
                 for delta in deltas:
                     self.written.add(delta, before + count)
                     yield self._chunk(delta, None)
+                if event.get("stop"):
+                    self.carried.note_end(is_whole=True)
                 if stopped_by:
                     break
         except Preempted:
@@ -399,6 +404,7 @@ class Part:
             if not is_context_overflow(str(error)):
                 raise
             stopped_by = "limit"
+            self.carried.note_end(is_whole=False)
         self.written.tokens = before + count
         self.spent.add(timings, self.written.tokens)
         yield from self._ending(LENGTH_STOP if stopped_by in CUT_BY_LENGTH else TOOL_STOP if self.written.calls else STOP)
@@ -452,6 +458,9 @@ class Carried:
     def begin_attempt(self) -> None:
         self.position = 0
 
+    def note_end(self, is_whole: bool) -> None:
+        self.turn.was_cut = not is_whole
+
     def seconds_left(self) -> float:
         return float("inf") if self.seconds is None else self.began + self.seconds - self.clock()
 
@@ -461,6 +470,7 @@ class Carried:
 
     def watched(self, events):
         for event in events:
+            self.note_end(is_whole=False)
             yield event
             if self.clock() - self.looked_at >= LOOK_SECONDS:
                 self.looked_at = self.clock()

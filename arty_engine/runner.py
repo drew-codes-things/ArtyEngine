@@ -125,6 +125,13 @@ class RunnerGone(Exception):
     pass
 
 
+class CutAnswer(Exception):
+    pass
+
+
+WITHOUT_ITS_END = (RunnerGone, CutAnswer, OSError, http.client.HTTPException, json.JSONDecodeError)
+
+
 class WorkersDown(LoadError):
     pass
 
@@ -1899,13 +1906,13 @@ class RunnerPool:
                 and tuning.fits_wholly_on_cards(inputs, total_context(self.config, plan)))
 
     @contextmanager
-    def asked_by(self, runner: Runner, holder: str, was_stopped: Callable[[], bool] | None = None):
+    def asked_by(self, runner: Runner, holder: str, was_cut: Callable[[], bool] | None = None):
         if not runner.uses_what_was_measured:
             yield
             return
         if holder == UNRESTRICTED:
             yield
-            if was_stopped is not None and not was_stopped():
+            if was_cut is not None and not was_cut():
                 runner.was_left_by_a_restricted_key = False
             return
         with self.state:
@@ -1913,11 +1920,11 @@ class RunnerPool:
         may_have_broken_it = True
         try:
             yield
-            may_have_broken_it = was_stopped is not None and was_stopped()
-        except (RunnerGone, OSError):
+            may_have_broken_it = was_cut is not None and was_cut()
+        except WITHOUT_ITS_END:
             raise
         except Exception:
-            may_have_broken_it = (was_stopped is not None and was_stopped()) or not self.answers(runner)
+            may_have_broken_it = (was_cut is not None and was_cut()) or not self.answers(runner)
             raise
         finally:
             with self.state:
