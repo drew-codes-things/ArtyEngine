@@ -11,7 +11,8 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import remote, streamcalls, toolcalls, translate
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes
-from .failures import ERROR_TOKEN, TOO_LONG_KIND, failure_in, keys_in, refusal_in, with_errors_told_plainly
+from .failures import (ERROR_TOKEN, TOO_LONG_KIND, failure_in, holds_an_error, keys_in, refusal_in, reports_a_failure,
+                       with_errors_told_plainly)
 from .keys import caller_of
 from .promptdisk import MARK_FIELD, MarkedPart, is_fixed_prompt_file, marked_part
 from .runner import CHAT_ROUTE, UNRESTRICTED, CutAnswer, RunnerGone, is_reranker
@@ -59,7 +60,6 @@ END_OF_EVENTS = b"[DONE]"
 WAITING_COMMENT = b": waiting\n\n"
 GOING_ON_COMMENT = b": going on\n\n"
 LONGEST_CHECKED_LINE_BYTES = 8 * 1024 * 1024
-FAILED_EVENT_TYPES = ("response.failed", "error")
 FAILURE_SIGNS = (ERROR_MEMBER, b"response.failed")
 LAST_EVENT_TYPES = ("message_stop", "response.completed", "response.incomplete", "response.failed", "error")
 PRIVATE_PROPS = ("build_info", "model_path")
@@ -155,10 +155,6 @@ def event_in(line: bytes) -> dict:
     except (ValueError, RecursionError):
         return {}
     return event if isinstance(event, dict) else {}
-
-
-def reports_a_failure(payload) -> bool:
-    return isinstance(payload, dict) and (bool(payload.get("error")) or payload.get("type") in FAILED_EVENT_TYPES)
 
 
 def json_answer(text: str):
@@ -544,7 +540,7 @@ class CompatRoutes:
             events = remote.EventStream(response)
             try:
                 for event in events:
-                    if event.get("error"):
+                    if holds_an_error(event):
                         failure = failure_in(event, keys_in(runner.headers))
                         raise RelayCut(failure.status, failure.message)
                     if turn is not None and turn.stopped and not events.ended and not carried:

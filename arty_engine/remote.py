@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
-from .failures import Failure, failure_in, keys_in, refusal_in
+from .failures import Failure, failure_in, holds_an_error, keys_in, refusal_in
 from .scrub import message_to_log
 
 log = logging.getLogger("arty-engine")
@@ -467,7 +467,7 @@ class Remote:
         return answer
 
     def refuse_a_failed(self, answer: dict) -> None:
-        if answer.get("error"):
+        if holds_an_error(answer):
             raise self.failed(failure_in(answer, keys_in({"Authorization": self.key()})))
 
     def stream_chat(self, model: RemoteModel, body: dict):

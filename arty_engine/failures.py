@@ -13,8 +13,10 @@ log = logging.getLogger("arty-engine")
 
 MODEL_FAILED = "the model failed to answer, and the engine's log says more"
 FAILED_EVENT = "error"
+FAILED_EVENT_TYPES = ("response.failed", FAILED_EVENT)
 ERROR_TOKEN = '"error"'
 PLAIN_KIND = re.compile(r"(?=.{3,40}$)[a-z]+(?:_[a-z]+)+")
+SHAPE_WORD = re.compile(r"(?=.{2,40}$)[a-z]+(?:[._][a-z]+)*")
 ERROR_CODES = range(100, 600)
 CLIENT_ERRORS = range(400, 500)
 TOLD_ERROR = re.compile(r'"error"\s*:\s*[{\["].*|"type"\s*:\s*"error".*', re.DOTALL)
@@ -32,8 +34,12 @@ KEPT_WORDINGS = re.compile(
     r"|(?:does not|doesn't) support (?:tools?|tool use|tool calling|function calling|images? input|images?|vision|audio|thinking|chat"
     r"|completions?|embeddings?)\b"
     r"|\bnot found\b", re.IGNORECASE)
-WORDS_OF_AN_ERROR = ("message", "detail", "type", "code")
-OWN_WORDS_OF_AN_EVENT = ("message", "param", "code")
+WORDS_OF_AN_ERROR = ("error", "message", "detail", "type", "code")
+SHAPE_FIELDS = ("type", "object", "status", "finish_reason", "stop_type")
+ANSWER_FIELDS = frozenset((
+    "id", "model", "created_at", "item_id", "previous_response_id", "system_fingerprint", "choices", "content", "output", "response",
+    "delta", "text", "tokens", "logprobs", "completion_probabilities", "reasoning_content", "usage", "timings", "prompt", "input",
+    "instructions", "metadata", "tools", "tool_choice", "reasoning", "incomplete_details"))
 
 
 def plain_kind(value) -> str:
@@ -96,16 +102,52 @@ def keys_in(headers: dict | None) -> set[str]:
     return {key} if key else set()
 
 
-def logged_failure(detail, keys: set[str] = frozenset(), level: int = logging.WARNING) -> Failure:
-    told = detail if isinstance(detail, dict) else {"message": detail}
-    said = written_out([told.get(name) for name in WORDS_OF_AN_ERROR])
-    failure = failure_told_by(said, plain_kind(told.get("type")), plain_code(told.get("code")))
-    log.log(level, "the model answered with an error%s: %s", failure.known, failure_to_log(written_out(detail, without_chat), keys))
-    return failure
+def places_of_an_error(payload: dict) -> list[dict]:
+    choices = payload.get("choices")
+    places = [payload.get("response"), *(choices if isinstance(choices, list) else [])]
+    return [place for place in places if isinstance(place, dict) and place.get("error")]
+
+
+def holds_an_error(payload) -> bool:
+    return isinstance(payload, dict) and bool(payload.get("error") or places_of_an_error(payload))
+
+
+def reports_a_failure(payload) -> bool:
+    return holds_an_error(payload) or isinstance(payload, dict) and payload.get("type") in FAILED_EVENT_TYPES
+
+
+def is_a_single_value(value) -> bool:
+    return isinstance(value, (str, int, float)) and value != ""
+
+
+def cause_in(payload: dict) -> dict:
+    beside = {name: value for name, value in payload.items() if name not in ANSWER_FIELDS and is_a_single_value(value)}
+    cause = {**beside, **{name: payload[name] for name in ("error", "detail") if payload.get(name)}}
+    inside = [{name: place[name] for name in WORDS_OF_AN_ERROR if name == "error" or is_a_single_value(place.get(name))}
+              for place in places_of_an_error(payload)]
+    return {**cause, **({"inside": inside} if inside else {})}
+
+
+def errors_in(cause: dict) -> list[dict]:
+    return [layer["error"] if isinstance(layer.get("error"), dict) else layer for layer in (cause, *cause.get("inside", ()))]
+
+
+def words_in(errors: list[dict]) -> str:
+    return written_out([error[name] for error in errors for name in WORDS_OF_AN_ERROR if not isinstance(error.get(name), (dict, type(None)))])
+
+
+def first_plain(plain, errors: list[dict], name: str):
+    return next((found for error in errors if (found := plain(error.get(name)))), "")
 
 
 def failure_in(payload: dict, keys: set[str] = frozenset(), level: int = logging.WARNING) -> Failure:
-    return logged_failure(payload.get("error") or payload, keys, level)
+    cause = cause_in(payload)
+    errors = errors_in(cause)
+    said = words_in([cause, *cause.get("inside", ()), *errors])
+    failure = failure_told_by(said, first_plain(plain_kind, errors, "type"), first_plain(plain_code, errors, "code"), bool(cause))
+    if cause:
+        log.log(level, "the model answered with an error%s: %s", failure.known, failure_to_log(written_out(cause, without_chat), keys))
+    return failure
 
 
 def unreadable_failure(text: str, keys: set[str], untold: str, level: int = logging.WARNING) -> Failure:
@@ -124,29 +166,45 @@ def refusal_in(error: urllib.error.HTTPError, keys: set[str] = frozenset(), leve
         return Failure(is_told=False)
     except (ValueError, RecursionError):
         return unreadable_failure(text, keys, written_out(without_quotes(text)), level)
-    if not payload or payload in ({"error": None}, {"error": {}}):
-        return Failure(is_told=False)
     return failure_in(payload if isinstance(payload, dict) else {"error": payload}, keys, level)
 
 
-def plain_member(detail, keys: set[str]):
-    failure = logged_failure(detail, keys)
-    return failure.message if isinstance(detail, str) else failure.as_member()
+def is_kept_beside_an_error(name: str, value) -> bool:
+    if value is None or isinstance(value, (int, float)):
+        return True
+    if name in SHAPE_FIELDS:
+        return isinstance(value, str) and bool(SHAPE_WORD.fullmatch(value))
+    if name == "message":
+        return isinstance(value, dict) and "role" in value
+    return name in ANSWER_FIELDS
+
+
+def plain_payload(payload: dict, failure: Failure) -> dict:
+    plain = {name: value for name, value in payload.items() if is_kept_beside_an_error(name, value)}
+    if payload.get("error"):
+        plain["error"] = failure.message if isinstance(payload["error"], str) else failure.as_member()
+    elif payload.get("type") == FAILED_EVENT:
+        plain = {**plain, **failure.as_member(), "type": FAILED_EVENT}
+    if isinstance(payload.get("message"), str):
+        plain["message"] = failure.message
+    return plain
+
+
+def is_an_error_event(payload) -> bool:
+    return isinstance(payload, dict) and payload.get("type") == FAILED_EVENT and bool(payload.get("message"))
 
 
 def told_plainly(payload, keys: set[str]) -> dict | None:
-    if not isinstance(payload, dict):
+    if not holds_an_error(payload) and not is_an_error_event(payload):
         return None
-    response = payload.get("response")
-    if payload.get("error"):
-        payload = {**payload, "error": plain_member(payload["error"], keys)}
-    elif payload.get("type") == FAILED_EVENT and payload.get("message"):
-        return {**{name: value for name, value in payload.items() if name not in OWN_WORDS_OF_AN_EVENT}, **plain_member(payload, keys), "type": FAILED_EVENT}
-    elif not isinstance(response, dict) or not response.get("error"):
-        return None
-    if isinstance(response, dict) and response.get("error"):
-        payload = {**payload, "response": {**response, "error": plain_member(response["error"], keys)}}
-    return payload
+    failure, places = failure_in(payload, keys), places_of_an_error(payload)
+    plain = plain_payload(payload, failure)
+    if any(place is payload.get("response") for place in places):
+        plain["response"] = plain_payload(payload["response"], failure)
+    if isinstance(payload.get("choices"), list):
+        plain["choices"] = [plain_payload(choice, failure) if any(choice is place for place in places) else choice
+                            for choice in payload["choices"]]
+    return plain
 
 
 def with_errors_told_plainly(text: str, keys: set[str] = frozenset()) -> str | None:

@@ -265,6 +265,34 @@ def test_an_error_status_of_a_remote_server_is_told_plainly_and_logged(running, 
     assert "open /srv/x" in caplog.text and GOOD_KEY not in said + caplog.text
 
 
+BESIDE = {"content": "a poem", "index": 2, "path": "/srv/x", "message": WHOLE, "debug": {"host": "192.0.2.7"}, "status": "/srv/x"}
+
+
+@pytest.mark.parametrize("way", ["/completion", "/v1/responses", "/v1/messages"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_the_fields_beside_an_error_leak_nothing_and_the_answer_text_stays(running, caplog, way, stream):
+    said = fails_with(running, way, stream, {**BESIDE, "error": {"message": "broke"}})[1]
+    assert '"content": "a poem"' in said and '"index": 2' in said and not any(private in said for private in PRIVATE)
+    assert "open /srv/x" in caplog.text and "a poem" not in caplog.text and KEY not in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", WAYS)
+def test_an_error_that_is_only_a_yes_keeps_its_cause_in_the_log(running, caplog, way, stream):
+    said = fails_with(running, way, stream, {"error": True, "message": WHOLE})[1]
+    assert MODEL_FAILED in said and not any(private in said for private in PRIVATE)
+    assert "open /srv/x" in caplog.text and KEY not in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("way", WAYS)
+def test_an_error_inside_a_choice_is_told_plainly_and_logged(running, caplog, way, stream):
+    choice = {"index": 0, "finish_reason": "error", "error": {"message": WHOLE, "code": 502}, "path": "/srv/x"}
+    said = fails_with(running, way, stream, {"choices": [choice]})[1]
+    assert f"{MODEL_FAILED} (code 502)" in said and not any(private in said for private in PRIVATE)
+    assert "open /srv/x" in caplog.text and KEY not in caplog.text
+
+
 SECRET_CHAT = "my diary"
 
 
@@ -313,6 +341,11 @@ def test_an_error_nested_very_deeply_is_still_told_plainly(running, caplog, stat
     running.launcher.replies[CHAT] = {"status": status, "json": nested}
     code, said = answer_to(running, "/api/chat", False)
     assert code == 500 and MODEL_FAILED in said and "the model answered with an error" in caplog.text
+
+
+def test_a_number_beside_an_error_is_kept():
+    told = json.loads(errors_scrubbed(json.dumps({"error": "broke", "status": 500, "done": True})))
+    assert told == {"error": MODEL_FAILED, "status": 500, "done": True}
 
 
 @pytest.mark.time_limit(10)

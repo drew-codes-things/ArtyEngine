@@ -29,10 +29,10 @@ from .callers import VoiceCallers
 from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
 from .cards import listed_card_status
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes, asks_to_carry_on, carried_turn
-from .compat import CompatRoutes, RelayError, openai_error, reports_a_failure, runner_refusal
+from .compat import CompatRoutes, RelayError, openai_error, runner_refusal
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
-from .failures import failure_in, keys_in
+from .failures import failure_in, holds_an_error, keys_in, reports_a_failure
 from .guestdoor import GuestDoor, NoKey
 from .guests import close_door, open_door
 from .gguf import GgufError
@@ -560,7 +560,7 @@ def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn 
         events = remote.EventStream(response)
         try:
             for event in events:
-                if event.get("error"):
+                if holds_an_error(event):
                     failure = failure_in(event, keys_in(headers))
                     raise ReplyCut(failure.status, failure.message)
                 if turn is not None and turn.stopped and not events.ended:
