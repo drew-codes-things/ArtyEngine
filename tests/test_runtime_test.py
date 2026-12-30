@@ -303,6 +303,27 @@ def test_a_change_of_what_it_was_measured_for_sends_the_model_back(tmp_path, clo
     assert f"void because the {named} changed" in went_back(pool)[MODEL] and caplog.text.count("went back to the normal runtime") == 1
 
 
+@pytest.mark.parametrize("later, runs_on", [("590.10", RUNTIME), ("600.1", "default"), ("", "default")])
+def test_a_driver_only_its_tool_can_tell_is_read_again_at_every_load(tmp_path, clock, monkeypatch, later, runs_on):
+    found = ["590.10"]
+    monkeypatch.setattr(guessahead.gpu, "nvidia_driver", lambda: found[-1])
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    pool.guesses.read_driver = lambda backend: ""
+    compare(pool)
+    assert load(pool) == RUNTIME
+    found.append(later)
+    assert load(pool) == runs_on and bool(went_back(pool)) == (later == "600.1")
+
+
+def test_a_running_model_answers_without_another_look_at_the_machine(tmp_path, clock):
+    pool, reads = pool_with(tmp_path, TwoRuntimes(clock)), []
+    compare(pool)
+    first, _ = pool.acquire(pool.store.get(MODEL), None)
+    pool.guesses.read_driver = lambda backend: reads.append(backend) or "590.10"
+    again, _ = pool.acquire(pool.store.get(MODEL), None)
+    assert again is first and first.plan.runtime_name == RUNTIME and reads == []
+
+
 def test_another_context_runs_on_the_normal_runtime_and_the_measured_one_still_counts(tmp_path, clock):
     pool = pool_with(tmp_path, TwoRuntimes(clock))
     compare(pool)

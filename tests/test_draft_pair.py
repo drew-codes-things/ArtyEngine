@@ -161,6 +161,18 @@ def test_nothing_is_measured_when_the_driver_cannot_be_told(tmp_path, monkeypatc
     assert not launcher.launched
 
 
+@pytest.mark.parametrize("later, is_used", [("590.10", True), ("600.1", False), ("", False)])
+def test_a_driver_only_its_tool_can_tell_is_read_again_at_every_start(tmp_path, monkeypatch, later, is_used):
+    found = ["590.10"]
+    monkeypatch.setattr(guessahead.gpu, "nvidia_driver", lambda: found[-1])
+    pool, _ = pair_pool(tmp_path)
+    with_a_driver(pool, "")
+    compare(pool)
+    assert uses_the_pair(load(pool))
+    found.append(later)
+    assert uses_the_pair(load(pool)) is is_used
+
+
 def test_the_owner_switches_it_off_for_good(tmp_path):
     compare(pair_pool(tmp_path)[0])
     runner = load(pair_pool(tmp_path, setting="off")[0])

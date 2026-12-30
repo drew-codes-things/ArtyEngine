@@ -266,7 +266,6 @@ class GuessAhead:
         self.reading_help = threading.Lock()
         self.read_driver: Callable[[str], str] = gpu.loaded_driver
         self.cards: list = []
-        self.driver = ""
         self.seen_speeds: dict[str, deque] = {}
         self.judging = threading.Lock()
         self.decisions: dict[str, Guess] = {}
@@ -417,8 +416,11 @@ class GuessAhead:
         return True
 
     def place(self, plan) -> dict | None:
-        self.driver = self.read_driver(self.backend.memory_backend) or self.driver or gpu.nvidia_driver()
-        return {"driver": self.driver, "engine": VERSION, "context": plan.ctx} if self.driver else None
+        driver = self._driver()
+        return {"driver": driver, "engine": VERSION, "context": plan.ctx} if driver else None
+
+    def _driver(self) -> str:
+        return self.read_driver(self.backend.memory_backend) or gpu.nvidia_driver()
 
     def identity(self, plan, draft=None) -> dict | None:
         card = ["processor"] if self.backend.runs_everything_on_the_cpu else self._card_names()

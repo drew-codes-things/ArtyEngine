@@ -144,11 +144,11 @@ def nvidia_driver() -> str:
 
 
 def loaded_driver(backend: str, modules: Path = LOADED_MODULES) -> str:
-    name = "nvidia" if backend in NVIDIA_BACKENDS else "amdgpu"
+    module = modules / ("nvidia" if backend in NVIDIA_BACKENDS else AMD_DRIVER)
     try:
-        return (modules / name / "version").read_text().strip()
+        return (module / "version").read_text().strip()
     except OSError:
-        return platform.release() if backend in AMD_BACKENDS else ""
+        return platform.release() if backend in AMD_BACKENDS and module.is_dir() else ""
 
 
 def nvidia_compute_capabilities() -> list[tuple[int, int]]:

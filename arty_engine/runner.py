@@ -692,6 +692,8 @@ class RunnerPool:
 
     def _is_measured_for(self, plan: LaunchPlan) -> bool:
         measurement = self.extras.measurement_of(plan.model.name, self.resolve_name)
+        if measurement and self._is_running_already(plan):
+            return True
         place = self.measured_place(plan) if measurement else None
         if place is None:
             return False
@@ -705,6 +707,11 @@ class RunnerPool:
             self.extras.go_back(plan.model.name, plan.runtime_name, f"the measurement is void because the {' and the '.join(changed)} "
                                 "changed", self.resolve_name)
         return False
+
+    def _is_running_already(self, plan: LaunchPlan) -> bool:
+        with self.state:
+            runner = self.runners.get(plan.model.name)
+            return bool(runner and runner.alive and runner.plan.key == plan.key)
 
     def plan_on(self, runtime_name: str, model: Model, ctx: int | None, cpu_only: bool = False,
                 load_options: dict | None = None) -> LaunchPlan:

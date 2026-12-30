@@ -205,3 +205,25 @@ def test_a_link_through_wsl_is_unknown(monkeypatch):
     monkeypatch.setattr(gpu, "reads_through_wsl", lambda backend: True)
     monkeypatch.setattr(gpu, "amd_card_links", lambda: pytest.fail("the links were read"))
     assert gpu.card_links("rocm") == {}
+
+
+def module_folder(tmp_path, name: str, version: str | None):
+    (tmp_path / name).mkdir()
+    if version is not None:
+        (tmp_path / name / "version").write_text(f"{version}\n")
+    return tmp_path
+
+
+@pytest.mark.parametrize("backend, module, version, found", [
+    ("cuda", "nvidia", "590.10", "590.10"), ("cuda", "nvidia", None, ""), ("cuda", "amdgpu", "6.1", ""),
+    ("rocm", "amdgpu", "6.1", "6.1"), ("vulkan", "amdgpu", "6.1", "6.1"), ("rocm", "amdgpu", None, "the kernel"),
+    ("rocm", "nvidia", "590.10", ""), ("vulkan", "nvidia", "590.10", ""), ("cpu", "amdgpu", None, "")])
+def test_the_driver_is_read_from_its_own_kernel_module(tmp_path, monkeypatch, backend, module, version, found):
+    monkeypatch.setattr(gpu.platform, "release", lambda: "the kernel")
+    assert gpu.loaded_driver(backend, module_folder(tmp_path, module, version)) == found
+
+
+@pytest.mark.parametrize("rows, found", [("16303, 12.0, 590.10, New Card\n12282, 8.6, 590.10, Older Card\n", "590.10"), ("16303, 12.0\n", ""), (None, "")])
+def test_the_nvidia_driver_is_read_from_its_own_column(monkeypatch, rows, found):
+    monkeypatch.setattr(gpu, "_output", lambda command: rows)
+    assert gpu.nvidia_driver() == found
