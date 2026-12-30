@@ -9,7 +9,7 @@ from Hugging Face and runs speculative decoding, behind one HTTP API.**
 
 [![Python](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square&logo=python&logoColor=white)](https://www.python.org/)
 [![Dependencies](https://img.shields.io/badge/dependencies-standard%20library-brightgreen?style=flat-square)](#install)
-[![License](https://img.shields.io/badge/license-PolyForm%20Strict%201.0.0-orange?style=flat-square)](LICENSE)
+[![License](https://img.shields.io/badge/license-Apache%202.0-blue?style=flat-square)](LICENSE)
 
 </div>
 
@@ -55,7 +55,7 @@ It is also the server of Arty, a self-hosted assistant, which is optional: Arty'
 send every model request to it, through the engine's HTTP API (`/api/chat`, `/api/generate`, `/api/embed` and the rest,
 listed in [docs/api.md](docs/api.md)).
 
-**Who it is for.** People who run Arty, and noncommercial self-hosters who want a model server for one GPU that is
+**Who it is for.** People who run Arty, and self-hosters who want a model server for one GPU that is
 Python standard library only (see [License](#license)).
 
 **Version.** 0.1.0, as `GET /api/version` reports it. The engine itself has no tagged release yet; the model runtime
@@ -263,7 +263,7 @@ replay answers recorded from real runs (`tests/fixtures/`).
 
 ## License
 
-[PolyForm Strict 1.0.0](LICENSE). In short: you may use the engine for any noncommercial purpose (personal use,
-research, hobby projects, and use by charities, schools, public research and government bodies), but you may not
-distribute it or make changes or new works based on it. It comes as is, without warranty. See [NOTICE](NOTICE) and
-[THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for the model runtime the engine starts, which is MIT licensed.
+[Apache License 2.0](LICENSE). In short: you may use, change and pass on the engine for any purpose, also a commercial one,
+as long as you keep the licence and [NOTICE](NOTICE) with it and say what you changed. It comes as is, without warranty.
+The parts of others keep their own licences: see [NOTICE](NOTICE), and [THIRD_PARTY_NOTICES](THIRD_PARTY_NOTICES) for the
+model runtime the engine starts, which is MIT licensed.
