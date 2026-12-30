@@ -15,7 +15,7 @@ from gguf_writer import write_gguf
 REPO = Path(__file__).resolve().parents[1]
 TESTS = REPO / "tests"
 WAIT_SECONDS = 20
-KEPT_VARIABLES = ("PATH", "LANG", "SYSTEMROOT")
+KEPT_VARIABLES = ("PATH", "PYTHONPATH", "LANG", "SYSTEMROOT")
 STAND_IN = f"""#!{sys.executable}
 import sys
 import time
