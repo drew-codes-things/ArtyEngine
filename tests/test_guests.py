@@ -143,9 +143,9 @@ def test_the_key_is_read_anew_and_a_file_others_can_read_opens_nothing(opened, c
     assert "another-key" not in caplog.text
 
 
-@pytest.mark.parametrize("method, path", [("GET", path) for path in ("/", "/health", "/api/status", "/api/logs", "/api/tags", "/api/ps",
+@pytest.mark.parametrize("method, path", [("GET", path) for path in ("/", "/health", "/api/status", "/api/logs", "/api/tags", "/api/ps", "/api/model-cards",
                                                                      "/api/version", "/props", "/slots", "/metrics", "/v1/models/x")]
-                         + [("POST", path) for path in ("/api/chat", "/api/generate", "/api/pull", "/completion", "/v1/completions",
+                         + [("POST", path) for path in ("/api/chat", "/api/generate", "/api/pull", "/api/model-cards", "/completion", "/v1/completions",
                                                         "/v1/embeddings", "/tokenize", "/apply-template", "/slots/0", "/v1/responses")]
                          + [("DELETE", "/api/delete"), ("HEAD", "/v1/models"), ("PUT", CHAT), ("OPTIONS", CHAT)])
 def test_there_is_nothing_else_behind_the_door(opened, method, path):

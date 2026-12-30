@@ -133,7 +133,8 @@ def test_a_model_list_follows_an_old_name(tmp_path):
 @pytest.mark.parametrize("path,method", [("/api/delete", "DELETE"), ("/api/delete/", "DELETE"), ("/api/pull", "POST"), ("/api/create", "POST"),
                                          ("/api/copy", "POST"), ("/api/rename", "POST"), ("/api/load-test", "POST"),
                                          ("/api/guess-test", "POST"), ("/api/tune", "POST"), ("/api/blobs/sha256:00", "POST"), ("/api/logs", "GET"),
-                                         ("/api/extra-runtimes", "GET"), ("/api/extra-runtimes", "POST")])
+                                         ("/api/extra-runtimes", "GET"), ("/api/extra-runtimes", "POST"),
+                                         ("/api/model-cards", "GET"), ("/api/model-cards", "POST")])
 def test_only_a_managing_key_changes_the_store_or_reads_logs(running, path, method):
     body = {} if method != "GET" else None
     status, answer = ask(running, path, PLAIN, body, method)
@@ -252,7 +253,8 @@ def test_the_formats_command_sends_the_key_too(running, monkeypatch, capsys):
     assert json.loads(capsys.readouterr().out) == {"asked": CHAT}
 
 
-@pytest.mark.parametrize("command", [["tune", CHAT], ["guess-test", CHAT], ["gpu-layout"], ["extras", "normal", CHAT]])
+@pytest.mark.parametrize("command", [["tune", CHAT], ["guess-test", CHAT], ["gpu-layout"], ["model-cards"],
+                                     ["model-cards", "set", CHAT, "auto"], ["extras", "normal", CHAT]])
 def test_the_commands_that_measure_or_place_a_model_send_the_key_too(running, monkeypatch, capsys, command):
     monkeypatch.setenv(keys.KEY_VARIABLE, "made-up-wrong-key")
     command = [command[0], "--engine", running.url, *command[1:]]
