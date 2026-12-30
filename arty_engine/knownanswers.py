@@ -33,11 +33,15 @@ SPOKEN_NUMBER = re.compile(rf"(?<!\w)(?<!\d[.,])[-\u2212]?\d+(?:[.,]\d+)*|(?<![\
 IN_THOUSANDS = re.compile(r"-?\d{1,3}(?:,\d{3})+(?:\.\d+)?")
 SPOKEN_WORD = re.compile(r"[^\W_]+")
 NEGATIONS = frozenset("not no nicht kein pas non".split())
-SMALL_WORDS = frozenset("""a an answer as be boxed correct final in is it its known of s so spelled spelling sure text that the to word would yes
+SMALL_WORDS = frozenset("""a an answer as be correct final in is it its known of s so spelled spelling sure that the to word would yes
 antwort das der die ein eine einer es ist ja lautet c est l la le les oui réponse un une""".split())
 MARKS = r"(?:[^\S\n]|[*_`()\[\]-])*"
 LIST_JOINT = re.compile(rf"{MARKS}(?:(?:[,;/|\n]|\b(?:and|or|und|oder|et|ou)\b){MARKS})+", re.IGNORECASE)
 ONLY_MARKS = re.compile(MARKS)
+SIDE_BY_SIDE = re.compile(r"[^\w:=>?\u2192\u21d2]*")
+TYPESETTING = re.compile(r"\\[A-Za-z]+\s*\{|[{}]")
+ARTICLE = re.compile(r"\b(?:a|an|the|das|der|die|ein|eine|einer|l|la|le|les|un|une)\b", re.IGNORECASE)
+NAMED_WITH_THEIR_COUNTRY = frozenset("capital hauptstadt capitale".split())
 MOST_WORDS_OF_A_GUESS = 2
 
 
@@ -46,6 +50,7 @@ class Question:
     prompt: str
     answers: tuple
     kind: str = TEXT
+    subject: str = ""
 
     @property
     def fields(self) -> dict:
@@ -61,7 +66,8 @@ class Outcome:
 
 
 def variants(prompt: str, answers: dict) -> tuple[Question, ...]:
-    return tuple(Question(prompt.format(*(given if isinstance(given, tuple) else (given,))), tuple(said.split(" or ")))
+    return tuple(Question(prompt.format(*(given if isinstance(given, tuple) else (given,))), tuple(said.split(" or ")),
+                          subject=given.casefold() if isinstance(given, str) else "")
                  for given, said in answers.items())
 
 
@@ -198,15 +204,28 @@ def says_number(said: str, question: Question) -> bool:
     return not is_a_list and all(found[index][1] in given for index in others)
 
 
+def are_two_answers(said: str, neighbours: list, question: Question, may_be_any_word: bool = True) -> bool:
+    if len(neighbours) < 2:
+        return False
+    (one, first), (other, second) = neighbours
+    joint = ARTICLE.sub("", said[one.end():other.start()])
+    if question.subject in (first, second) and SIDE_BY_SIDE.fullmatch(joint):
+        return True
+    return may_be_any_word and LIST_JOINT.fullmatch(joint) is not None
+
+
 def says_word(said: str, question: Question) -> bool:
     right = {answer.casefold() for answer in question.answers}
     found = [(word, word[0].casefold()) for word in SPOKEN_WORD.finditer(said)]
-    first = next((index for index, (_, word) in enumerate(found) if word in right), None)
-    if first is None or not {word for _, word in found} <= right | SMALL_WORDS | set(words_in(question.prompt)):
+    if not {word for _, word in found} <= right | SMALL_WORDS | set(words_in(question.prompt)):
         return False
-    if not first or found[first - 1][1] in SMALL_WORDS:
-        return True
-    return not LIST_JOINT.fullmatch(said[found[first - 1][0].end():found[first][0].start()])
+    telling = [(place, word) for place, word in found if word in right or word not in SMALL_WORDS]
+    first = next((index for index, (_, word) in enumerate(telling) if word in right), None)
+    if first is None:
+        return False
+    before, after = telling[max(first - 1, 0):first + 1], telling[first:first + 2]
+    names_its_country = not NAMED_WITH_THEIR_COUNTRY.isdisjoint(words_in(question.prompt))
+    return not are_two_answers(said, before, question) and (names_its_country or not are_two_answers(said, after, question, False))
 
 
 def object_in(text: str) -> dict | None:
@@ -249,7 +268,7 @@ def judged_answer(question: Question, message: dict) -> Outcome:
         found = object_in(text)
         return Outcome(False, NO_JSON) if found is None else Outcome(found == dict(zip(SCHEMA["required"], question.answers)))
     says_it = says_number if question.answers[0].isdigit() else says_word
-    return Outcome(says_it(final_answer_in(text), question))
+    return Outcome(says_it(TYPESETTING.sub(" ", final_answer_in(text)), question))
 
 
 def count_right(outcomes: list[Outcome]) -> int:
