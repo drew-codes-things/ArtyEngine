@@ -3,6 +3,7 @@ import logging
 import math
 import os
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 from .config import Config, Runtime, configured_for
@@ -188,13 +189,14 @@ class ExtraRuntimes:
             return ""
         return f"it reads {' and '.join(f'.{name}' for name in entry.reads)} files, and {model.name} is a .{found} file"
 
-    def _describe(self, entry: ExtraRuntime, facts: MachineFacts, model: Model | None) -> dict:
+    def _describe(self, entry: ExtraRuntime, facts: MachineFacts, model: Model | None, unreadable_place: str) -> dict:
         lines, package = check(entry, facts), entry.package_for(facts.platform)
         fits, unreadable = can_run(lines), self._unreadable(entry, model) if model else ""
         own_problem = self.problem_with(entry) if entry.id in self.own_paths else ""
         with self.lock:
             chosen = {name: choice for name, choice in self.choices.items() if choice["runtime"] == entry.id}
         models = {name: choice["went_back"] for name, choice in chosen.items()}
+        used = sorted(name for name, choice in chosen.items() if not choice["went_back"] and choice.get("measurement"))
         measured = {name: choice["measurement"]["why"] for name, choice in sorted(chosen.items()) if choice.get("measurement")}
         return {"id": entry.id, "name": entry.display_name, "summary": entry.summary, "version": entry.version,
                 "licence": entry.licence, "licence_notice": entry.licence_notice, "official_project": entry.official_project,
@@ -205,14 +207,16 @@ class ExtraRuntimes:
                 "can_be_installed": fits and entry.is_installable(package), "installed": self.is_installed(entry),
                 "install_note": f"the path given under {PATHS} cannot be used: {own_problem}" if own_problem else
                                 install_note(entry, package), "start_note": start_note(entry),
-                "models": sorted(name for name, went_back in models.items() if not went_back and name in measured),
+                "models": [] if unreadable_place else used,
+                "held_back": dict.fromkeys(used, unreadable_place) if unreadable_place else {},
                 "not_measured": sorted(name for name, went_back in models.items() if not went_back and name not in measured),
                 "measured": measured,
                 "went_back": {name: went_back for name, went_back in sorted(models.items()) if went_back}}
 
-    def listing(self, again: bool = False, model: Model | None = None) -> dict:
+    def listing(self, again: bool = False, model: Model | None = None, read_place_problem: Callable[[], str] = str) -> dict:
         facts = self.machine(again)
-        entries = [self._describe(entry, facts, model) for entry in self.catalogue.values()]
+        unreadable_place = read_place_problem() if any(choice.get("measurement") for choice in self.choices.values()) else ""
+        entries = [self._describe(entry, facts, model, unreadable_place) for entry in self.catalogue.values()]
         return {"switched_on": self.is_on, "switch_note": "" if self.is_on else SWITCHED_OFF, "read_at": facts.read_at,
                 "best_pick": self._best_pick(entries), "runtimes": entries}
 

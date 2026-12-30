@@ -685,7 +685,7 @@ they nor the downloads were ever tried with the real programs.
 - **What a comparison counts for.** The model and its file, the card, the driver, both runtimes, the settings, the engine
   version and the context. When one changes, the model goes back to the normal runtime until it is measured again. A request with another
   context runs on the normal runtime and changes nothing else. All of this is looked at when the model loads, so a changed driver counts
-  from the next load on.
+  from the next load on. While the card or its driver can't be read, the model stays on the normal runtime and the list says so.
 - **What counts as a changed extra runtime.** The size or the time of any file it runs or loads: its program, script and
   Python, and every program, library and Python file in its folder. For the program of your own install these are the
   files beside it and in the `lib`, `lib64` and `_internal` folders there. Of a program in a folder the system

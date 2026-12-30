@@ -3,13 +3,18 @@ import json
 import sys
 import urllib.error
 import urllib.request
+from functools import partial
+from pathlib import Path
 
-from .config import load_config
+from .backend import resolve_backend
+from .config import Config, load_config
 from .extracheck import MET
 from .extras import NOT_MEASURED, ExtraError, ExtraRuntimes
+from .guessahead import GuessAhead
 from .guesstest import WHOLE_TEST_TIMEOUT_SECONDS
 from .keys import client_headers
 from .rename import error_text
+from .runner import GUESS_FILE
 
 ROUTE = "/api/extra-runtimes"
 TIMEOUT_SECONDS = 120
@@ -36,6 +41,8 @@ def report(listing: dict) -> None:
             print(f"  note: {note}")
         for model, why in entry["measured"].items():
             print(f"  {model}: {why}")
+        for model, why in entry["held_back"].items():
+            print(f"  {model} is not used here now: {why}")
         for model in entry["not_measured"]:
             print(f"  {model}: {NOT_MEASURED}")
         for model, why in entry["went_back"].items():
@@ -44,6 +51,10 @@ def report(listing: dict) -> None:
     print(f"best pick: {best['id'] or 'none'} ({best['why']})")
     if listing["switch_note"]:
         print(listing["switch_note"])
+
+
+def place_problem(config: Config) -> str:
+    return GuessAhead(config, resolve_backend(config), Path(config.state_dir) / GUESS_FILE, str).place_problem()
 
 
 def agrees(question: str) -> bool:
@@ -116,7 +127,7 @@ def main(argv: list[str]) -> int:
         elif arguments.action == "install":
             install(ExtraRuntimes(config), arguments.id, arguments.yes)
         else:
-            listing = ExtraRuntimes(config).listing()
+            listing = ExtraRuntimes(config).listing(read_place_problem=partial(place_problem, config))
             print(json.dumps(listing, indent=2)) if arguments.json else report(listing)
     except urllib.error.HTTPError as error:
         print(f"not done: {error_text(error)}", file=sys.stderr)

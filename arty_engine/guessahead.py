@@ -49,6 +49,7 @@ NO_PREDICTION_LAYERS = "the model file carries no prediction layers"
 NO_DRAFT_MODEL = "it needs a second model, which speculative.draft names"
 HELP_UNREAD = "the runtime's help has not been read yet or could not be read; the next start of the model looks again"
 UNKNOWN_CARD = "the card, its driver or a file of the model cannot be told, so a measurement could not be voided when it changes"
+UNREADABLE_PLACE = "the card or its driver cannot be read, so the model stays on the normal runtime until they can"
 SET_ON = "switched on by the guess_ahead setting"
 DIFFERED = "the last measurement did not get the same answers with it"
 CHANGED_PARTS = {"model": "model", "model_file": "model file", "card": "card", "backend": "card", "runtime": "runtime version"}
@@ -418,6 +419,9 @@ class GuessAhead:
     def place(self, plan) -> dict | None:
         driver = self._driver()
         return {"driver": driver, "engine": VERSION, "context": plan.ctx} if driver else None
+
+    def place_problem(self) -> str:
+        return "" if self._driver() and self._card_names() else UNREADABLE_PLACE
 
     def _driver(self) -> str:
         return self.read_driver(self.backend.memory_backend) or gpu.nvidia_driver()

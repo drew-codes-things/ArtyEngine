@@ -1023,7 +1023,8 @@ def make_handler(engine: Engine):
 
         def extra_runtimes(self):
             named = parse_qs(urlsplit(self.path).query).get("model")
-            self._send_json(200, engine.pool.extras.listing(model=engine.model(named[0]) if named else None))
+            self._send_json(200, engine.pool.extras.listing(model=engine.model(named[0]) if named else None,
+                                                            read_place_problem=engine.pool.guesses.place_problem))
 
         def change_extra_runtimes(self):
             if not is_this_machine(self.client_address[0]) or came_through_a_proxy(self.headers):
@@ -1032,7 +1033,8 @@ def make_handler(engine: Engine):
             if request.get("action") == "measure":
                 self._run_test("runtime test", self._compare_runtimes, request)
                 return
-            changes = {"check": lambda: extras.listing(again=True, model=engine.model(request["model"]) if request.get("model") else None),
+            changes = {"check": lambda: extras.listing(again=True, model=engine.model(request["model"]) if request.get("model") else None,
+                                                       read_place_problem=engine.pool.guesses.place_problem),
                        "install": lambda: extras.install(request.get("id"), request.get("agreed")),
                        "use": lambda: extras.use(request.get("id"), engine.runnable_model(request.get("model"))),
                        "normal": lambda: extras.use_normal(engine.model(request.get("model")), engine.resolved_name)}

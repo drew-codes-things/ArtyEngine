@@ -315,6 +315,29 @@ def test_a_driver_only_its_tool_can_tell_is_read_again_at_every_load(tmp_path, c
     assert load(pool) == runs_on and bool(went_back(pool)) == (later == "600.1")
 
 
+@pytest.mark.parametrize("card, driver", [([], "590.10"), (["New Card"], "")])
+def test_a_model_is_not_listed_as_in_use_while_its_card_or_driver_cannot_be_read(tmp_path, clock, monkeypatch, capsys, card, driver):
+    monkeypatch.setattr(guessahead.gpu, "nvidia_driver", lambda: "")
+    pool = pool_with(tmp_path, TwoRuntimes(clock))
+    compare(pool)
+    listed = pool.extras.listing(read_place_problem=pool.guesses.place_problem)["runtimes"][0]
+    assert listed["models"] == [MODEL] and listed["held_back"] == {}
+    pool.guesses.cards, pool.guesses.read_cards, pool.guesses.read_driver = [], lambda backend: card, lambda backend: driver
+    listing = pool.extras.listing(read_place_problem=pool.guesses.place_problem)
+    listed = listing["runtimes"][0]
+    assert load(pool) == "default" and listed["models"] == [] and listed["not_measured"] == [] and listed["went_back"] == {}
+    assert listed["held_back"] == {MODEL: guessahead.UNREADABLE_PLACE}
+    extrascommand.report(listing)
+    assert f"{MODEL} is not used here now: the card or its driver cannot be read" in capsys.readouterr().out
+
+
+def test_the_place_is_not_read_for_a_list_without_a_measured_model(tmp_path, clock):
+    pool, reads = pool_with(tmp_path, TwoRuntimes(clock)), []
+    pool.extras.use(RUNTIME, pool.store.get(MODEL))
+    pool.extras.listing(read_place_problem=lambda: reads.append(1) or "")
+    assert reads == []
+
+
 @pytest.mark.parametrize("name", ["lib/libpart.so.1.2", "bin/helper.dll", "lib/site/part.py", "kernels/one.cubin"])
 @pytest.mark.parametrize("change", ["changed", "added", "removed"])
 def test_a_changed_file_the_runtime_loads_sends_the_model_back(tmp_path, clock, name, change):
@@ -452,6 +475,20 @@ def test_the_comparison_is_asked_for_through_the_api(engine):
     engine.engine.remotes.model = lambda name: RemoteModel(name=name, remote="far", upstream="small", capabilities=[])
     assert error_of(lambda: change(engine, action="measure", id=RUNTIME, model="remote/far/small"))[0] == 400
     assert error_of(lambda: change(engine, action="measure", id="extra-9", model=MODEL))[0] == 404
+
+
+@pytest.mark.parametrize("driver, field", [("590.10", "models"), ("", "held_back")])
+def test_the_server_and_the_command_list_a_model_as_in_use_only_when_it_is(engine, tmp_path, monkeypatch, capsys, driver, field):
+    change(engine, action="install", id=RUNTIME, agreed=True)
+    change(engine, action="measure", id=RUNTIME, model=MODEL)
+    monkeypatch.setattr(guessahead.gpu, "nvidia_driver", lambda: "")
+    monkeypatch.setattr(guessahead.gpu, "loaded_driver", lambda backend: driver)
+    monkeypatch.setattr(guessahead, "read_card_names", lambda backend: ["New Card"])
+    engine.engine.pool.guesses.read_driver = lambda backend: driver
+    assert extrascommand.main(["--config", config_file(tmp_path), "--json"]) == 0
+    listings = [http_json(f"{engine.url}/api/extra-runtimes"), change(engine, action="check"), json.loads(capsys.readouterr().out)]
+    entries = [next(entry for entry in listing["runtimes"] if entry["id"] == RUNTIME) for listing in listings]
+    assert [[name for name in ("models", "held_back") if MODEL in entry[name]] for entry in entries] == [[field]] * 3
 
 
 def test_the_command_says_when_nothing_was_decided(engine, tmp_path, capsys):
