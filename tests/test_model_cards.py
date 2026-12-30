@@ -28,6 +28,8 @@ __all__ = ["clock", "fake_runtimes_that_stop_at_once", "new_files_are_closed_to_
 CHAT = "qwen3:14b"
 FIRST = "first:latest"
 ROUTE = "/api/model-cards"
+SAYS_HI = {"/v1/chat/completions": {"json": {"choices": [{"finish_reason": "stop", "message": {"content": "hi"}}]}}}
+OVER_ANY_CONTEXT = 10 ** 6
 
 
 @pytest.fixture(autouse=True)
@@ -62,6 +64,11 @@ def choose(running, gpu, model=CHAT) -> dict:
 def refusal(running, body) -> tuple[int, str]:
     status, answer = error_of(lambda: http_json(running.url + ROUTE, body))
     return status, answer["error"]
+
+
+def chat(running, options) -> None:
+    http_json(f"{running.url}/api/chat", {"model": CHAT, "messages": [{"role": "user", "content": "hi"}], "stream": False,
+                                          "options": options})
 
 
 def choose_in(pool, gpu, name=FIRST):
@@ -227,6 +234,62 @@ def test_a_loaded_model_stays_where_it_is_until_its_next_load(tmp_path, caplog, 
     seen = {"auto": None, SMALL: SMALL}.get(after if isinstance(after, str) else "", f"{BIG},{SMALL}")
     assert launcher.environments[1].get("CUDA_VISIBLE_DEVICES") == seen
     assert f"goes on {'any card' if seen is None else seen.replace(',', ' and ')} (chosen in an app)" in caplog.text
+    pool.shutdown()
+
+
+@pytest.mark.parametrize("options", [{}, {"main_gpu": 0}, {"num_batch": OVER_ANY_CONTEXT}, {"num_ctx": 4096, "main_gpu": 0}])
+@pytest.mark.parametrize("before, after", [("auto", SMALL), (SMALL, "auto"), (SMALL, BIG), ("auto", split()), (split(), "auto"),
+                                           (split(), SMALL), (SMALL, split()), (split(), split(1, 1))])
+def test_the_same_chat_after_a_choice_never_throws_the_loaded_model_out(engine_for, before, after, options):
+    running = engine_for(replies=SAYS_HI, model_settings={CHAT: {"gpu": before}}, default_keep_alive="-1")
+    chat(running, options)
+    assert choose(running, after)["waits_for_next_load"]
+    chat(running, options)
+    chat(running, options)
+    assert len(running.launcher.launched) == 1
+    running.engine.pool.unload(CHAT)
+    chat(running, options)
+    chat(running, options)
+    seen = {"auto": None}.get(after, after) if isinstance(after, str) else f"{BIG},{SMALL}"
+    assert [environment.get("CUDA_VISIBLE_DEVICES") for environment in running.launcher.environments[1:]] == [seen]
+
+
+def test_a_batch_over_the_context_never_throws_the_loaded_model_out_when_the_new_card_is_tight(engine_for):
+    running = engine_for(lambda: [a_card(BIG, "Big Card", 24576), a_card(SMALL, "Small Card", 4000)], SAYS_HI,
+                         model_settings={CHAT: {"gpu": BIG}}, default_keep_alive="-1")
+    chat(running, {"num_batch": OVER_ANY_CONTEXT})
+    choose(running, SMALL)
+    chat(running, {"num_batch": OVER_ANY_CONTEXT})
+    assert len(running.launcher.launched) == 1
+    running.engine.pool.unload(CHAT)
+    chat(running, {"num_batch": OVER_ANY_CONTEXT})
+    batches = [process.arguments[process.arguments.index("-b") + 1] for process in running.launcher.launched]
+    assert int(batches[1]) < int(batches[0])
+
+
+def test_a_chat_that_needs_another_start_loads_once_on_the_new_card(engine_for):
+    running = engine_for(replies=SAYS_HI, default_keep_alive="-1")
+    chat(running, {})
+    choose(running, SMALL)
+    chat(running, {"main_gpu": 0})
+    chat(running, {"main_gpu": 0})
+    assert [environment.get("CUDA_VISIBLE_DEVICES") for environment in running.launcher.environments] == [None, SMALL]
+
+
+def test_a_model_another_request_loaded_before_the_choice_is_kept_by_one_that_waited(tmp_path):
+    pool, launcher = make_pool(tmp_path, {})
+    choose_in(pool, SMALL)
+    learn, earlier = pool._learn_expert_cache_if_used, []
+
+    def loaded_meanwhile(*arguments):
+        if not earlier:
+            earlier.append(None)
+            pool.card_choices.forget(FIRST, pool.resolve_name)
+            earlier.append(load(pool, "first", None))
+            choose_in(pool, SMALL)
+        return learn(*arguments)
+    pool._learn_expert_cache_if_used = loaded_meanwhile
+    assert load(pool, "first", None) is earlier[1] and len(launcher.launched) == 1
     pool.shutdown()
 
 

@@ -866,7 +866,8 @@ python3 -m arty_engine model-cards set example-model:8b GPU-11111111-aaaa-bbbb-c
 - It follows the same rules as the setting, together with the model's other settings in `engine.json`, and names only
   cards the engine finds now. When `engine.json` later rules it out (with `main_gpu`, for example), the file counts, and
   `note` and the log say so.
-- It counts from the model's next load. A loaded model finishes its answers and stays where it is until then.
+- It counts from the model's next load. A loaded model finishes its answers and stays where it is until then, also for later
+  requests, unless one needs another start, such as another context.
 - When the chosen card has gone, loading fails with the same message as for the setting, and another can be chosen.
 - What was measured on other cards (an [extra runtime](#extra-runtimes), a [pair](#a-small-model-that-guesses-for-a-big-one),
   a [tuning](#tuning-a-model-for-this-machine)) is not used on the new one, as after a change of the setting.

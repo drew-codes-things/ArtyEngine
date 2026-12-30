@@ -37,10 +37,11 @@ from .guessahead import (CHANGED_PARTS, NO_ROOM_FOR_BOTH, PLACE_PARTS, Guess, Gu
 from .keys import EVERYBODY, OWNER, caller_of
 from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
-from .model_settings import (AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB, FAIL, GUESS_AHEAD, IDLE_SETTING, INSIDE_LAYERS,
-                             LIST_SEPARATOR, LOADS_WITH, NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER, RUNTIME_CHOICE,
-                             SPLIT_MODE, CardShare, card_shares, expert_cache_refusal, extra_args_refusal, layout_arguments, layout_for,
-                             run_arguments, run_settings, sizing_slots, split_layout, split_refusal, whole_split_refusal)
+from .model_settings import (ANY_CARD, AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB, FAIL, GPU_CHOICE, GUESS_AHEAD, IDLE_SETTING,
+                             INSIDE_LAYERS, LIST_SEPARATOR, LOADS_WITH, NO_SPLIT, PROMPT_ON_DISK, RPC_ALWAYS, RPC_AUTO, RPC_NEVER,
+                             RUNTIME_CHOICE, SPLIT_MODE, CardShare, card_shares, expert_cache_refusal, extra_args_refusal,
+                             layout_arguments, layout_for, run_arguments, run_settings, sizing_slots, split_layout, split_refusal,
+                             whole_split_refusal)
 from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
@@ -304,7 +305,7 @@ class LaunchPlan:
     @property
     def key(self) -> tuple:
         return (self.model.load_digest, self.ctx, self.speculative.draft, self.speculative.spec_type, self.cpu_only,
-                json.dumps(self.load_options, sort_keys=True), self.runtime_name, self.without_measured)
+                json.dumps(self.load_options, sort_keys=True), self.runtime_name, self.without_measured, self.card_shares)
 
     @property
     def is_shaped_by_a_restricted_key(self) -> bool:
@@ -687,18 +688,26 @@ class RunnerPool:
             self._watcher.start()
 
     def plan(self, model: Model, ctx: int | None, cpu_only: bool = False, load_options: dict | None = None,
-             without_measured: bool = False) -> LaunchPlan:
+             without_measured: bool = False, card_setting: CardSetting | None = None) -> LaunchPlan:
         cpu_only = cpu_only or self.backend.runs_everything_on_the_cpu
         extra = "" if without_measured else self.extras.chosen_for(model, cpu_only, self.resolve_name)
         if extra:
-            plan = self.plan_on(extra, model, ctx, cpu_only, load_options)
+            plan = self.plan_on(extra, model, ctx, cpu_only, load_options, card_setting)
             if self._is_measured_for(plan):
                 return plan
-        plan = self.plan_on(self.normal_runtime_of(model), model, ctx, cpu_only, load_options)
+        plan = self.plan_on(self.normal_runtime_of(model), model, ctx, cpu_only, load_options, card_setting)
         return replace(plan, without_measured=without_measured)
 
     def card_setting(self, name: str) -> CardSetting:
         return self.card_choices.over(self.config.settings_for(name, self.resolve_name), name, self.resolve_name)
+
+    def _card_setting_at_start(self, name: str) -> CardSetting | None:
+        with self.state:
+            held = self.runners.get(name)
+            if held is None or not held.alive:
+                return None
+            gpu_at_start, set_by = held.plan.settings.get(GPU_CHOICE, ANY_CARD), held.plan.cards_set_by
+        return CardSetting({**self.config.settings_for(name, self.resolve_name), GPU_CHOICE: gpu_at_start}, set_by)
 
     def card_settings(self) -> dict[str, CardSetting]:
         named = {parse_name(self.resolve_name(parse_name(name).display)).display
@@ -744,8 +753,8 @@ class RunnerPool:
             return bool(runner and runner.alive and runner.plan.key == plan.key)
 
     def plan_on(self, runtime_name: str, model: Model, ctx: int | None, cpu_only: bool = False,
-                load_options: dict | None = None) -> LaunchPlan:
-        card_setting = self.card_setting(model.name)
+                load_options: dict | None = None, card_setting: CardSetting | None = None) -> LaunchPlan:
+        card_setting = card_setting or self.card_setting(model.name)
         settings = card_setting.settings
         resolve = self.resolve_name
         speculative = SpeculativeSettings() if model.is_embedding or cpu_only else self.config.speculative_for(model.name, resolve)
@@ -815,9 +824,6 @@ class RunnerPool:
                       load_options: dict) -> tuple[AutoContext | None, str]:
         if not self.config.auto_sizing:
             return None, ""
-        held = self._held_on_its_earlier_cards(model.name, cpu_only, settings, load_options)
-        if held:
-            return held, ""
         if lays_out_by_hand(settings, load_options):
             return None, LAYOUT_NOTE
         held = self._held_auto_runner(model.name, cpu_only, settings)
@@ -843,13 +849,6 @@ class RunnerPool:
             yield
         finally:
             self.load_lock.release()
-
-    def _held_on_its_earlier_cards(self, name: str, cpu_only: bool, settings: dict, load_options: dict) -> AutoContext | None:
-        with self.state:
-            held = self.runners.get(name)
-            if held is None or held.plan.load_options != load_options or is_on_the_same_cards(held.plan.settings, settings):
-                return None
-            return self._held_auto_runner(name, cpu_only, held.plan.settings)
 
     def _held_auto_runner(self, name: str, cpu_only: bool, settings: dict) -> AutoContext | None:
         with self.state:
@@ -1151,15 +1150,22 @@ class RunnerPool:
     def acquire(self, model: Model, ctx: int | None, cpu_only: bool = False,
                 load_options: dict | None = None, caller: str = ANY_CALLER, holder: str = UNRESTRICTED,
                 without_measured: bool = False) -> tuple[Runner, float]:
-        while True:
-            plan = self.plan(model, ctx, cpu_only, load_options, without_measured)
+        def planned(card_setting: CardSetting | None = None) -> LaunchPlan:
+            plan = self.plan(model, ctx, cpu_only, load_options, without_measured, card_setting)
             plan.caller, plan.holder = plan.caller or caller, holder
+            return plan
+
+        while True:
+            runner = self._reuse_on_its_earlier_cards(model.name, planned)
+            if runner:
+                return runner, 0.0
+            plan = planned()
             runner = self._reuse(plan)
             if runner:
                 return runner, 0.0
             self._learn_expert_cache_if_used(model, cpu_only)
             with self._wanted_lock(model.name):
-                runner = self._reuse(plan)
+                runner = self._reuse(plan) or self._reuse_on_its_earlier_cards(model.name, planned)
                 if runner:
                     return runner, 0.0
                 is_outdated = plan.settings != self.card_setting(model.name).settings
@@ -2275,6 +2281,12 @@ class RunnerPool:
                 self.rested.discard(plan.model.name)
                 return runner
         return None
+
+    def _reuse_on_its_earlier_cards(self, name: str, planned: Callable[[CardSetting], LaunchPlan]) -> Runner | None:
+        at_start = self._card_setting_at_start(name)
+        if at_start is None or is_on_the_same_cards(at_start.settings, self.card_setting(name).settings):
+            return None
+        return self._reuse(planned(at_start))
 
     def note_keep_alive(self, runner: Runner, keep_alive: float | None, holder: str = UNRESTRICTED) -> None:
         with self.state:
