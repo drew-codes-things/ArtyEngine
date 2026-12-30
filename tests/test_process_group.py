@@ -3,6 +3,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -11,20 +12,97 @@ import pytest
 import stand_in_runtime
 from arty_engine import processgroup
 from arty_engine.processgroup import JobLimits, ProcessGroup
-from stand_in_runtime import is_gone, is_listening
+from stand_in_runtime import is_gone, is_listening, kills_take_half_a_second
 
 
-def test_what_a_program_leaves_running_ends_when_it_ends_itself():
+def one_that_leaves_a_child() -> tuple[ProcessGroup, int]:
     leaves_a_child = "import subprocess, sys; print(subprocess.Popen([sys.executable, sys.argv[1], 'child'], text=True, " \
                      "stdout=subprocess.PIPE).stdout.readline())"
     process = ProcessGroup([sys.executable, "-c", leaves_a_child, stand_in_runtime.__file__], stdout=subprocess.PIPE,
                            text=True, start_new_session=True)
     port = int(process.stdout.readline())
     process.stdout.close()
+    return process, port
+
+
+def test_what_a_program_leaves_running_ends_when_it_ends_itself():
+    process, port = one_that_leaves_a_child()
     assert process.wait(30) == 0 and is_gone(port)
 
 
 ON_LINUX = pytest.mark.skipif(os.name == "nt", reason="Windows ends the processes through a job object")
+
+
+@ON_LINUX
+def test_a_wait_ends_only_when_the_last_process_of_the_group_is_gone(monkeypatch):
+    process, port = one_that_leaves_a_child()
+    kills_take_half_a_second(monkeypatch)
+    assert process.wait(30) == 0 and not is_listening(port)
+
+
+@ON_LINUX
+def test_a_group_that_does_not_end_is_waited_for_once_up_to_the_limit_and_named_in_the_log(monkeypatch, caplog):
+    monkeypatch.setattr(processgroup, "GROUP_END_LIMIT_SECONDS", 0.5)
+    process, port = one_that_leaves_a_child()
+    killpg = os.killpg
+    monkeypatch.setattr(os, "killpg", lambda group, number: number == signal.SIGKILL or killpg(group, number))
+    try:
+        began = time.monotonic()
+        assert process.wait(30) == 0 and process.wait(30) == 0
+        assert 0.5 <= time.monotonic() - began < 10 and is_listening(port)
+        assert caplog.text.count(f"process group {process.pid} still runs 0.5 s after it was ended") == 1
+    finally:
+        killpg(process.pid, signal.SIGKILL)
+
+
+@ON_LINUX
+def test_a_look_at_a_group_never_waits_for_its_end(monkeypatch):
+    monkeypatch.setattr(processgroup, "GROUP_END_LIMIT_SECONDS", 60)
+    process, port = one_that_leaves_a_child()
+    killpg = os.killpg
+    monkeypatch.setattr(os, "killpg", lambda group, number: number == signal.SIGKILL or killpg(group, number))
+    try:
+        ends = time.monotonic() + 30
+        while process.poll() is None and time.monotonic() < ends:
+            time.sleep(0.01)
+        assert process.returncode == 0 and time.monotonic() < ends and is_listening(port)
+    finally:
+        killpg(process.pid, signal.SIGKILL)
+
+
+LEAVES_AN_ENDED_CHILD = """
+import os, time
+group, (told, tells) = os.getpid(), os.pipe()
+if os.fork():
+    os.read(told, 1)
+    os._exit(0)
+os.setpgid(0, 0)
+child = os.fork()
+if not child:
+    os.setpgid(0, group)
+    os._exit(0)
+os.waitid(os.P_PID, child, os.WEXITED | os.WNOWAIT)
+print(os.getpid(), flush=True)
+os.write(tells, b"1")
+time.sleep(60)
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_an_ended_process_that_nobody_collected_is_not_waited_for(monkeypatch, caplog):
+    monkeypatch.setattr(processgroup, "GROUP_END_LIMIT_SECONDS", 20)
+    process = ProcessGroup([sys.executable, "-c", LEAVES_AN_ENDED_CHILD], stdout=subprocess.PIPE, text=True, start_new_session=True)
+    does_not_collect = int(process.stdout.readline())
+    process.stdout.close()
+    try:
+        began = time.monotonic()
+        assert process.wait(30) == 0 and time.monotonic() - began < 10
+        os.killpg(process.pid, 0)
+        assert caplog.text == ""
+    finally:
+        os.kill(does_not_collect, signal.SIGKILL)
+
+
 ENGINE = """
 import subprocess, sys, time
 from arty_engine.processgroup import ProcessGroup
@@ -77,6 +155,12 @@ def test_the_guard_leaves_a_later_group_with_the_same_number_alone(monkeypatch):
                 later.wait(0.5)
         finally:
             later.kill()
+
+
+@pytest.mark.parametrize("state, group, threads, expected", [("S", 7, 1, True), ("Z", 7, 1, False), ("Z", 7, 2, True), ("S", 8, 1, False)])
+def test_a_process_runs_until_its_last_thread_has_ended(tmp_path, state, group, threads, expected):
+    (tmp_path / "stat").write_text(f"41 (a (name) 1) {state} 1 {group}{' 0' * 14} {threads} 0 0")
+    assert processgroup.runs_in(7, tmp_path / "stat") is expected
 
 
 class StandInKernel:
