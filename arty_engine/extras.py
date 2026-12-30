@@ -63,11 +63,11 @@ def read_choices(path: Path) -> dict:
 
 
 def install_note(entry: ExtraRuntime, package: Package | None) -> str:
-    if entry.is_pinned(package):
-        return ""
+    if entry.is_installable(package):
+        return package.afterwards
     if entry.by_hand:
         return entry.by_hand
-    note = NEEDS_PINNING_NOTE if package else NO_DOWNLOAD
+    note = NO_DOWNLOAD if package is None else package.lacks if entry.is_pinned(package) else NEEDS_PINNING_NOTE
     return f"{note}; {OWN_PATH}" if entry.launch else note
 
 
@@ -188,7 +188,7 @@ class ExtraRuntimes:
                 "requirements": [line.describe() for line in lines], "not_stated": list(entry.not_stated),
                 "reads": list(entry.reads), "can_run": fits, "greyed_out": not fits or bool(unreadable),
                 "why_not": "; ".join(filter(None, ("" if fits else why_not(lines), unreadable))),
-                "can_be_installed": fits and entry.is_pinned(package), "installed": self.is_installed(entry),
+                "can_be_installed": fits and entry.is_installable(package), "installed": self.is_installed(entry),
                 "install_note": f"the path given under {PATHS} cannot be used: {own_problem}" if own_problem else
                                 install_note(entry, package), "start_note": start_note(entry),
                 "models": sorted(name for name, went_back in models.items() if not went_back),
@@ -222,7 +222,7 @@ class ExtraRuntimes:
     def install(self, runtime_id, agreed=False) -> dict:
         entry, facts = self._allowed(runtime_id)
         package = entry.package_for(facts.platform)
-        if not entry.is_pinned(package):
+        if not entry.is_installable(package):
             raise ExtraError(409, f"{entry.id} was not installed: {install_note(entry, package)}")
         if self.is_installed(entry):
             raise ExtraError(409, f"{entry.id} {entry.version} is already installed")

@@ -26,6 +26,8 @@ class Package:
     url: str
     size_bytes: int | str
     sha256: str = ""
+    lacks: str = ""
+    afterwards: str = ""
 
     @property
     def is_pinned(self) -> bool:
@@ -65,6 +67,9 @@ class ExtraRuntime:
 
     def is_pinned(self, package: Package | None) -> bool:
         return bool(package and self.version and package.is_pinned)
+
+    def is_installable(self, package: Package | None) -> bool:
+        return self.is_pinned(package) and not package.lacks
 
 
 def is_inside(address, project: str) -> bool:

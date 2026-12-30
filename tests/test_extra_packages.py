@@ -9,12 +9,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from arty_engine import extrainstall
+from arty_engine.extracatalogue import NEEDS_PINNING, read_catalogue
 from arty_engine.runtime import open_url
 from extra_helpers import SERVER, package_of, tarred, zipped
 from test_extras import ARCHIVE, FILES, extras_on, folders_need_no_sync, installable, new_files_are_closed_to_others, refused
 
 __all__ = ["folders_need_no_sync", "new_files_are_closed_to_others"]
 
+PINNED = ["extra-1", "extra-2", "extra-3"]
 TAR_KINDS = {"soft link": tarfile.SYMTYPE, "hard link": tarfile.LNKTYPE, "character device": tarfile.CHRTYPE,
              "block device": tarfile.BLKTYPE, "pipe": tarfile.FIFOTYPE}
 
@@ -148,3 +150,26 @@ def test_a_tar_that_lists_its_own_folder_is_fine(tmp_path, download_server):
         bundle.addfile(member, io.BytesIO(FILES[SERVER]))
     extras = extras_from(tmp_path, download_server(data.getvalue()), data.getvalue(), ".tar.gz")
     assert extras.install("extra-1", True)["installed"]
+
+
+@pytest.mark.parametrize("changes, message", [({"sha256": ""}, "needs pinning"), ({"sha256": NEEDS_PINNING}, "needs pinning"),
+                                              ({"lacks": "half of it is missing"}, "half of it is missing")])
+def test_a_download_without_a_pin_or_without_a_part_cannot_be_picked_and_says_why(tmp_path, download_server, changes, message):
+    server = download_server(ARCHIVE)
+    extras = extras_from(tmp_path, server, ARCHIVE, **changes)
+    shown = extras.listing()
+    assert not shown["runtimes"][0]["can_be_installed"] and message in shown["runtimes"][0]["install_note"]
+    assert shown["best_pick"]["id"] is None and message in str(refused(lambda: extras.install("extra-1", True))) and server.asked == []
+
+
+def test_what_is_left_to_do_after_an_install_is_shown_beside_it(tmp_path, download_server):
+    extras = extras_from(tmp_path, download_server(ARCHIVE), ARCHIVE, afterwards="run its setup")
+    assert extras.listing()["runtimes"][0]["can_be_installed"] and extras.listing()["runtimes"][0]["install_note"] == "run its setup"
+
+
+def test_every_shipped_download_is_pinned_to_the_listed_version():
+    catalogue = read_catalogue()
+    assert [entry.id for entry in catalogue.values() if entry.packages] == PINNED
+    for entry in catalogue.values():
+        assert all(entry.is_pinned(package) and f"/v{entry.version}/" in package.url for package in entry.packages)
+        assert len({package.sha256 for package in entry.packages}) == len(entry.packages)

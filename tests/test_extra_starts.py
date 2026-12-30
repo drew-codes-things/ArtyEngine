@@ -442,14 +442,13 @@ def test_the_list_for_one_model_goes_through_the_api(tmp_path):
     running.close()
 
 
-@pytest.mark.parametrize("runtime_id, message", [
-    ("extra-1", "no download of it for this machine that this engine can check"), ("extra-2", "needs pinning"), ("extra-3", "needs pinning"),
-    (BY_HAND, "set up by hand"),
+@pytest.mark.parametrize("runtime_id, message, download_mb", [
+    ("extra-2", "only the part that computes", 599), ("extra-3", "only the part that computes", 118), (BY_HAND, "set up by hand", None),
 ])
-def test_nothing_shipped_is_installed_before_it_is_pinned(tmp_path, runtime_id, message):
+def test_a_shipped_runtime_whose_download_is_not_the_whole_program_is_not_installed(tmp_path, runtime_id, message, download_mb):
     extras = extras_with(tmp_path, "extra-1", extra_runtime_paths={})
     entry = next(entry for entry in extras.listing()["runtimes"] if entry["id"] == runtime_id)
-    assert not entry["can_be_installed"] and message in entry["install_note"] and entry["download_mb"] is None
+    assert not entry["can_be_installed"] and message in entry["install_note"] and entry["download_mb"] == download_mb
     assert ("give its path under extra_runtime_paths" in entry["install_note"]) == (runtime_id != BY_HAND)
     with pytest.raises(ExtraError, match=message):
         extras.install(runtime_id, True)
