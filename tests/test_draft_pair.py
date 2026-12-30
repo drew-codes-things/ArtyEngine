@@ -14,7 +14,8 @@ from engine_harness import RunningEngine, error_of, http_json
 from fake_runner import FakeProcess
 from fake_store import QWEN3, add_model
 from test_guess_types import EQUAL, TypedLauncher, launched_types, type_of
-from test_guessahead import HELP, MODEL, fake_runtimes_that_stop_at_once, fake_the_machine, make_pool, runtime_binary
+from test_guessahead import (HELP, MODEL, fake_runtimes_that_stop_at_once, fake_the_machine, make_pool, runtime_binary,
+                             wait_until)
 
 __all__ = ["fake_runtimes_that_stop_at_once"]
 
@@ -297,7 +298,8 @@ def test_a_pair_that_is_slower_in_real_chats_is_unloaded_and_put_off(running, pa
         {"json": {"choices": [{"finish_reason": "stop", "message": {"content": "fine"}}], "timings": timings()}})
     for _ in range(guessahead.JUDGED_REPLIES):
         ask(running, path, stream)
-    assert uses_the_pair_in(pool) == [True] and not pool.holds(MODEL)
+    wait_until(lambda: not pool.holds(MODEL))
+    assert uses_the_pair_in(pool) == [True]
     ask(running, path, stream)
     assert uses_the_pair_in(pool) == [True, False]
     shown = http_json(f"{running.url}/api/status")["guess_ahead"][MODEL]
