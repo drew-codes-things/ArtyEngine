@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 import stand_in_runtime
-from arty_engine import extrascommand, runner, runtimetest, store
+from arty_engine import extrascommand, extrastamp, runner, runtimetest, store
 from arty_engine.config import Config
 from arty_engine.extracatalogue import GGUF, NEEDS_PINNING, read_catalogue
 from arty_engine.extracheck import check
@@ -200,6 +200,32 @@ def test_a_request_does_not_wait_for_a_measured_runtime_that_hangs(tmp_path, mon
     measuring.join(20)
     assert loaded.plan.runtime_name == "default" and gone == [True] and waited < 5
     assert "a request needed the engine" in results[0]["interrupted"] and pool.extras.choices == {}
+    pool.shutdown()
+
+
+@pytest.mark.time_limit(60)
+def test_a_request_does_not_wait_for_the_check_of_the_key_of_a_measured_runtime(tmp_path, monkeypatch):
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    pool, results, asked, may_answer = stand_in.pool, [], threading.Event(), threading.Event()
+    pool.extras.use_normal(stand_in.model, pool.resolve_name)
+    monkeypatch.setattr(pool, "measured_place", lambda plan: {"place": "known"})
+    stand_in.normal.replies = {"/v1/chat/completions": {"json": {"choices": [{"message": {"content": "same answer"}}],
+                                                                 "usage": {"completion_tokens": 9}}}}
+
+    def answer_late(asked_runner):
+        asked.set()
+        return may_answer.wait(30)
+    monkeypatch.setattr(runner, "refuses_a_made_up_key", answer_late)
+    measuring = threading.Thread(target=lambda: results.append(runtimetest.measure(pool, stand_in.model, "extra-2")), daemon=True)
+    measuring.start()
+    assert asked.wait(30)
+    loading = threading.Thread(target=stand_in.load, daemon=True)
+    loading.start()
+    loading.join(10)
+    is_loaded = pool.holds(MODEL)
+    may_answer.set()
+    measuring.join(20)
+    assert is_loaded and "a request needed the engine" in results[0]["interrupted"] and pool.extras.choices == {}
     pool.shutdown()
 
 
@@ -559,6 +585,24 @@ def test_the_libraries_beside_the_target_of_a_link_are_stamped(tmp_path):
     before = extras.stamp_of("extra-2")
     library.write_text("another")
     assert extras.stamp_of("extra-2") != before
+
+
+@pytest.mark.parametrize("is_shared", [True, False])
+def test_what_lies_beside_a_program_in_a_folder_the_system_shares_is_not_stamped(tmp_path, monkeypatch, is_shared):
+    extras = extras_with(tmp_path, "extra-2")
+    program, neighbour, library = (tmp_path / "app" / name for name in ("bin/program", "bin/other", "lib/libpart.so"))
+    for path in (program, neighbour, library):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n")
+        path.chmod(0o755)
+    extras.own_paths["extra-2"] = program
+    if is_shared:
+        monkeypatch.setattr(extrastamp, "SYSTEM_FOLDERS", {tmp_path / "app"})
+    stamps = [extras.stamp_of("extra-2")]
+    for path in (neighbour, library, program):
+        path.write_text("#!/bin/sh\nanother\n")
+        stamps.append(extras.stamp_of("extra-2"))
+    assert [before != after for before, after in zip(stamps, stamps[1:])] == [not is_shared, not is_shared, True]
 
 
 def test_a_folder_that_cannot_be_read_gives_no_stamp(tmp_path, monkeypatch):
