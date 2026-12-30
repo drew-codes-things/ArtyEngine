@@ -32,15 +32,26 @@ REQUESTS = [*({"options": options} for options in LOAD_OPTIONS), {"keep_alive": 
 ROUTES = ["/api/chat", "/v1/chat/completions"]
 
 
+def asking(running, body: dict, key: str, path: str) -> urllib.request.Request:
+    return urllib.request.Request(f"{running.url}{path}", data=json.dumps({"model": MODEL, "messages": HELLO, "stream": False, **body}).encode(),
+                                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
+
+
 def ask(running, body: dict, key: str = PLAIN, path: str = "/api/chat") -> int:
-    request = urllib.request.Request(f"{running.url}{path}", data=json.dumps({"model": MODEL, "messages": HELLO, "stream": False, **body}).encode(),
-                                     headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"})
     try:
-        with urllib.request.urlopen(request, timeout=60) as response:
+        with urllib.request.urlopen(asking(running, body, key, path), timeout=60) as response:
             response.read()
             return response.status
     except urllib.error.HTTPError as error:
         return error.code
+
+
+def answer_to(running, body: dict, path: str) -> tuple[int, dict]:
+    try:
+        with urllib.request.urlopen(asking(running, body, MANAGER, path), timeout=60) as response:
+            return response.status, json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        return error.code, json.loads(error.read())
 
 
 def dies_when_told_to(launcher):
@@ -359,6 +370,43 @@ def test_every_whole_answer_of_the_owner_makes_the_next_death_count(with_a_pair,
     ends_as(with_a_pair, WHOLE_ANSWERS[way], MANAGER)
     dies(pool, runner)
     assert kept(tmp_path) != before
+
+
+FAILED_REPLIES = {
+    "chat": (CHAT, {}, OPENAI_CHAT, {"json": {"error": {"message": "it broke"}}}),
+    "chat of a prompt": (GENERATE, {"prompt": "hi"}, OPENAI_CHAT, {"json": {"error": {"message": "it broke"}}}),
+    "raw text": (GENERATE, RAW, TEXT, {"json": {"error": "it broke"}}),
+    "raw text with an error beside it": (GENERATE, RAW, TEXT, {"json": {"content": "fi", "error": {"message": "it broke"}}}),
+}
+
+
+@pytest.mark.parametrize("way", FAILED_REPLIES)
+def test_an_error_sent_as_the_whole_reply_to_the_owner_proves_nothing(with_a_pair, tmp_path, way):
+    pool, before = with_a_pair.engine.pool, kept(tmp_path)
+    runner = pool.runners[MODEL]
+    leaves_early(pool)
+    ends_as(with_a_pair, FAILED_REPLIES[way], MANAGER)
+    assert runner.was_left_by_a_restricted_key
+    dies(pool, runner)
+    assert kept(tmp_path) == before
+
+
+@pytest.mark.parametrize("way", FAILED_REPLIES)
+def test_an_error_sent_as_the_whole_reply_to_a_restricted_client_leaves_no_mark(with_a_pair, way):
+    pool = with_a_pair.engine.pool
+    runner = pool.runners[MODEL]
+    ends_as(with_a_pair, FAILED_REPLIES[way], PLAIN)
+    assert pool.answers(runner) and not runner.may_be_broken_by_a_restricted_key
+
+
+@pytest.mark.parametrize("way", FAILED_REPLIES)
+def test_an_error_sent_as_the_whole_reply_reaches_the_client_as_its_stream_tells_it(with_a_pair, way):
+    path, body, asked_path, reply = FAILED_REPLIES[way]
+    replies = with_a_pair.engine.pool.runners[MODEL].process.server.replies
+    replies[asked_path] = reply
+    whole = answer_to(with_a_pair, body, path)
+    replies[asked_path] = {"cut_sse": [FAILED]}
+    assert whole == answer_to(with_a_pair, {**body, "stream": True}, path) == (500, {"error": "it broke"})
 
 
 @pytest.mark.parametrize("path, body", [(CHAT, {"messages": []}), ("/tokenize", {"content": "hi"})])

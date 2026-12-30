@@ -29,7 +29,7 @@ from .callers import VoiceCallers
 from .capabilities import CapabilityRecord, capability_record, chat_refusal, embedding_refusal
 from .cards import listed_card_status
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes, asks_to_carry_on, carried_turn
-from .compat import CompatRoutes, RelayError, openai_error
+from .compat import CompatRoutes, RelayError, failure_told_in, openai_error, reports_a_failure
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
 from .guestdoor import GuestDoor, NoKey
@@ -535,13 +535,16 @@ def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, hea
               turn: Turn | None = None) -> dict:
     try:
         with open_upstream(url, body, headers, timeout, turn) as response:
-            return json.loads(response.read())
+            answer = json.loads(response.read())
     except urllib.error.HTTPError as error:
         raise ApiError(runner_status(error.code), scrub(upstream_message(error))) from error
     except (urllib.error.URLError, OSError) as error:
         raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
     except ValueError as error:
         raise ReplyCut(500, "the model runner answered with something other than JSON") from error
+    if reports_a_failure(answer):
+        raise ApiError(500, failure_told_in(answer))
+    return answer
 
 
 def runner_status(code: int) -> int:
