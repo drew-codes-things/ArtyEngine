@@ -32,7 +32,7 @@ from .expertcache import ExpertCacheOptions
 from .extras import KEY_ENDING, ExtraRuntimes, needed_environment
 from .gguf import GgufError, whole_number
 from .guessahead import ON as GUESSING_ON
-from .guessahead import Guess, GuessAhead, installed_server
+from .guessahead import NO_ROOM_FOR_BOTH, Guess, GuessAhead, installed_server
 from .keys import EVERYBODY, OWNER, caller_of
 from .loadmode import LoadChoice, LoadRecords
 from .logs import LogFileReader
@@ -91,6 +91,7 @@ RUNTIME_VARIABLE_PREFIX = f"{LIBRARY_WORD.upper()}_ARG_"
 SPLIT_MODE_FLAGS = ("-sm", "--split-mode")
 SPLIT_MODE_VARIABLE = f"{RUNTIME_VARIABLE_PREFIX}SPLIT_MODE"
 CARD_VARIABLE_PREFIXES = ("CUDA_", "HIP_", "ROCR_", "HSA_")
+DRAFT_DID_NOT_LOAD = "the model did not load with its measured draft model; the engine log has the details"
 CHECK_HINT = "python3 -m arty_engine check, run on the engine's machine with its settings file, says what is missing"
 
 
@@ -314,7 +315,8 @@ class LaunchPlan:
 
     @property
     def guessing(self) -> SpeculativeSettings:
-        return replace(self.speculative, spec_type=self.tuned.settings.get(SPEC_TYPE, self.speculative.spec_type))
+        return replace(self.speculative, draft=self.speculative.draft or self.guess.draft,
+                       spec_type=self.tuned.settings.get(SPEC_TYPE, self.speculative.spec_type))
 
     @property
     def weight_files(self) -> list[Path]:
@@ -636,7 +638,7 @@ class RunnerPool:
         self.card_names = gpu.nvidia_names if self.backend.memory_backend in gpu.NVIDIA_BACKENDS else list
         self.prompts = PromptKeeper(self, self.state_dir / SLOTS_FOLDER, safe_file_name)
         self.guesses = GuessAhead(config, self.backend, self.state_dir / GUESS_FILE,
-                                  partial(start_settings, self.config, self.backend.name))
+                                  partial(start_settings, self.config, self.backend.name), self._installed_draft)
         self._remove_stale_key_files()
         self._reaper = threading.Thread(target=self._reap_forever, name="keep-alive-reaper", daemon=True)
         self._watcher = threading.Thread(target=self._watch_workers_forever, name="rpc-worker-watch", daemon=True)
@@ -676,6 +678,12 @@ class RunnerPool:
         plan.may_leak_thinking = may_leak_thinking(model, donor or model, leakers)
         plan.named_thinking_leaker = model.name in leakers
         return plan
+
+    def _installed_draft(self, name: str) -> Model | None:
+        try:
+            return self.store.get(self.resolve_name(name))
+        except (ModelNotFound, GgufError, OSError, ValueError):
+            return None
 
     @staticmethod
     def _cards_from(memory) -> list[gpu.GpuMemory]:
@@ -1022,7 +1030,7 @@ class RunnerPool:
             files += plan.draft_path.stat().st_size
         kv = self._cache_mb(plan, plan.model)
         if plan.draft_path:
-            kv += self._cache_mb(plan, self.store.get(self.resolve_name(plan.speculative.draft)))
+            kv += self._cache_mb(plan, self.store.get(self.resolve_name(plan.guessing.draft)))
         expert_cache_mb = plan.expert_cache_mb if self._uses_expert_cache(plan) else 0
         return int(files / gpu.MIB) + kv + expert_cache_mb + self.config.load_overhead_mb
 
@@ -1534,8 +1542,8 @@ class RunnerPool:
         run = {**replace(plan, tuned=TunedChoice(settings=settings)).run, "parallel": slots_of(self.config, plan)}
         kinds = cache_types_in(plan.extra_args, run.get("kv_cache_type", self.config.kv_cache_type))
         largest = max(kinds, key=lambda kind: KV_BYTES_PER_ELEMENT.get(kind, UNKNOWN_CACHE_TYPE_BYTES))
-        return self._sizing_inputs(plan.model, {**run, "kv_cache_type": largest}, self._cache_shapes(plan.model, run, plan.speculative),
-                                   self._weights_mb(plan.model, plan.speculative), reading, plan.cpu_only)
+        return self._sizing_inputs(plan.model, {**run, "kv_cache_type": largest}, self._cache_shapes(plan.model, run, plan.guessing),
+                                   self._weights_mb(plan.model, plan.guessing), reading, plan.cpu_only)
 
     def _shortage(self, plan: LaunchPlan, settings: dict) -> str:
         inputs = self._inputs_with(plan, settings)
@@ -1748,7 +1756,21 @@ class RunnerPool:
             with self._swap_wait() as marked:
                 self._unload_models_it_cannot_share_with(plan.model.name, marked)
             self._make_room(self.estimate_mb(plan), plan)
-        plan = self._with_guess_and_slots(plan)
+        chosen = self._with_guess_and_slots(plan)
+        if not chosen.guess.draft:
+            return self._load_with_fewer_slots(chosen, purpose)
+        try:
+            return self._load_with_tuning(chosen, purpose)
+        except LoadAborted:
+            raise
+        except LoadError as error:
+            log.warning("%s did not load with its draft model %s (%s); loading it without", plan.model.name, chosen.guess.draft, error)
+            failure = str(error)
+        runner = self._load_with_fewer_slots(self._with_guess_and_slots(plan, may_use_draft=False), purpose)
+        self.guesses.put_off(plan.model.name, f"the model did not load with it: {failure}")
+        return runner
+
+    def _load_with_fewer_slots(self, plan: LaunchPlan, purpose: str) -> Runner:
         failed: list[str] = []
         for fewer in fewer_slots(plan):
             try:
@@ -1760,11 +1782,52 @@ class RunnerPool:
                            slots_note=f"{fewer} slots of {plan.ctx} tokens loaded; {' and '.join(failed)} did not load")
         return self._load_with_tuning(plan, purpose)
 
-    def _with_guess_and_slots(self, plan: LaunchPlan) -> LaunchPlan:
+    def _with_guess_and_slots(self, plan: LaunchPlan, may_use_draft: bool = True) -> LaunchPlan:
         if self.extras.is_extra(plan.runtime_name):
             return plan
-        plan = replace(plan, guess=self.guesses.choose(plan, self.resolve_name))
+        plan = self._with_guess(plan, may_use_draft)
         return self._with_fitted_slots(plan) if asks_for_auto_slots(self.config, plan) else plan
+
+    def _with_guess(self, plan: LaunchPlan, may_use_draft: bool) -> LaunchPlan:
+        guess = self.guesses.choose(plan, self.resolve_name)
+        if not guess.draft:
+            return replace(plan, guess=guess)
+        with_draft = replace(plan, guess=guess, draft_path=guess.draft_path)
+        if may_use_draft and not plan.workers and self.has_room_for_both(with_draft):
+            return with_draft
+        return replace(plan, guess=self.guesses.leave_out(plan, NO_ROOM_FOR_BOTH if may_use_draft else DRAFT_DID_NOT_LOAD))
+
+    def has_room_for_both(self, plan: LaunchPlan, read=None) -> bool:
+        inputs = self._inputs_with(plan, {}, read)
+        return (inputs is not None and not any(shape.is_unknown for shape in inputs.shapes)
+                and tuning.fits_wholly_on_cards(inputs, total_context(self.config, plan)))
+
+    def note_reply(self, runner: Runner, timings) -> None:
+        try:
+            if self.guesses.is_put_off_after(runner.plan, timings):
+                with self.state:
+                    runner.unload_requested, runner.rests = True, False
+        except Exception:
+            log.exception("could not judge how fast %s answered with its draft model", runner.name)
+
+    def with_noted_speed(self, runner: Runner, reply):
+        if runner.plan.guess.draft and isinstance(reply, dict):
+            self.note_reply(runner, reply.get("timings"))
+        return reply
+
+    def events_with_noted_speed(self, runner: Runner, events):
+        return self._noting(runner, events) if runner.plan.guess.draft else events
+
+    def _noting(self, runner: Runner, events):
+        timings = None
+        for event in events:
+            timings = event.get("timings") or timings
+            yield event
+        self.note_reply(runner, timings)
+
+    def _put_off_draft_that_died(self, runner: Runner) -> None:
+        if runner.plan.guess.draft and not self.closing and not runner.asked_to_end:
+            self.guesses.put_off(runner.name, f"the runtime died with {runner.process.returncode} while it was in use")
 
     def _split_pair(self, plan: LaunchPlan, mode: str) -> tuple[str, str, list[str]] | None:
         if mode not in INSIDE_LAYERS or self.extras.is_extra(plan.runtime_name) or plan.model.is_embedding:
@@ -2007,6 +2070,7 @@ class RunnerPool:
             if not self.extras.is_extra(runner.plan.runtime_name):
                 return False
             self._stop(runner)
+        self._put_off_draft_that_died(runner)
         if not self.closing:
             self.extras.go_back(runner.name, runner.plan.runtime_name, "it stopped answering during a request", self.resolve_name)
         with self.state:
@@ -2653,6 +2717,7 @@ class RunnerPool:
             self.rested.update(runner.name for runner in expired if runner.rests and runner not in dead)
             self.crashes.update(runner.name for runner in dead)
         for runner in dead:
+            self._put_off_draft_that_died(runner)
             on_workers = f" (it used rpc worker {', '.join(worker.label for worker in runner.plan.workers)})" if runner.plan.workers else ""
             log.warning("the model runner for %s died with %s%s; the next request loads it again", runner.name,
                         runner.process.returncode, on_workers)

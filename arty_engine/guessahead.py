@@ -2,14 +2,16 @@ import json
 import logging
 import os
 import re
+import statistics
 import subprocess
 import threading
+from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
-from . import gpu, loadmode, wsl
+from . import VERSION, gpu, loadmode, wsl
 from .config import Runtime
 from .model_settings import GUESS_AHEAD
 from .runtime import SERVER, binary_in
@@ -46,11 +48,20 @@ NO_LOOKUP = "this runtime's help lists no lookup in the prompt, so nothing chang
 NO_PREDICTION_LAYERS = "the model file carries no prediction layers"
 NO_DRAFT_MODEL = "it needs a second model, which speculative.draft names"
 HELP_UNREAD = "the runtime's help has not been read yet or could not be read; the next start of the model looks again"
-UNKNOWN_CARD = "the card or a file of the model cannot be told, so a measurement could not be voided when it changes"
+UNKNOWN_CARD = "the card, its driver or a file of the model cannot be told, so a measurement could not be voided when it changes"
 SET_ON = "switched on by the guess_ahead setting"
 DIFFERED = "the last measurement did not get the same answers with it"
 CHANGED_PARTS = {"model": "model", "model_file": "model file", "card": "card", "backend": "card", "runtime": "runtime version"}
+PLACE_PARTS = {"driver": "driver", "engine": "engine version", "context": "context"}
+PAIR_PARTS = {"draft": "draft model", "draft_file": "draft model file", **PLACE_PARTS}
 START_SETTINGS = "start settings"
+DRAFT_GONE = "the draft model it was measured with is no longer installed"
+NO_ROOM_FOR_BOTH = "both models together do not fit on the card with the room the engine keeps free"
+PUT_OFF = "the measured draft model is put off"
+JUDGED_REPLIES = 8
+FEWEST_TOKENS_TO_JUDGE = 32
+LONGEST_PROMPT_TO_JUDGE = 2048
+MS_PER_SECOND = 1000
 DECIDED_LATER = "decided at the next start"
 
 
@@ -61,9 +72,11 @@ class Guess:
     arguments: tuple = ()
     is_settled: bool = False
     rests_while_thinking: bool = False
+    draft: str = ""
+    draft_path: Path | None = None
 
     def describe(self) -> dict:
-        return {"setting": self.setting, "on": bool(self.arguments), "why": self.why}
+        return {"setting": self.setting, "on": bool(self.arguments), "why": self.why, **({"draft": self.draft} if self.draft else {})}
 
     def fields_for(self, body: dict) -> dict:
         return NO_GUESSES if self.rests_while_thinking and may_think(body) else {}
@@ -162,7 +175,8 @@ def set_by_hand(extra_args: list) -> bool:
 
 def is_record(entry) -> bool:
     return (isinstance(entry, dict) and isinstance(entry.get("identity"), dict) and isinstance(entry.get("helps"), bool)
-            and isinstance(entry.get("why"), str) and are_arguments(entry.get("arguments")))
+            and isinstance(entry.get("why"), str) and are_arguments(entry.get("arguments"))
+            and all(isinstance(entry.get(name, ""), str) for name in ("draft", "put_off")))
 
 
 def is_read_help(entry) -> bool:
@@ -173,6 +187,27 @@ def is_read_help(entry) -> bool:
 
 def are_arguments(value) -> bool:
     return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def changed_parts(measured: dict, now: dict, parts: dict) -> list[str]:
+    changed = sorted({words for part, words in parts.items() if measured.get(part) != now[part]})
+    return changed or ([START_SETTINGS] if measured.get("start") != now["start"] else [])
+
+
+def seen_speed(timings) -> float | None:
+    if not isinstance(timings, dict):
+        return None
+    try:
+        written, milliseconds = float(timings.get("predicted_n") or 0), float(timings.get("predicted_ms") or 0)
+        prompt = float(timings.get("prompt_n") or 0) + float(timings.get("cache_n") or 0)
+    except (TypeError, ValueError):
+        return None
+    is_like_the_measured = written >= FEWEST_TOKENS_TO_JUDGE and prompt <= LONGEST_PROMPT_TO_JUDGE
+    return written * MS_PER_SECOND / milliseconds if is_like_the_measured and milliseconds > 0 else None
+
+
+def slowest_without(record: dict) -> float:
+    return min((found.get("without_tokens_per_second", 0.0) for found in record.get("kinds", {}).values()), default=0.0)
 
 
 def type_obstacle(plan, name: str) -> str:
@@ -219,16 +254,21 @@ class GuessRecords:
 
 
 class GuessAhead:
-    def __init__(self, config, backend, path: Path, start_settings: Callable[[object], str]):
+    def __init__(self, config, backend, path: Path, start_settings: Callable[[object], str], find_model=lambda name: None):
         self.config = config
         self.backend = backend
         self.records = GuessRecords(path)
         self.lookups = GuessRecords(path.with_name(LOOKUP_FILE), is_read_help)
         self.start_settings = start_settings
+        self.find_model = find_model
         self.read_help: Callable[[str, list], str] = partial(read_runtime_help, backend=backend.name)
         self.read_cards: Callable[[str], list] = read_card_names
         self.reading_help = threading.Lock()
+        self.read_driver: Callable[[str], str] = gpu.loaded_driver
         self.cards: list = []
+        self.driver = ""
+        self.seen_speeds: dict[str, deque] = {}
+        self.judging = threading.Lock()
         self.decisions: dict[str, Guess] = {}
 
     def choose(self, plan, resolve=None) -> Guess:
@@ -262,18 +302,21 @@ class GuessAhead:
     def _as_measured(self, plan, record: dict) -> Guess:
         if installed_server(plan.runtime) is None:
             return Guess(AUTO, NO_RUNTIME)
-        identity = self.identity(plan)
+        if record.get("put_off"):
+            return Guess(AUTO, f"{PUT_OFF}: {record['put_off']}; run {COMMAND} {plan.model.name} --draft {record['draft']}")
+        draft = self.find_model(record["draft"]) if record.get("draft") else None
+        if record.get("draft") and draft is None:
+            return Guess(AUTO, DRAFT_GONE)
+        identity = self.identity(plan, draft)
         if identity is None:
             return Guess(AUTO, UNKNOWN_CARD)
-        measured = record["identity"]
-        changed = sorted({words for part, words in CHANGED_PARTS.items() if measured.get(part) != identity[part]})
-        if not changed and measured.get("start") != identity["start"]:
-            changed = [START_SETTINGS]
+        changed = changed_parts(record["identity"], identity, {**CHANGED_PARTS, **PAIR_PARTS} if draft else CHANGED_PARTS)
         if changed:
             return Guess(AUTO, f"the measurement is void because the {' and the '.join(changed)} changed; "
                                f"run {COMMAND} {plan.model.name}")
-        return Guess(AUTO, record["why"], tuple(record["arguments"]) if record["helps"] else (), True,
-                     record.get(RESTS_WHILE_THINKING) is True)
+        guess = Guess(AUTO, record["why"], tuple(record["arguments"]) if record["helps"] else (), True,
+                      record.get(RESTS_WHILE_THINKING) is True)
+        return replace(guess, draft=draft.name, draft_path=draft.model_path) if draft and record["helps"] else guess
 
     def ruled_out(self, plan, setting: str, resolve=None, compares_draft_model: bool = False) -> str:
         if setting == OFF:
@@ -339,15 +382,54 @@ class GuessAhead:
     def note_measurement(self, name: str, entry: dict) -> None:
         self.records.note(name, entry)
         self.decisions.pop(name, None)
+        self.seen_speeds.pop(name, None)
 
-    def identity(self, plan) -> dict | None:
+    def leave_out(self, plan, why: str) -> Guess:
+        guess = Guess(AUTO, why)
+        self.decisions[plan.model.name] = guess
+        return guess
+
+    def put_off(self, name: str, why: str) -> None:
+        with self.judging:
+            record = self.records.get(name)
+            if record is None or not record.get("draft") or record.get("put_off"):
+                return
+            self.note_measurement(name, {**record, "put_off": why})
+        log.warning("%s no longer uses the draft model %s: %s", name, record["draft"], why)
+
+    def is_put_off_after(self, plan, timings) -> bool:
+        name, record = plan.model.name, self.records.get(plan.model.name)
+        if not plan.guess.draft or record is None:
+            return False
+        if record.get("put_off"):
+            return True
+        speed = seen_speed(timings)
+        if speed is None:
+            return False
+        with self.judging:
+            speeds = self.seen_speeds.setdefault(name, deque(maxlen=JUDGED_REPLIES))
+            speeds.append(speed)
+            typical, is_enough = statistics.median(speeds), len(speeds) == JUDGED_REPLIES
+        if not is_enough or typical >= slowest_without(record):
+            return False
+        self.put_off(name, f"its last {JUDGED_REPLIES} answers of normal length ran at {typical:.1f} tokens/s, and without it the "
+                           f"slowest kind of text was measured at {slowest_without(record):.1f}")
+        return True
+
+    def place(self, plan) -> dict | None:
+        self.driver = self.read_driver(self.backend.memory_backend) or self.driver or gpu.nvidia_driver()
+        return {"driver": self.driver, "engine": VERSION, "context": plan.ctx} if self.driver else None
+
+    def identity(self, plan, draft=None) -> dict | None:
         card = ["processor"] if self.backend.runs_everything_on_the_cpu else self._card_names()
         found = installed_server(plan.runtime)
-        if not card or found is None:
+        place = self.place(plan) if draft else {}
+        if not card or found is None or place is None:
             return None
         binary, stamped = found
         try:
-            return {"model": plan.model.load_digest, "model_file": stamp(plan.model.model_path),
+            pair = {"draft": draft.load_digest, "draft_file": stamp(draft.model_path)} if draft else {}
+            return {**place, **pair, "model": plan.model.load_digest, "model_file": stamp(plan.model.model_path),
                     "card": [*card, plan.settings.get("devices"), plan.settings.get("main_gpu"),
                              *([share.id, share.weight] for share in plan.card_shares)], "backend": self.backend.name,
                     "runtime": [loadmode.runtime_identity(plan.runtime_name, str(binary)), *stamped],

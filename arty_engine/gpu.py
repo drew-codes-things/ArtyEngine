@@ -1,5 +1,6 @@
 import json
 import math
+import platform
 import re
 import subprocess
 from dataclasses import dataclass
@@ -30,6 +31,7 @@ MILLIDEGREES = 1000
 MICROWATTS = 1_000_000
 NVIDIA_BACKENDS = ("cuda",)
 AMD_BACKENDS = ("rocm", "vulkan")
+LOADED_MODULES = Path("/sys/module")
 AMD_UNIQUE_ID = re.compile(r"[0-9a-f]{16}")
 WSL_SAME_CARD_SHARE = 0.1
 WSL_TOTAL_ONLY = "rocminfo, which does not show what other programs use"
@@ -135,6 +137,18 @@ def nvidia_card_links() -> dict[str, CardLink]:
 
 def nvidia_card_rows() -> list[list[str]]:
     return _query(["--query-gpu=memory.total,compute_cap,driver_version,name"])
+
+
+def nvidia_driver() -> str:
+    return next((row[2] for row in nvidia_card_rows() if len(row) >= 4), "")
+
+
+def loaded_driver(backend: str, modules: Path = LOADED_MODULES) -> str:
+    name = "nvidia" if backend in NVIDIA_BACKENDS else "amdgpu"
+    try:
+        return (modules / name / "version").read_text().strip()
+    except OSError:
+        return platform.release() if backend in AMD_BACKENDS else ""
 
 
 def nvidia_compute_capabilities() -> list[tuple[int, int]]:

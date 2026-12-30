@@ -599,14 +599,15 @@ class CompatRoutes:
         if path != "/v1/chat/completions":
             return self._runner_events(runner, path, body, turn)
         stream = partial(turn.carried.stream, route) if route else lambda sent: self._runner_events(runner, path, sent, turn)
-        return streamcalls.guarded_stream(stream, body, lambda message: RelayError(502, message))
+        noted = lambda sent: self.engine.pool.events_with_noted_speed(runner, stream(sent))
+        return streamcalls.guarded_stream(noted, body, lambda message: RelayError(502, message))
 
     def _reply_with_calls(self, runner, path: str, body: dict, turn=None, route: Route | None = None):
         if path != "/v1/chat/completions":
             return runner_json(runner, path, body, turn=turn)
         post = partial(turn.carried.post, route) if route else lambda sent: runner_json(runner, path, sent, turn=turn)
         try:
-            return toolcalls.answer_with_calls(post, body)
+            return toolcalls.answer_with_calls(lambda sent: self.engine.pool.with_noted_speed(runner, post(sent)), body)
         except toolcalls.ToolCallError as error:
             raise RelayError(502, str(error)) from error
 

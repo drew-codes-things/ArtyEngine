@@ -14,7 +14,8 @@ from http.client import HTTPException
 from pathlib import Path
 
 from .config import SpeculativeSettings, load_config
-from .guessahead import DRAFTER_PREFIX, NO_GUESSES, RESTS_WHILE_THINKING, UNKNOWN_CARD, Guess, needs_draft_model
+from .guessahead import (DRAFTER_PREFIX, NO_GUESSES, NO_ROOM_FOR_BOTH, NOT_FOR_THE_PROCESSOR, RESTS_WHILE_THINKING, SPECULATIVE_WINS,
+                         UNKNOWN_CARD, Guess, needs_draft_model)
 from .keys import client_headers
 from .rename import error_text
 from .runner import GUESS_TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool, slots_of
@@ -66,6 +67,7 @@ THROWN_AWAY_KIND = "code edit"
 THINKING, THINKING_AT_REST = "thinking", "thinking without guesses"
 PUZZLE = "Work out in which order a {0}, a {1} and a {2} cross a river in a boat for two, and check every crossing."
 ONLY_COMPARED = "only compared, nothing is switched on: speculative names a draft model for this model, and what is set by hand wins"
+NO_TYPE_FOR_A_DRAFT = "none of the types compared uses a draft model"
 FAILED = "not used: the runtime failed with it; the engine log has the details"
 TOGETHER_RUN = 2 * ALL_RUNS
 SCHEMA = {"type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}},
@@ -206,6 +208,11 @@ def typical_speeds(rounds: list, kind: str) -> tuple[float, float]:
     return statistics.median(without), statistics.median(with_guessing)
 
 
+def spread_of(rounds: list, kind: str) -> float:
+    arms = [[arm["speeds"][kind] for arm in arms] for arms in zip(*rounds)]
+    return round(max((max(speeds) - min(speeds)) / (statistics.median(speeds) or math.inf) for speeds in arms), 4)
+
+
 def gain_of(rounds: list, kind: str) -> float:
     without, with_guessing = typical_speeds(rounds, kind)
     return round(with_guessing / without - 1, 4) if without else 0.0
@@ -231,7 +238,7 @@ def is_better_at_rest_while_thinking(rounds: list) -> bool:
     return rest_works and gain_of(rounds, THINKING_AT_REST) >= -ACCEPTABLE_LOSS
 
 
-def judged(rounds: list) -> dict:
+def judged(rounds: list, must_beat_spread: bool = False) -> dict:
     kinds = {}
     rests = is_better_at_rest_while_thinking(rounds)
     shown = [kind for kind in rounds[0][0]["texts"] if rests or kind != THINKING_AT_REST]
@@ -240,10 +247,12 @@ def judged(rounds: list) -> dict:
         without, with_guessing = typical_speeds(rounds, kind)
         drafted, accepted = drafts_of(rounds, kind), sum(guessed["accepted"][kind] for _, guessed in rounds)
         kinds[kind] = {"without_tokens_per_second": round(without, 2), "with_tokens_per_second": round(with_guessing, 2),
-                       "gain": gain_of(rounds, kind), "accepted_share": round(accepted / drafted, 4) if drafted else None}
+                       "gain": gain_of(rounds, kind), "accepted_share": round(accepted / drafted, 4) if drafted else None,
+                       **({"spread": spread_of(rounds, kind)} if must_beat_spread else {})}
     measurements = [{kind: gain_of(rounds[start:start + RUNS_PER_MEASUREMENT], kind) for kind in shown}
                     for start in range(0, len(rounds), RUNS_PER_MEASUREMENT)]
-    gains_every_time = any(all(gains[kind] >= WORTHWHILE_GAIN for gains in measurements) for kind in served)
+    gains_every_time = any(all(gains[kind] >= WORTHWHILE_GAIN for gains in measurements)
+                           and kinds[kind]["gain"] > kinds[kind].get("spread", 0) for kind in served)
     differing = difference(rounds, shown)
     helps = not differing and gains_every_time and min(kinds[kind]["gain"] for kind in served) >= -ACCEPTABLE_LOSS
     listed = ", ".join(f"{kind} {found['gain']:+.0%}" for kind, found in kinds.items())
@@ -253,7 +262,8 @@ def judged(rounds: list) -> dict:
         why = f"used: measured {listed}{'; it rests in chats that think' if rests else ''}"
     else:
         why = (f"not used: measured {listed}; it needs +{WORTHWHILE_GAIN:.0%} in one kind in each of {MEASUREMENTS} measurements "
-               f"and no loss over {ACCEPTABLE_LOSS:.0%} in another")
+               f"and no loss over {ACCEPTABLE_LOSS:.0%} in another"
+               f"{', and a gain above the spread of the runs' if must_beat_spread else ''}")
     plain, guessed = rounds[0]
     return {"kinds": kinds, "fewest_tokens": {kind: fewest_tokens(rounds, kind) for kind in shown}, "measurements": measurements,
             "same_text": not differing, "differs": differing, "helps": helps, "why": why, RESTS_WHILE_THINKING: rests,
@@ -273,17 +283,40 @@ def checked_thinking(value) -> bool:
     return value
 
 
-def measure(pool: RunnerPool, model, types: list | None = None, times_thinking: bool = False) -> dict:
+def with_draft(pool: RunnerPool, plan: LaunchPlan, draft) -> LaunchPlan:
+    name = plan.model.name
+    read = lambda plan: pool.free_memory_for(name, plan.settings, plan.cpu_only)
+    paired = replace(plan, guess=Guess(draft=draft.name, draft_path=draft.model_path), draft_path=draft.model_path)
+    if draft.name == name or draft.is_embedding:
+        obstacle = f"{draft.name} cannot guess for it"
+    elif plan.speculative.enabled:
+        obstacle = SPECULATIVE_WINS
+    elif pool.extras.is_extra(plan.runtime_name):
+        obstacle = f"it runs on {plan.runtime_name}, and only the normal runtime takes a draft model"
+    elif plan.cpu_only:
+        obstacle = NOT_FOR_THE_PROCESSOR
+    else:
+        obstacle = "" if pool.has_room_for_both(paired, read) else NO_ROOM_FOR_BOTH
+    if obstacle:
+        raise LoadTestRefused(f"there is nothing to measure for {name}: {obstacle}")
+    return paired
+
+
+def measure(pool: RunnerPool, model, types: list | None = None, times_thinking: bool = False, draft=None) -> dict:
     with pool._test_turn(GUESS_TEST, partial(pool.prepare_guess_test, model)):
-        return _measure(pool, model, types, times_thinking)
+        return _measure(pool, model, types, times_thinking, draft)
 
 
-def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool) -> dict:
+def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool, draft) -> dict:
     plan = pool.plan(model, None)
     pool._check_chosen_cards(plan)
     plan = pool._on_installed_runtime(plan)
+    alone = plan
+    plan = with_draft(pool, plan, draft) if draft else plan
     lookups, problem = pool.guesses.types_to_compare(plan, types, pool.resolve_name)
-    identity = None if problem else pool.guesses.identity(plan)
+    if draft and not problem and not any(needs_draft_model(lookup.value) for lookup in lookups):
+        problem = NO_TYPE_FOR_A_DRAFT
+    identity = None if problem else pool.guesses.identity(alone, draft)
     if identity is None:
         raise LoadTestRefused(f"there is nothing to measure for {model.name}: {problem or UNKNOWN_CARD}")
     if pool._would_use_workers(plan):
@@ -297,14 +330,17 @@ def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool) 
     result = {"model": model.name, "runtime_arguments": list(lookups[0].arguments), "recorded": False, "interrupted": ""}
     without = replace(plan, speculative=SpeculativeSettings(), draft_path=None, guess=Guess())
     try:
-        by_type = compared(arm, without, {lookup.value: with_type(plan, without, lookup) for lookup in lookups})
+        by_type = compared(arm, without, {lookup.value: with_type(plan, without, lookup) for lookup in lookups},
+                           partial(judged, must_beat_spread=draft is not None))
     except LoadAborted as error:
         return {**result, "interrupted": str(error)}
     best = max(lookups, key=lambda lookup: worth_of(by_type[lookup.value]))
     found = {**by_type[best.value], "types": by_type}
     result["runtime_arguments"] = list(best.arguments)
-    if plan.draft_path:
+    if plan.draft_path and not draft:
         return {**result, **found, "helps": False, "why": ONLY_COMPARED}
+    if draft and needs_draft_model(best.value):
+        found["draft"] = draft.name
     pool.guesses.note_measurement(model.name, {"identity": identity, "arguments": list(best.arguments),
                                                "measured_at": int(time.time()), **found})
     return {**result, **found, "recorded": True}
@@ -313,6 +349,7 @@ def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool) 
 def with_type(plan: LaunchPlan, without: LaunchPlan, lookup) -> LaunchPlan:
     guess = Guess(arguments=lookup.arguments)
     if needs_draft_model(lookup.value):
+        guess = replace(guess, draft=plan.guess.draft, draft_path=plan.guess.draft_path)
         return replace(plan, speculative=replace(plan.speculative, spec_type=""), guess=guess)
     return replace(without, guess=guess)
 
@@ -323,7 +360,7 @@ def worth_of(found: dict) -> tuple[bool, float]:
     return found["helps"], sum(gains) / len(gains) if gains else -math.inf
 
 
-def compared(arm, without: LaunchPlan, with_types: dict[str, LaunchPlan]) -> dict[str, dict]:
+def compared(arm, without: LaunchPlan, with_types: dict[str, LaunchPlan], judge=judged) -> dict[str, dict]:
     name = without.model.name
     rounds: dict[str, list] = {kind: [] for kind in with_types}
     failed: dict[str, dict] = {}
@@ -342,11 +379,12 @@ def compared(arm, without: LaunchPlan, with_types: dict[str, LaunchPlan]) -> dic
                 failed[kind] = {"helps": False, "why": FAILED}
         if len(failed) == len(with_types):
             break
-    return {kind: failed.get(kind) or judged(rounds[kind]) for kind in with_types}
+    return {kind: failed.get(kind) or judge(rounds[kind]) for kind in with_types}
 
 
-def measured(base_url: str, model: str, types: list | None = None, times_thinking: bool = False) -> dict:
-    asked = {"model": model, **({"types": types} if types else {}), **({"thinking": True} if times_thinking else {})}
+def measured(base_url: str, model: str, types: list | None = None, times_thinking: bool = False, draft: str = "") -> dict:
+    asked = {"model": model, **({"types": types} if types else {}), **({"thinking": True} if times_thinking else {}),
+             **({"draft": draft} if draft else {})}
     request = urllib.request.Request(f"{base_url.rstrip('/')}/api/guess-test", data=json.dumps(asked).encode(),
                                      headers=client_headers(), method="POST")
     with urllib.request.urlopen(request, timeout=WHOLE_TEST_TIMEOUT_SECONDS) as response:
@@ -381,12 +419,14 @@ def main(argv: list[str]) -> int:
                              "the chat and every drafter this model can use)")
     parser.add_argument("--thinking", action="store_true",
                         help="time thinking as a kind of text of its own also when no drafter is compared")
+    parser.add_argument("--draft", default="", metavar="MODEL",
+                        help="a small installed model to guess for this one; when the pair wins clearly the engine uses it from then on")
     parser.add_argument("--json", action="store_true", help="print the engine's whole answer as JSON")
     parser.add_argument("--engine", default="", help="the engine's address (default: the listen address in the engine config)")
     arguments = parser.parse_args(argv)
     base_url = arguments.engine or f"http://{load_config().listen}"
     try:
-        answer = measured(base_url, arguments.model, arguments.types, arguments.thinking)
+        answer = measured(base_url, arguments.model, arguments.types, arguments.thinking, arguments.draft)
     except urllib.error.HTTPError as error:
         print(f"not measured: {error_text(error)}", file=sys.stderr)
         return 1

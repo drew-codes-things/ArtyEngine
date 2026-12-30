@@ -358,8 +358,9 @@ can use:
 
 - a drafter with `mtp` in its name needs prediction layers in the model file (the header names them and the tensors are
   there);
-- every other drafter needs a second model, so it is compared only when `speculative` names a `draft` for the model. What
-  is set by hand wins, so such a test shows the speeds, records nothing and switches nothing on.
+- every other drafter needs a second model, so it is compared only when the test names one
+  ([below](#a-small-model-that-guesses-for-a-big-one)) or when `speculative` names a `draft` for the model. What is set by
+  hand in `speculative` wins, so that second kind of test shows the speeds, records nothing and switches nothing on.
 
 A type that the help does not list, or that this model cannot use, answers 409 with the reason. The best type that passes
 the rule below is the one `auto` uses; `types` in the answer has the result of each. A later test
@@ -394,6 +395,36 @@ variables). When one of them changes it is void, guessing is off again from the 
 A request's own options, such as `num_gpu`, count for the load they cause; its context length does not. Results are kept in
 `state_dir/guess_ahead.json`.
 
+### A small model that guesses for a big one
+
+A small model of the same family can guess for a big one. Name an installed one and the test measures the pair:
+
+```bash
+python3 -m arty_engine guess-test <model> --draft <small model>
+curl -s localhost:11438/api/guess-test -d '{"model": "<model>", "draft": "<small model>"}'
+```
+
+When the pair wins, `auto` uses it from the next start of the model on. It follows the rules above, and three more:
+
+- the gain must also be larger than the spread of the runs (`spread` in the answer: the distance between the fastest and
+  the slowest run, as a share of the middle one);
+- both models must fit on the card together with the room the engine keeps free. When they do not, the test is refused. A
+  later start that finds too little room loads the model without the pair and says so; no other model is unloaded for it;
+- both must be installed here. A model of a remote server is refused, and nothing is downloaded.
+
+The result belongs to everything named above and to the small model and its file, the driver, the version of the engine
+and the context. When one of them changes the pair is off until it is measured again. With automatic sizing the context follows the
+free memory, so give the model a `ctx` or a `max_ctx` in `model_settings` to keep it the same, and one that leaves room for both.
+
+A pair is put off, with a line in the engine log and the reason in the status, when the model does not load with it but
+does without it, when the runtime dies while using it, or when the middle speed of its last 8 comparable answers is
+below the slowest speed measured without it. Comparable are answers of 32 tokens or more to a prompt of at most 2048, because the
+measurement uses short prompts too. The model is then unloaded after that answer and starts without the pair next time. A
+new test puts it back when it wins again.
+
+`"guess_ahead": "off"` in `model_settings` switches a pair off for good. `speculative` with a `draft` switches one on by hand,
+whatever a test says.
+
 ### What wins, and where it is off
 
 - A model with an entry in `speculative`, a speculation argument in `extra_args`, or the runtime's own environment
@@ -403,7 +434,8 @@ A request's own options, such as `num_gpu`, count for the load they cause; its c
 - A result measured with the card is not used by `auto` for a request that runs on the processor (`num_gpu: 0`).
 - A model that is spread over RPC workers cannot be measured.
 
-`/api/ps` and `/api/status` show `guess_ahead` for each loaded model: `setting`, `on` and `why` in words. `/api/status`
+`/api/ps` and `/api/status` show `guess_ahead` for each loaded model: `setting`, `on` and `why` in words, and `draft` when a
+measured small model guesses for it. `/api/status`
 also lists under `guess_ahead` every measured or started model with its `measurement`.
 
 ## Load modes and load times
@@ -470,7 +502,7 @@ current settings come first, then each setting in this order, on top of the best
 | `batch`: `batch` and `ubatch` | 1024 and 256, 1024 and 1024, 2048 and 2048 | Always |
 | `threads` | Half and all of the performance cores | The model is known to use the processor ([when](#models-on-the-processor)) |
 | `cache_type`: `kv_cache_type` | `f16`; smaller types than the default cost quality, so they are not tried | Always |
-| `guessing_ahead`: `spec_type` | `ngram-mod` | A model without a projector that uses a card, unless [`guess_ahead`](#guessing-ahead) is `on` or `off`, a valid measurement has decided it, or the model has several automatic slots. A draft model is never picked for you |
+| `guessing_ahead`: `spec_type` | `ngram-mod` | A model without a projector that uses a card, unless [`guess_ahead`](#guessing-ahead) is `on` or `off`, a valid measurement has decided it, or the model has several automatic slots. A tuning never picks a draft model; [a test of the pair](#a-small-model-that-guesses-for-a-big-one) does |
 | `expert_cache`: `expert_cache_mb` | The card memory left beside the best so far, in steps of 64 MiB; unless the split is set by hand also with all expert layers in RAM | The runtime has [an option for it](#often-used-experts-on-the-card) and the model does not fit on the cards |
 
 Where the runtime has no such option, `expert_cache` is not tried and the result says so under `skipped`.

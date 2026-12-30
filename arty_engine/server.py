@@ -12,6 +12,7 @@ import urllib.request
 import os
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +22,7 @@ from pathlib import Path
 from socketserver import TCPServer
 from urllib.parse import parse_qs, urlsplit
 
-from . import advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate, wsl
+from . import VERSION, advisor, gpu, guesstest, layout, recipes, remote, streamcalls, suggest, toolcalls, translate, wsl
 from .chunked import ChunkedBody, ChunkedBodyError
 from .backend import Backend, resolve_backend
 from .callers import VoiceCallers
@@ -54,7 +55,6 @@ from .warm import WarmKeeper
 
 log = logging.getLogger("arty-engine")
 
-VERSION = "0.1.0"
 SETTINGS_ERRORS = (OSError, ValueError, LookupError, TypeError)
 UPSTREAM_TIMEOUT_SECONDS = 3600
 TRAINER_BUSY_TIMEOUT_SECONDS = 180
@@ -585,6 +585,8 @@ class RunnerChat:
     turn: Turn | None = None
     guess: Guess = Guess()
     route: Route | None = None
+    noted: Callable = lambda reply: reply
+    events_noted: Callable = lambda events: events
 
     @property
     def url(self) -> str:
@@ -592,13 +594,13 @@ class RunnerChat:
 
     def post(self, body: dict) -> dict:
         if self.route:
-            return self.turn.carried.post(self.route, {**body, **self.guess.fields_for(body)})
-        return post_json(self.url, {**body, **self.guess.fields_for(body)}, headers=self.headers, turn=self.turn)
+            return self.noted(self.turn.carried.post(self.route, {**body, **self.guess.fields_for(body)}))
+        return self.noted(post_json(self.url, {**body, **self.guess.fields_for(body)}, headers=self.headers, turn=self.turn))
 
     def stream(self, body: dict):
         if self.route:
-            return self.turn.carried.stream(self.route, {**body, **self.guess.fields_for(body)})
-        return stream_events(self.url, {**body, **self.guess.fields_for(body)}, self.headers, self.turn)
+            return self.events_noted(self.turn.carried.stream(self.route, {**body, **self.guess.fields_for(body)}))
+        return self.events_noted(stream_events(self.url, {**body, **self.guess.fields_for(body)}, self.headers, self.turn))
 
 
 def runtime_release_name(binary: str) -> str:
@@ -1115,7 +1117,10 @@ def make_handler(engine: Engine):
                 times_thinking = guesstest.checked_thinking(request.get("thinking", False))
             except ValueError as error:
                 raise ApiError(400, str(error)) from error
-            return guesstest.measure(engine.pool, model, types, times_thinking)
+            draft = None if request.get("draft") is None else engine.runnable_model(request["draft"])
+            if remote.is_remote(draft):
+                raise ApiError(400, f"{draft.name} is loaded by a remote server, so it cannot guess for a model here")
+            return guesstest.measure(engine.pool, model, types, times_thinking, draft)
 
         def tune(self):
             self._run_test("tuning", self._tune_model)
@@ -1386,8 +1391,9 @@ def make_handler(engine: Engine):
                 route = self._begin_attempt(runner, turn)
                 splitter = (translate.LeakSplitter(named_leaker=runner.plan.named_thinking_leaker)
                             if runner.plan.may_leak_thinking else None)
-                answer_within_context(RunnerChat(runner.base_url, runner.headers, turn, runner.plan.guess, route), load_seconds,
-                                      splitter)
+                chat = RunnerChat(runner.base_url, runner.headers, turn, runner.plan.guess, route,
+                                  partial(engine.pool.with_noted_speed, runner), partial(engine.pool.events_with_noted_speed, runner))
+                answer_within_context(chat, load_seconds, splitter)
                 engine.pool.prompts.note_setup(runner, marked, body, self._caller())
 
             engine.with_runner(model, options, keep_alive, run, turn=turn, holder=self._holder(), caller=self._caller())

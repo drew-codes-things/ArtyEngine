@@ -101,7 +101,7 @@ is published as release `runtime-b12110`.
   ([docs/configuration.md](docs/configuration.md#choosing-a-card-for-each-model)).
 - **Speculative decoding.** Per model: a small draft model or n-gram speculation (`spec_type`, for example
   `ngram-mod`), which needs no draft model at all. `guess-test` measures which type helps a model, also with the
-  prediction layers some model files carry.
+  prediction layers some model files carry or with `--draft` a small model, and a pair that wins is used from then on.
 - **Answers the way Arty expects.** Thinking comes back as `message.thinking`, tool call arguments come back as
   objects, tool definitions are written into the prompt compactly, and `/api/generate` with an empty prompt loads or
   unloads a model.
