@@ -23,7 +23,7 @@ REPO = Path(__file__).resolve().parents[1]
 SCRIPT = REPO / "tools" / "amd-check.sh"
 KIT_FILES = [SCRIPT, REPO / "tools" / "amd_check_steps.py", REPO / "docs" / "amd-check.md", REPO / "tools" / "amd-rented.md"]
 SCRIPT_TIMEOUT_SECONDS = 120
-FIRST_LIMIT_TRIED = 8
+LATEST_STOP_SECONDS = 30
 EXIT_FAILED, EXIT_NO_AMD, EXIT_TIME_UP, EXIT_PARTLY, EXIT_USAGE = 1, 2, 3, 4, 64
 AMD_PCI = "03:00.0 VGA compatible controller [0300]: Advanced Micro Devices, Inc. [AMD/ATI] Navi 31 [1002:744c]"
 INTEL_PCI = "00:02.0 VGA compatible controller [0300]: Intel Corporation TigerLake-LP GT2 [8086:9a49]"
@@ -188,9 +188,9 @@ class Rig:
                                 env={**self.environment, **extra}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                 text=True, start_new_session=True)
 
-    def run(self, *arguments: str, script: Path = SCRIPT, seconds: int = SCRIPT_TIMEOUT_SECONDS, **extra) -> subprocess.CompletedProcess:
+    def run(self, *arguments: str, script: Path = SCRIPT, **extra) -> subprocess.CompletedProcess:
         return subprocess.run(["bash", str(script), "--report", str(self.report), *arguments], cwd=self.root,
-                              env={**self.environment, **extra}, capture_output=True, text=True, timeout=seconds)
+                              env={**self.environment, **extra}, capture_output=True, text=True, timeout=SCRIPT_TIMEOUT_SECONDS)
 
     def kit_with_pins(self, pins: dict[str, str]) -> Path:
         tools = self.root / "kit" / "tools"
@@ -1107,35 +1107,31 @@ HANGING_DOWNLOAD_CURL = """#!/bin/bash
 [ "${@: -1}" != https://github.com/ ] || exit 0
 echo "$*" >> "$FAKE_ROOT/curl-calls"
 touch "$FAKE_ROOT/slow-step-reached"
-exec sleep 600
+exec sleep 180
 """
 HANGING_PIP = """#!/bin/bash
 touch "$FAKE_ROOT/slow-step-reached"
-exec sleep 600
+exec sleep 180
 """
 
 
-def full_run_cut_off_in_the_slow_step(rig, first_limit: int, *arguments, **extra):
-    amd_through_wsl(rig)
-    limit = first_limit
-    while True:
-        finished = run_through_wsl(rig, "--max-minutes", str(limit), *arguments, AMD_CHECK_MINUTE_SECONDS="1",
-                                   seconds=limit + SCRIPT_TIMEOUT_SECONDS, **extra)
-        assert finished.returncode == EXIT_TIME_UP, finished.stdout
-        if (rig.root / "slow-step-reached").exists():
-            return finished, limit
-        limit *= 2
-
-
-@pytest.mark.parametrize("slow, program_text, step", [("bin/curl", HANGING_DOWNLOAD_CURL, "download"),
-                                                      ("fake-pip", HANGING_PIP, "libraries"), ("", "", "pull-chat")],
+@pytest.mark.time_limit(120)
+@pytest.mark.parametrize("slow, program_text, step, limit", [("bin/curl", HANGING_DOWNLOAD_CURL, "download", 25),
+                                                             ("fake-pip", HANGING_PIP, "libraries", 25), ("", "", "pull-chat", 45)],
                          ids=["download", "packages", "model"])
-def test_the_time_limit_stops_the_check_cleans_up_and_still_writes_both_reports(rig, slow, program_text, step):
+def test_the_time_limit_stops_the_check_cleans_up_and_still_writes_both_reports(rig, slow, program_text, step, limit):
     json_file = rig.root / "report.json"
     if slow:
         program(rig.root, slow, program_text)
-    finished, limit = full_run_cut_off_in_the_slow_step(rig, FIRST_LIMIT_TRIED, "--json", str(json_file),
-                                                        FAKE_ENGINE_SLOW="" if slow else "/api/pull")
+    started = time.time()
+    finished = full_run(rig, "--max-minutes", str(limit), "--json", str(json_file), AMD_CHECK_MINUTE_SECONDS="1",
+                        FAKE_ENGINE_SLOW="" if slow else "/api/pull")
+    stopped, reached = time.time(), rig.root / "slow-step-reached"
+    assert finished.returncode == EXIT_TIME_UP, finished.stdout
+    assert reached.exists(), f"something before {step} took the whole limit: {finished.stdout}"
+    slow_step_started = reached.stat().st_mtime
+    left_at_its_start = limit - (slow_step_started - started)
+    assert stopped - slow_step_started < left_at_its_start + LATEST_STOP_SECONDS
     assert result_line(rig) == f"result: INCOMPLETE (stopped at the limit of {limit} minutes; only the steps below ran)"
     assert json.loads(json_file.read_text())["result"] == "INCOMPLETE" and rig.leftover_work() == []
     assert rig.steps()[step] == f"INFO not finished when the limit of {limit} minutes was reached"
