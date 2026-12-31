@@ -2122,10 +2122,17 @@ class RunnerPool:
         return self._without_refused_expert_cache(self._by_layers_if_refused(plan))
 
     def _without_refused_expert_cache(self, plan: LaunchPlan) -> LaunchPlan:
-        refusal = self._expert_cache_refusal(replace(plan, tuned=TunedChoice()))
+        refusal = self._refused_expert_cache(plan)
+        if refusal:
+            log.warning("%s loads without %s %d: %s", plan.model.name, EXPERT_CACHE_MB, plan.expert_cache_mb, refusal)
+        return self._leaving_out_expert_cache(plan, refusal)
+
+    def _refused_expert_cache(self, plan: LaunchPlan) -> str:
+        return self._expert_cache_refusal(replace(plan, tuned=TunedChoice()))
+
+    def _leaving_out_expert_cache(self, plan: LaunchPlan, refusal: str) -> LaunchPlan:
         if not refusal:
             return plan
-        log.warning("%s loads without %s %d: %s", plan.model.name, EXPERT_CACHE_MB, plan.expert_cache_mb, refusal)
         return replace(plan, settings=without_expert_cache(plan.settings), expert_cache_note=f"left out: {refusal}")
 
     def _by_layers_if_refused(self, plan: LaunchPlan) -> LaunchPlan:
@@ -2746,6 +2753,7 @@ class RunnerPool:
 
     def _as_it_would_launch(self, plan: LaunchPlan) -> LaunchPlan:
         plan = self._by_layers_if_refused(self._with_guess_and_slots(plan))
+        plan = self._leaving_out_expert_cache(plan, self._refused_expert_cache(plan))
         plan = self._with_tuned(plan, self._tuned_choice(plan))
         return replace(plan, load_choice=self._load_choice(plan))
 

@@ -6,7 +6,7 @@ import pytest
 from arty_engine import tuning
 from arty_engine.gpu import GpuMemory
 from arty_engine.model_settings import EXPERT_CACHE_MB, SPLIT_MODE
-from arty_engine.runner import LoadError
+from arty_engine.runner import LoadError, prompt_cache_mb
 from arty_engine.server import ps_entry
 from arty_engine.splits import SplitRefusals
 from arty_engine.tuning import EXPERT_CACHE
@@ -241,4 +241,21 @@ def test_a_cache_tuned_for_a_split_that_failed_is_not_used_by_layers(tmp_path, k
     assert [(last_split(command), value_of(command, OPTION)) for command in launcher.commands] == [
         ("tensor", "64"), ("tensor", None), ("layer", None)]
     assert runner.plan.tuned.describe() == {"settings": kept, "why": why}
+    pool.shutdown()
+
+
+TAKEN_MB, ROOM_MB = 1300, 20000
+
+
+def is_measured_for_the_next_load(pool) -> bool:
+    pool.ram_under_limit = lambda: ROOM_MB - TAKEN_MB * sum(runner.process.poll() is None for runner in pool.started)
+    plan = load_once(pool).plan
+    pool.unload(MODEL)
+    return pool.ram_needed_mb(pool.plan(pool.store.get(MODEL), None)) == TAKEN_MB + prompt_cache_mb(pool.config, plan)
+
+
+def test_a_load_without_its_refused_expert_cache_is_measured_for_the_next_one(tmp_path, known, caplog):
+    pool, launcher = pool_with_cache(tmp_path, NoCacheWithASplit(), model_settings={"mix": BY_HAND})
+    assert is_measured_for_the_next_load(pool) and launcher.tried == [("tensor", "64"), ("tensor", None)]
+    assert caplog.text.count(f"{MODEL} loads without {EXPERT_CACHE_MB} 64") == 1
     pool.shutdown()
