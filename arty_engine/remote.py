@@ -11,10 +11,11 @@ import urllib.request
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from http.client import HTTPException
 from urllib.parse import urlsplit
 
-from .failures import Failure, failure_in, holds_an_error, keys_in, refusal_in
-from .scrub import message_to_log
+from .failures import Failure, detail_of_a_cut, failure_in, holds_an_error, keys_in, refusal_in
+from .scrub import failure_to_log, message_to_log
 
 log = logging.getLogger("arty-engine")
 
@@ -392,8 +393,8 @@ class Remote:
             return read()
         except (TimeoutError, socket.timeout):
             raise RemoteError(GATEWAY_TIMEOUT, f"{self.label} stopped sending for {self.timeout:g} s") from None
-        except OSError as error:
-            raise RemoteError(GATEWAY_FAILED, f"{self.label} broke off its answer: {error}") from None
+        except (OSError, HTTPException) as error:
+            raise RemoteError(GATEWAY_FAILED, f"{self.label} broke off its answer{detail_of_a_cut(error)}") from None
 
     def check(self, timeout: float = CHECK_TIMEOUT_SECONDS) -> None:
         with self.list_lock:

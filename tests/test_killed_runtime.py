@@ -73,12 +73,13 @@ def test_a_whole_answer_cut_by_a_kill_is_asked_again(engine, tmp_path, monkeypat
     assert ended_with(engine) == [-signal.SIGKILL, None]
 
 
+@pytest.mark.parametrize("part_sent", ["1", stand_in_killed.INSIDE_A_CHUNK])
 @pytest.mark.parametrize("way", WAYS)
-def test_a_stream_cut_by_a_kill_ends_with_an_error_and_the_next_request_loads_the_model(engine, tmp_path, monkeypatch, way):
-    monkeypatch.setenv(stand_in_killed.PART_SENT, "1")
+def test_a_stream_cut_by_a_kill_ends_with_an_error_and_the_next_request_loads_the_model(engine, tmp_path, monkeypatch, way, part_sent):
+    monkeypatch.setenv(stand_in_killed.PART_SENT, part_sent)
     deaths_to_come(tmp_path, ONCE)
     _, said = ask(engine, way, True)
-    assert "stopped before its end" in said and '"done": true' not in said and "[DONE]" not in said
+    assert "stopped before its end" in said and "IncompleteRead" not in said and '"done": true' not in said and "[DONE]" not in said
     status, said = ask(engine, way, True)
     assert status == 200 and "error" not in said
     assert ended_with(engine) == [-signal.SIGKILL, None]
@@ -90,7 +91,7 @@ def test_a_runtime_killed_every_time_is_tried_twice_and_then_the_error_is_told(e
     monkeypatch.setenv(stand_in_killed.PART_SENT, part_sent)
     deaths_to_come(tmp_path, ALWAYS)
     status, said = ask(engine, way, False)
-    assert status == 500 and "the model runner stopped answering" in said
+    assert status == 500 and "the model runner stopped answering" in said and "IncompleteRead" not in said
     assert ended_with(engine) == [-signal.SIGKILL, -signal.SIGKILL]
     assert "died too" in caplog.text
 

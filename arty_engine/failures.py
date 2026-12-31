@@ -4,7 +4,7 @@ import re
 import urllib.error
 from dataclasses import dataclass
 from http import HTTPStatus
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 
 from .scrub import failure_to_log, json_text_without_chat, without_chat, without_quotes
 from .translate import CONTEXT_OVERFLOW
@@ -195,6 +195,10 @@ def refusal_in(error: urllib.error.HTTPError, keys: set[str] = frozenset(), leve
     except (ValueError, RecursionError):
         return unreadable_failure(text, keys, written_out(without_quotes(text)), level, error.code)
     return failure_in(payload if isinstance(payload, dict) else {"error": payload}, keys, level, error.code)
+
+
+def detail_of_a_cut(error: Exception) -> str:
+    return "" if isinstance(error, IncompleteRead) else f": {error}"
 
 
 def is_kept_beside_an_error(name: str, value) -> bool:

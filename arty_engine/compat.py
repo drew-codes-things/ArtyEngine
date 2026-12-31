@@ -11,8 +11,8 @@ from urllib.parse import parse_qs, unquote, urlencode, urlsplit
 
 from . import remote, streamcalls, toolcalls, translate
 from .carryon import CARRY_ON_FIELD, Route, WaitNotes
-from .failures import (ERROR_TOKEN, TOO_LONG_KIND, failure_in, holds_an_error, keys_in, refusal_in, reports_a_failure,
-                       with_errors_told_plainly)
+from .failures import (ERROR_TOKEN, TOO_LONG_KIND, detail_of_a_cut, failure_in, holds_an_error, keys_in, refusal_in,
+                       reports_a_failure, with_errors_told_plainly)
 from .keys import caller_of
 from .promptdisk import MARK_FIELD, MarkedPart, is_fixed_prompt_file, marked_part
 from .runner import CHAT_ROUTE, UNRESTRICTED, CutAnswer, RunnerGone, is_reranker
@@ -127,14 +127,14 @@ def read_whole_answer(response) -> bytes:
     try:
         return response.read()
     except (OSError, http.client.HTTPException) as error:
-        raise RelayUnreachable(500, f"the model runner stopped answering: {error}") from error
+        raise RelayUnreachable(500, f"the model runner stopped answering{detail_of_a_cut(error)}") from error
 
 
 def read_runner_line(response) -> tuple[bytes, str]:
     try:
         return response.readline(PASS_THROUGH_CHUNK_BYTES), ""
-    except OSError as error:
-        return b"", f": {error}"
+    except (OSError, http.client.HTTPException) as error:
+        return b"", detail_of_a_cut(error)
 
 
 def ends_the_stream(line: bytes) -> bool:
@@ -549,7 +549,7 @@ class CompatRoutes:
             except (OSError, http.client.HTTPException) as error:
                 if carried and turn.stopped:
                     raise Preempted() from error
-                raise relay_cut(events, f": {error}") from error
+                raise relay_cut(events, detail_of_a_cut(error)) from error
             if not events.ended:
                 if carried and turn.stopped:
                     raise Preempted()

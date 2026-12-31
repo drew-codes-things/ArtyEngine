@@ -33,7 +33,7 @@ from .carryon import CARRY_ON_FIELD, Route, WaitNotes, asks_to_carry_on, carried
 from .compat import CompatRoutes, RelayError, openai_error, runner_refusal
 from .config import CONFIG_ENV, Config, listen_address, load_config
 from .extras import ExtraError
-from .failures import failure_in, holds_an_error, keys_in, reports_a_failure
+from .failures import detail_of_a_cut, failure_in, holds_an_error, keys_in, reports_a_failure
 from .guestdoor import GuestDoor, NoKey
 from .guests import close_door, open_door
 from .gguf import GgufError
@@ -541,7 +541,7 @@ def post_json(url: str, body: dict, timeout: int = UPSTREAM_TIMEOUT_SECONDS, hea
     except urllib.error.HTTPError as error:
         raise ApiError(*runner_refusal(error, headers)) from error
     except (OSError, http.client.HTTPException) as error:
-        raise RunnerUnreachable(500, f"the model runner stopped answering: {error}") from error
+        raise RunnerUnreachable(500, f"the model runner stopped answering{detail_of_a_cut(error)}") from error
     except ValueError as error:
         raise ReplyCut(500, "the model runner answered with something other than JSON") from error
     if reports_a_failure(answer):
@@ -567,8 +567,8 @@ def stream_events(url: str, body: dict, headers: dict | None = None, turn: Turn 
                 if turn is not None and turn.stopped and not events.ended:
                     raise Preempted()
                 yield event
-        except OSError as error:
-            raise stream_cut(events, f": {error}") from error
+        except (OSError, http.client.HTTPException) as error:
+            raise stream_cut(events, detail_of_a_cut(error)) from error
         if not events.ended:
             raise stream_cut(events, "")
 

@@ -213,7 +213,24 @@ def test_an_unreachable_remote_server_is_left_out_of_the_list_and_a_chat_says_wh
     finally:
         running.close()
     assert not any(name.startswith("remote/") for name in names) and names
-    assert status == 502 and "isn't reachable" in payload["error"]
+    assert status == 502 and "remote server 'remote' isn't reachable" in payload["error"]
+    assert "127.0.0.1" not in payload["error"] and f"isn't reachable at {address}: " in caplog.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_remote_answer_cut_inside_a_chunk_is_told_in_plain_words(tmp_path, upstream, monkeypatch, stream):
+    def cut_inside_a_chunk(self):
+        self.send_response(200)
+        self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        self.wfile.write(b"ff\r\ndata: {")
+        self.close_connection = True
+    monkeypatch.setattr(upstream.http.RequestHandlerClass, "do_POST", cut_inside_a_chunk)
+    chatting = remote_module.Remotes(remote_settings(upstream, tmp_path, models=["Only-This"]))
+    asked = chatting.chat(chatting.model("remote/remote/only-this"))
+    with pytest.raises(remote_module.RemoteError) as told:
+        list(asked.stream({"stream": True})) if stream else asked.post({})
+    assert (told.value.status, told.value.message) == (502, "remote server 'remote' broke off its answer")
 
 
 def test_a_key_file_other_users_can_read_is_refused(tmp_path, upstream):
