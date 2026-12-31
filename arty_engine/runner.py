@@ -179,7 +179,9 @@ LAYERS_FLAGS = ("-ngl", "--gpu-layers", "--n-gpu-layers")
 FIT_FLAGS = ("-fit", "--fit")
 AUTO_LAYERS = ("auto", "-1")
 FIT_OFF = ("off", "disabled", "false", "0")
-OFF_THE_CARD_FLAGS = ("-ot", "--override-tensor", "-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe")
+EXPERTS_OFF_THE_CARD_FLAGS = ("-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe")
+OVERRIDE_FLAGS = ("-ot", "--override-tensor")
+ONTO_A_CARD = re.compile(r"[^=]+=[A-Za-z]+\d+")
 CACHE_OFF_THE_CARD_FLAGS = ("-nkvo", "--no-kv-offload")
 THREAD_SETTINGS = ("threads", "prompt_threads")
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
@@ -545,6 +547,14 @@ def keeps_tensors_on_the_cpu(layout: dict) -> bool:
     return any(item.endswith(ON_THE_CPU) for item in layout.get("tensor_overrides", []))
 
 
+def may_keep_tensors_off_the_card(arguments: list[str]) -> bool:
+    if names_a_flag(arguments, EXPERTS_OFF_THE_CARD_FLAGS):
+        return True
+    overrides = [value if joined else following for argument, following in zip(arguments, [*arguments[1:], ""])
+                 for flag, joined, value in [argument.partition("=")] if flag in OVERRIDE_FLAGS]
+    return not all(ONTO_A_CARD.fullmatch(part) for override in overrides for part in override.split(","))
+
+
 def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
     layout = layout_of(plan)
     layers, listed = layout.get("gpu_layers"), whole_number(plan.model.gguf.arch_value("block_count"))
@@ -564,7 +574,7 @@ def experts_in_ram_mb(plan: LaunchPlan, expert_mb: int) -> int | None:
 
 def layers_in_ram_mb(plan: LaunchPlan, whole_mb: int) -> int:
     layout = layout_of(with_passed_on_layout(plan))
-    if keeps_tensors_on_the_cpu(layout) or names_a_flag(passed_on_arguments(plan), OFF_THE_CARD_FLAGS):
+    if keeps_tensors_on_the_cpu(layout) or may_keep_tensors_off_the_card(passed_on_arguments(plan)):
         return whole_mb
     on_card, listed = layout.get("gpu_layers"), whole_number(plan.model.gguf.arch_value("block_count"))
     if not isinstance(on_card, int):

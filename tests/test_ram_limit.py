@@ -443,6 +443,21 @@ def test_a_model_with_an_unknown_part_off_the_card_counts_as_a_whole(machine_wit
     assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + whole_mb
 
 
+@pytest.mark.parametrize("settings, extra_args", [({"tensor_overrides": ["blk=CUDA1"]}, []), ({}, ["-ot", "blk=CUDA1"]),
+                                                  ({}, ["--override-tensor=a=CUDA0,b=CUDA1"])])
+def test_parts_put_on_another_card_do_not_count_as_kept_off_it(machine_with, settings, extra_args):
+    machine = machine_with(model_settings={LARGE: settings}, extra_args={LARGE: extra_args})
+    assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB
+
+
+@pytest.mark.parametrize("extra_args", [["-ot", "a=CUDA0,b=CPU"], ["-ot", "a=CPU", "-ot", "b=CUDA0"], ["-ot", "a=CUDA_Host"], ["-ot"],
+                                        ["-ot", "a=CUDA0", "--cpu-moe"]])
+def test_one_part_that_may_be_off_the_card_counts_the_whole_model(machine_with, extra_args):
+    machine = machine_with(extra_args={LARGE: extra_args})
+    whole_mb = machine.pool.full_estimate_mb(machine.pool.plan(machine.store.get(LARGE), 1024))
+    assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + whole_mb
+
+
 def test_layers_of_a_model_that_does_not_say_how_many_it_has_count_as_a_whole(machine_with):
     machine = machine_with(model_settings={LOOKER: {"gpu_layers": 10}})
     whole_mb = machine.pool.full_estimate_mb(machine.pool.plan(machine.store.get(LOOKER), 1024))
