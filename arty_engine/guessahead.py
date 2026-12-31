@@ -27,11 +27,15 @@ OWN_LAYERS_WORD = "mtp"
 NO_GUESSES = {"speculative.n_max": 0, "speculative.n_min": 0}
 RESTS_WHILE_THINKING = "rests_while_thinking"
 PREFERRED_LOOKUPS = ("ngram-mod", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-cache")
-A_FLAG = re.compile(r"--?[A-Za-z]")
 OPTION_LINE = re.compile(r"^(?:-[\w-]+,\s+)*(--[\w-]+)\s+(\S+)")
 VALUE_SEPARATORS = re.compile(r"[,|\[\]{}<>()]+")
-HAND_SET_FLAGS = ("--spec-", "--draft", "--model-draft", "-md")
-HAND_SET_VARIABLES = tuple(f"{LIBRARY_WORD.upper()}_ARG_{name}" for name in ("SPEC", "MODEL_DRAFT"))
+HAND_SET_FLAGS = ("--spec-", "--draft", "--model-draft", "-md", "-hfd", "-hfrd", "--hf-repo-draft")
+HAND_SET_VARIABLES = tuple(f"{LIBRARY_WORD.upper()}_ARG_{name}" for name in ("SPEC", "MODEL_DRAFT", "HFD_REPO"))
+GUESSING_PREFIXES, OF_THE_DRAFT_MODEL = ("--spec-", "--no-spec-", "--draft"), "-draft"
+SHORT_GUESSING_FLAGS = frozenset(("-md", "-hfd", "-hfrd", "-ngld", "-cd", "-devd", "-ctkd", "-ctvd", "-otd", "-cmoed", "-ncmoed", "-td",
+                                  "-tbd", "-Cd", "-Crd", "-Cbd", "-Crbd", "-lcs", "-lcd", "--lookup-cache-static", "--lookup-cache-dynamic"))
+SWITCHES = frozenset(("--spec-default", "--cpu-moe-draft", "-cmoed", "--spec-draft-cpu-moe", "--spec-draft-backend-sampling"))
+VALUES_TAKEN = {"--spec-replace": 2}
 READS_PICTURES = "vision"
 FLAG_AND_VALUE = 2
 COMMAND = "python3 -m arty_engine guess-test"
@@ -176,16 +180,24 @@ def set_by_hand(extra_args: list) -> bool:
     return named or any(name.startswith(HAND_SET_VARIABLES) for name in os.environ)
 
 
+def is_about_guessing(flag: str) -> bool:
+    return flag in SHORT_GUESSING_FLAGS or flag.startswith(GUESSING_PREFIXES) or flag.startswith("--") and flag.endswith(OF_THE_DRAFT_MODEL)
+
+
+def values_taken(flag: str) -> int:
+    return 0 if flag in SWITCHES or flag.startswith("--no-") else VALUES_TAKEN.get(flag, 1)
+
+
 def without_hand_set(extra_args: list) -> list:
-    kept, may_be_its_value = [], False
+    kept, left_out = [], 0
     for item in extra_args:
-        text = str(item)
-        if text.startswith(HAND_SET_FLAGS):
-            may_be_its_value = "=" not in text
-            continue
-        if not may_be_its_value or A_FLAG.match(text):
+        flag, joined, _ = str(item).partition("=")
+        if left_out:
+            left_out -= 1
+        elif is_about_guessing(flag):
+            left_out = 0 if joined else values_taken(flag)
+        else:
             kept.append(item)
-        may_be_its_value = False
     return kept
 
 

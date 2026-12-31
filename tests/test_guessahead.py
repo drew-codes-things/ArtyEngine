@@ -488,9 +488,28 @@ def test_a_model_whose_guessing_is_set_by_hand_is_compared_with_and_without_and_
 @pytest.mark.parametrize("given, kept", [
     (["--spec-type", "ngram-mod", "-b", "512"], ["-b", "512"]), (["-b", 512, "--spec-type=ngram-mod"], ["-b", 512]),
     (["--draft-min", "-1", "-np", "2"], ["-np", "2"]), (["--spec-default", "-np", "2"], ["-np", "2"]),
-    (["-md", "/models/small.gguf"], []), (["-np", "2"], ["-np", "2"])])
+    (["-md", "/models/small.gguf"], []), (["-np", "2"], ["-np", "2"]), (["-md", "-odd.gguf", "-np", "2"], ["-np", "2"]),
+    (["--spec-type=ngram-mod", "loose"], ["loose"]), (["-hfd", "owner/small", "--hf-repo-draft", "-odd", "-hfrd=x", "-b", "1"], ["-b", "1"]),
+    (["-ngld", "99", "-cmoed", "--ctx-size-draft", "512", "-td", "4", "-t", "8"], ["-t", "8"]),
+    (["--spec-replace", "-a", "-b", "--no-spec-draft-backend-sampling", "-lcd", "x", "-b", "1"], ["-b", "1"]),
+    (["--alias", "my-draft", "-hf", "owner/big"], ["--alias", "my-draft", "-hf", "owner/big"])])
 def test_only_the_arguments_about_guessing_are_left_out(given, kept):
     assert without_hand_set(given) == kept
+
+
+@pytest.mark.parametrize("flag", ["-hfd", "-hfrd", "--hf-repo-draft"])
+def test_a_draft_model_named_by_its_repository_is_set_by_hand(tmp_path, flag):
+    pool, launcher = make_pool(tmp_path, extra_args={MODEL: [flag, "owner/small"]})
+    result = measured(pool)
+    assert not any(flag in process.arguments for process in launcher.launched)
+    assert not result["recorded"] and "extra_args" in result["why"] and pool.guesses.records.all() == {}
+
+
+def test_an_embedding_model_is_not_compared(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    with pytest.raises(LoadTestRefused, match="an embedding model writes no text"):
+        measured(pool, EMBEDDER)
+    assert not launcher.launched
 
 
 def test_a_guessing_setting_in_the_environment_cannot_be_compared(tmp_path, monkeypatch):
