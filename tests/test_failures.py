@@ -173,6 +173,41 @@ def is_the_steady_answer(status: int, said: str) -> bool:
     return SAYS_TOO_LONG.search(said) is not None and CONTEXT_OVERFLOW in said and "/srv/x" not in said and status in (200, 400)
 
 
+NOT_ABOUT_THE_LENGTH = [
+    "failed to load model: context size 8192 exceeds the free memory",
+    "failed to create the context: context size too large",
+    "failed to load model with context size 8192",
+    "context window set to 8192",
+]
+
+
+@pytest.mark.parametrize("status", [200, 400, 500])
+@pytest.mark.parametrize("words", NOT_ABOUT_THE_LENGTH)
+@pytest.mark.parametrize("way", ["/api/chat", "/completion"])
+def test_an_error_that_only_names_the_context_is_not_a_prompt_that_is_too_long(running, way, words, status):
+    running.launcher.replies[WAYS[way][1]] = {"status": status, "json": {"error": {"message": words}}}
+    told, said = answer_to(running, way, False)
+    assert told == (500 if status == 200 and way == "/api/chat" else status)
+    assert MODEL_FAILED in said and not SAYS_TOO_LONG.search(said)
+
+
+@pytest.mark.parametrize("detail", TOO_LONG_WORDINGS)
+@pytest.mark.parametrize("status, told", [(401, 401), (429, 429), (503, 500)])
+@pytest.mark.parametrize("has_a_status", [False, True])
+def test_a_refusal_for_another_reason_never_says_the_prompt_is_too_long(running, status, told, detail, has_a_status):
+    named = {**(detail if isinstance(detail, dict) else {"message": detail}), **({} if has_a_status else {"code": status})}
+    running.launcher.replies[CHAT] = {"status": status if has_a_status else 200, "json": {"error": named}}
+    code, said = answer_to(running, "/api/chat", False)
+    assert code == told and not SAYS_TOO_LONG.search(said)
+
+
+@pytest.mark.parametrize("status, told", [(401, 502), (429, 429), (503, 502)])
+def test_a_refusal_of_a_remote_server_never_says_the_prompt_is_too_long(running, monkeypatch, status, told):
+    monkeypatch.setitem(running.upstream.failing, FAILED_IN_THE_ANSWER, (status, {"error": TOO_LONG_WORDINGS[1]}))
+    code, said = answer_to(running, "/api/chat", False, REMOTE_MODEL)
+    assert code == told and not SAYS_TOO_LONG.search(said)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("detail", TOO_LONG_WORDINGS)

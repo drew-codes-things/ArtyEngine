@@ -23,8 +23,14 @@ TOLD_ERROR = re.compile(r'"error"\s*:\s*[{\["].*|"type"\s*:\s*"error".*', re.DOT
 NOT_READABLE = "a line with an error that could not be read"
 TOO_DEEP = "an error nested too deeply to write down"
 TOO_LONG_KIND = "exceed_context_size_error"
-TOO_LONG = re.compile(r"context (?:size|length|window)|exceeds the available context|longer than the context"
-                      r"|exceed_context_size|context_length_exceeded", re.IGNORECASE)
+TOO_LONG_KINDS = re.compile(r"exceed_context_size|context_length_exceeded", re.IGNORECASE)
+TOO_LONG_PHRASES = re.compile(r"exceeds the available context|longer than the context|maximum context (?:size|length|window)", re.IGNORECASE)
+CONTEXT_NAMED = re.compile(r"context (?:size|length|window)", re.IGNORECASE)
+GOES_PAST = re.compile(r"\bexceed|\btoo (?:long|large|big|many)\b|\b(?:longer|larger|greater|more) than\b|(?:\bnot|n't) fit\b|\boverflow",
+                       re.IGNORECASE)
+COULD_NOT_LOAD = re.compile(r"\b(?:fail(?:ed|ure)? to|cannot|can't|could not|couldn't|unable to) (?:load|allocate|create|reserve|init\w*)\b"
+                            r"|\berror loading\b|\bout of memory\b", re.IGNORECASE)
+NEVER_ABOUT_THE_LENGTH = frozenset(("401", "403", "429", "503"))
 TOKEN_COUNTS = re.compile(r"request \((\d+) tokens\) exceeds the available context size \((\d+) tokens\)")
 KEPT_WORDINGS = re.compile(
     r"failed to parse grammar|failed to initialize samplers|error parsing tool call|every loaded model is busy"
@@ -83,8 +89,22 @@ def too_long_words(said: str) -> str:
     return f"the request ({asked} tokens) {CONTEXT_OVERFLOW} ({available} tokens)"
 
 
-def failure_told_by(said: str, kind: str = "", code: int | str = "", is_told: bool = True) -> Failure:
-    if TOO_LONG.search(said):
+def tells_too_long(said: str) -> bool:
+    if TOO_LONG_KINDS.search(said):
+        return True
+    if COULD_NOT_LOAD.search(said):
+        return False
+    return bool(TOO_LONG_PHRASES.search(said) or CONTEXT_NAMED.search(said) and GOES_PAST.search(said))
+
+
+def unless_too_long(told: int | str) -> int | str:
+    return "" if TOO_LONG_KINDS.search(str(told)) else told
+
+
+def failure_told_by(said: str, kind: str = "", code: int | str = "", is_told: bool = True, statuses: set[str] = frozenset()) -> Failure:
+    if statuses & NEVER_ABOUT_THE_LENGTH:
+        kind, code = unless_too_long(kind), unless_too_long(code)
+    elif tells_too_long(said):
         return Failure(TOO_LONG_KIND, HTTPStatus.BAD_REQUEST.value, too_long_words(said), is_too_long=True)
     words = ", ".join(dict.fromkeys(found.group(0) for found in KEPT_WORDINGS.finditer(said)))
     return Failure(kind, code, words, is_told=is_told or bool(words))
@@ -140,21 +160,26 @@ def first_plain(plain, errors: list[dict], name: str):
     return next((found for error in errors if (found := plain(error.get(name)))), "")
 
 
-def failure_in(payload: dict, keys: set[str] = frozenset(), level: int = logging.WARNING) -> Failure:
+def statuses_in(errors: list[dict], status: int | None) -> set[str]:
+    return {str(status), *(str(error.get(name)) for error in errors for name in ("code", "status"))}
+
+
+def failure_in(payload: dict, keys: set[str] = frozenset(), level: int = logging.WARNING, status: int | None = None) -> Failure:
     cause = cause_in(payload)
     errors = errors_in(cause)
     said = words_in([cause, *cause.get("inside", ()), *errors])
-    failure = failure_told_by(said, first_plain(plain_kind, errors, "type"), first_plain(plain_code, errors, "code"), bool(cause))
+    failure = failure_told_by(said, first_plain(plain_kind, errors, "type"), first_plain(plain_code, errors, "code"), bool(cause),
+                              statuses_in(errors, status))
     if cause:
         log.log(level, "the model answered with an error%s: %s", failure.known, failure_to_log(written_out(cause, without_chat), keys))
     return failure
 
 
-def unreadable_failure(text: str, keys: set[str], untold: str, level: int = logging.WARNING) -> Failure:
+def unreadable_failure(text: str, keys: set[str], untold: str, level: int = logging.WARNING, status: int | None = None) -> Failure:
     told = TOLD_ERROR.search(text)
     cause = json_text_without_chat(told.group(0)) if told else untold
     log.log(level, "the model answered with an error: %s", failure_to_log(cause, keys))
-    return failure_told_by(cause, is_told=False)
+    return failure_told_by(cause, is_told=False, statuses={str(status)})
 
 
 def refusal_in(error: urllib.error.HTTPError, keys: set[str] = frozenset(), level: int = logging.WARNING) -> Failure:
@@ -165,8 +190,8 @@ def refusal_in(error: urllib.error.HTTPError, keys: set[str] = frozenset(), leve
         log.log(level, "the error of the model could not be read: %s", broken)
         return Failure(is_told=False)
     except (ValueError, RecursionError):
-        return unreadable_failure(text, keys, written_out(without_quotes(text)), level)
-    return failure_in(payload if isinstance(payload, dict) else {"error": payload}, keys, level)
+        return unreadable_failure(text, keys, written_out(without_quotes(text)), level, error.code)
+    return failure_in(payload if isinstance(payload, dict) else {"error": payload}, keys, level, error.code)
 
 
 def is_kept_beside_an_error(name: str, value) -> bool:
