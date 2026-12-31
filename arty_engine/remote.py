@@ -292,12 +292,12 @@ class Remote:
     @property
     def key_source(self) -> str:
         if self.key_file:
-            return f"the key in {self.key_file}"
+            return f"the key in {os.path.basename(self.key_file)}"
         return f"the key in ${self.key_env}" if self.key_env else "the server (no key is set for it)"
 
-    def key(self) -> str:
+    def key(self, level: int = logging.WARNING) -> str:
         if self.key_file:
-            return self.key_from_file()
+            return self.key_from_file(level)
         if not self.key_env:
             return ""
         key = os.environ.get(self.key_env, "").strip()
@@ -305,23 +305,27 @@ class Remote:
             raise RemoteError(SETUP_FAILED, f"{self.label}: ${self.key_env} is not set in the engine's environment")
         return key
 
-    def key_from_file(self) -> str:
+    def unusable_key_file(self, problem: str, level: int) -> RemoteError:
+        log.log(level, "%s: its key file %s %s", self.label, self.key_file, problem)
+        return RemoteError(SETUP_FAILED, f"{self.label}: its key file {problem}; {LOG_SAYS_MORE}")
+
+    def key_from_file(self, level: int) -> str:
         try:
             mode = os.stat(self.key_file).st_mode
             if mode & OTHERS_CAN_READ:
-                raise RemoteError(SETUP_FAILED, f"{self.label}: other users can read {self.key_file}; "
-                                                f"run chmod 600 {self.key_file} and try again")
+                raise self.unusable_key_file("can be read by other users, so run chmod 600 on it and try again", level)
             with open(self.key_file) as handle:
                 key = handle.read().strip()
         except OSError as error:
-            raise RemoteError(SETUP_FAILED, f"{self.label}: couldn't read its key file {self.key_file}: "
-                                            f"{error.strerror or error}") from None
+            raise self.unusable_key_file(f"couldn't be read: {error.strerror or type(error).__name__}", level) from None
         if not key:
-            raise RemoteError(SETUP_FAILED, f"{self.label}: its key file {self.key_file} is empty")
+            raise self.unusable_key_file("is empty", level)
         return key
 
     def open(self, path: str, body: dict | None, timeout: float):
-        key = self.key()
+        is_known_offline = body is None and self.list_failure is not None
+        level = logging.DEBUG if is_known_offline else logging.WARNING
+        key = self.key(level)
         headers = {"Accept": "application/json"}
         if key:
             headers["Authorization"] = f"Bearer {key}"
@@ -331,8 +335,6 @@ class Remote:
             data = json.dumps(body).encode()
         request = urllib.request.Request(f"{self.url}{path}", data=data, headers=headers,
                                          method="POST" if data is not None else "GET")
-        is_known_offline = body is None and self.list_failure is not None
-        level = logging.DEBUG if is_known_offline else logging.WARNING
         try:
             return self.opener(request, timeout=timeout)
         except urllib.error.HTTPError as error:

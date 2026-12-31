@@ -142,7 +142,7 @@ def test_a_wrong_key_is_a_readable_refusal_without_the_key(tmp_path, upstream):
         running.close()
     assert status == 502
     assert "refused the key (HTTP 401)" in payload["error"] and "remote.key" in payload["error"]
-    assert wrong not in payload["error"]
+    assert wrong not in payload["error"] and str(tmp_path) not in payload["error"]
 
 
 @pytest.mark.parametrize("model, status, words", [
@@ -242,6 +242,20 @@ def test_a_key_file_other_users_can_read_is_refused(tmp_path, upstream):
         running.close()
     assert status == 500 and "chmod 600" in payload["error"] and GOOD_KEY not in payload["error"]
     assert upstream.requests == []
+
+
+@pytest.mark.parametrize("key, mode, words", [
+    (GOOD_KEY, 0o644, "its key file can be read by other users"),
+    ("", 0o600, "its key file is empty"),
+    (None, 0o600, "its key file couldn't be read: No such file or directory"),
+])
+def test_the_path_of_a_key_file_is_only_in_the_log(tmp_path, caplog, key, mode, words):
+    path = str(tmp_path / "gone.key") if key is None else key_file(tmp_path, key, mode)
+    remote = remote_module.Remote("remote", {"url": "http://127.0.0.1:1", "key_file": path, "models": ["x"]})
+    with pytest.raises(remote_module.RemoteError) as told:
+        remote.open("/chat/completions", {}, 1)
+    assert told.value.status == 500 and words in told.value.message and str(tmp_path) not in told.value.message
+    assert path in caplog.text and [record.levelname for record in caplog.records] == ["WARNING"]
 
 
 def test_the_key_can_come_from_an_environment_variable(tmp_path, upstream, monkeypatch):
