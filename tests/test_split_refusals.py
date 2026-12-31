@@ -259,3 +259,9 @@ def test_a_load_without_its_refused_expert_cache_is_measured_for_the_next_one(tm
     assert is_measured_for_the_next_load(pool) and launcher.tried == [("tensor", "64"), ("tensor", None)]
     assert caplog.text.count(f"{MODEL} loads without {EXPERT_CACHE_MB} 64") == 1
     pool.shutdown()
+
+
+def test_a_load_by_layers_after_a_refused_split_is_measured_for_the_next_one(tmp_path):
+    pool, launcher = split_pool(tmp_path, SplitRuntime(), **BY_TENSOR)
+    assert is_measured_for_the_next_load(pool) and [split for split, _ in launcher.tried] == ["tensor", "layer"]
+    pool.shutdown()

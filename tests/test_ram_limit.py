@@ -5,7 +5,7 @@ from functools import partial
 
 import pytest
 
-from arty_engine import gpu
+from arty_engine import gpu, runner
 from arty_engine.gpu import MIB, GpuMemory, room_before_the_kernel_kills_mb
 from arty_engine.loadmode import DIRECT, LOCKED, MAPPED
 from arty_engine.runner import FOREVER, LEAST_RUNTIME_RAM_MB, LOADED, NO_ROOM, RUNTIME_RAM_MB, TunedChoice, runtime_ram_mb
@@ -475,3 +475,15 @@ def test_a_small_embedding_model_stays_beside_the_main_one_on_the_card(machine_w
     for name in order * 2:
         machine.load_once(name)
     assert machine.loaded == list(order) and machine.pool.evictions == 0
+
+
+def test_a_load_whose_settings_cannot_be_read_goes_on_and_counts_with_the_estimate(machine_with, monkeypatch, caplog):
+    def unreadable(*_):
+        raise OSError("made up")
+    machine = machine_with(taken_mb={LARGE: 1300})
+    before = needed_mb(machine, LARGE)
+    monkeypatch.setattr(runner, "ram_settings", unreadable)
+    machine.load_once(LARGE)
+    machine.load_once(EMBEDDER)
+    assert machine.loaded == [LARGE, EMBEDDER] and needed_mb(machine, LARGE) == before
+    assert f"what {LARGE} takes of the machine's memory is not measured: made up" in caplog.text
