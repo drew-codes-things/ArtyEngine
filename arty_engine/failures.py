@@ -50,7 +50,10 @@ ANSWER_FIELDS = frozenset((
     "instructions", "metadata", "tools", "tool_choice", "reasoning", "incomplete_details"))
 NAME_FIELDS = ("id", "model", "item_id", "previous_response_id", "system_fingerprint")
 FIELDS_WITH_NAMES_INSIDE = ("response", "message")
-PLAIN_NAME = re.compile(r"(?=.{1,200}$)(?![A-Za-z]:/)(?!.*:/)(?!.*/.*\.gguf$)\w[\w.:@+-]*(?:/\w[\w.:@+-]*)*", re.IGNORECASE)
+A_FILE_PATH = (r"(?:[a-z]:/|.*:/|.*/.*\.(?:gguf|ggml|bin|safetensors|pth?|onnx)$"
+               r"|(?:home|users|root|srv|mnt|media|opt|var|usr|etc|tmp)/[^/]+/)")
+A_NETWORK_ADDRESS = r"(?:[^/]*:\d+/|(?:.*[/@])?\d{1,3}(?:\.\d{1,3}){3}(?![\w.]))"
+PLAIN_NAME = re.compile(rf"(?=.{{1,200}}$)(?!{A_FILE_PATH})(?!{A_NETWORK_ADDRESS})@?\w[\w.:@+-]*(?:/\w[\w.:@+-]*)*", re.IGNORECASE)
 
 
 def plain_kind(value) -> str:
