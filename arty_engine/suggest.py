@@ -353,7 +353,7 @@ def room_on(engine, cpu_only: bool) -> Room:
         ram = reading.ram_free_mb
         return Room("in processor memory", None if ram is None else usable_ram_mb(ram))
     overhead = engine.config.load_overhead_mb
-    if engine.hardware.kind == INTEGRATED:
+    if engine.hardware.kind == INTEGRATED and not pool.backend.shares_memory_with_the_processor:
         ram = pool.ram()
         if ram is None:
             return Room("by the integrated graphics", None)

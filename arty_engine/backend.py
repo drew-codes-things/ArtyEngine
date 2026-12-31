@@ -2,14 +2,14 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import wsl
+from . import system, wsl
 from .config import AUTO_BACKEND, Config
 from .gpu import AMD_DRIVER, driver_name, nvidia_compute_capabilities
 
-CUDA, ROCM, VULKAN, CPU = "cuda", "rocm", "vulkan", "cpu"
+CUDA, ROCM, VULKAN, METAL, CPU = "cuda", "rocm", "vulkan", "metal", "cpu"
 HIDDEN_CUDA_DEVICES = {"CUDA_VISIBLE_DEVICES": ""}
 HIDDEN_ROCM_DEVICES = {"ROCR_VISIBLE_DEVICES": ""}
-HIDDEN_DEVICES = {CUDA: HIDDEN_CUDA_DEVICES, ROCM: HIDDEN_ROCM_DEVICES, VULKAN: {},
+HIDDEN_DEVICES = {CUDA: HIDDEN_CUDA_DEVICES, ROCM: HIDDEN_ROCM_DEVICES, VULKAN: {}, METAL: {},
                   CPU: {**HIDDEN_CUDA_DEVICES, **HIDDEN_ROCM_DEVICES}}
 CARD_LIST_VARIABLES = {CUDA: "CUDA_VISIBLE_DEVICES", ROCM: "ROCR_VISIBLE_DEVICES"}
 VARIABLES_THAT_NUMBER_CARDS = {ROCM: ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
@@ -55,6 +55,10 @@ class Backend:
     @property
     def runs_everything_on_the_cpu(self) -> bool:
         return self.name == CPU
+
+    @property
+    def shares_memory_with_the_processor(self) -> bool:
+        return self.name == METAL
 
 
 def gfx_target(version: int) -> str:
@@ -122,9 +126,18 @@ def old_nvidia_reason(config: Config) -> str:
     return too_old_for_cuda(config.runtime_for(CUDA).runner_binary, nvidia_compute_capabilities())
 
 
+def mac_choice(own: system.System) -> tuple[str, str]:
+    if own.is_apple_silicon:
+        return METAL, "auto: a Mac with Apple Silicon, whose graphics run models with Metal"
+    return CPU, "auto: a Mac with an Intel processor, which runs models on the processor only"
+
+
 def choose_backend(config: Config, machine: Machine) -> tuple[str, str]:
     if config.gpu_backend != AUTO_BACKEND:
         return config.gpu_backend, "set in the config"
+    own = system.current()
+    if own.is_mac:
+        return mac_choice(own)
     if machine.has_nvidia():
         too_old = old_nvidia_reason(config)
         if too_old:

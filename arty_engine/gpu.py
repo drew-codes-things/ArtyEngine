@@ -32,6 +32,8 @@ MILLIDEGREES = 1000
 MICROWATTS = 1_000_000
 NVIDIA_BACKENDS = ("cuda",)
 AMD_BACKENDS = ("rocm", "vulkan")
+METAL_BACKENDS = ("metal",)
+METAL_SOURCE = "vm_stat and sysctl"
 LOADED_MODULES = Path("/sys/module")
 AMD_UNIQUE_ID = re.compile(r"[0-9a-f]{16}")
 WSL_SAME_CARD_SHARE = 0.1
@@ -337,7 +339,26 @@ def wsl_cards_memory() -> list[GpuMemory]:
     return [card.memory for card in listed if card.memory] if listed else amd_smi_cards(wsl.output_of)
 
 
+def metal_memory() -> GpuMemory | None:
+    found = mac.card_memory_mb()
+    if found is None:
+        return None
+    total_mb, free_mb = found
+    return GpuMemory(total_mb, total_mb - free_mb, METAL_SOURCE)
+
+
+def left_beside_the_card_mb(ram_free_mb: int | None, card_free_mb: int) -> int | None:
+    return None if ram_free_mb is None else max(0, ram_free_mb - mac.KEPT_FOR_THE_SYSTEM_MB - card_free_mb)
+
+
+def metal_cards_memory() -> list[GpuMemory]:
+    memory = metal_memory()
+    return [memory] if memory else []
+
+
 def listed_cards(backend: str = "cuda") -> list[Card]:
+    if backend in METAL_BACKENDS:
+        return [Card("", mac.chip_name(), metal_memory())]
     if backend in NVIDIA_BACKENDS:
         return nvidia_listed_cards()
     if reads_through_wsl(backend):
@@ -368,6 +389,8 @@ def amd_cards_memory(drm: Path | None = None) -> list[GpuMemory]:
 
 
 def card_memories(backend: str = "cuda") -> list[GpuMemory]:
+    if backend in METAL_BACKENDS:
+        return metal_cards_memory()
     if backend in NVIDIA_BACKENDS:
         return nvidia_cards()
     if reads_through_wsl(backend):
@@ -420,6 +443,8 @@ def sysfs_metrics(drm: Path | None = None) -> list[CardMetrics]:
 
 
 def card_metrics(backend: str = "cuda") -> list[CardMetrics]:
+    if backend in METAL_BACKENDS:
+        return [CardMetrics(mac.chip_name(), memory.total_mb, memory.used_mb, source=memory.source) for memory in metal_cards_memory()]
     if backend in NVIDIA_BACKENDS:
         return nvidia_metrics()
     if backend in AMD_BACKENDS:
@@ -624,6 +649,8 @@ def named_devices(cards: list[GpuMemory], names: list[str]) -> list[GpuMemory] |
 
 
 def card_memory(backend: str = "cuda") -> GpuMemory | None:
+    if backend in METAL_BACKENDS:
+        return metal_memory()
     if backend in NVIDIA_BACKENDS:
         return nvidia_card_memory()
     if reads_through_wsl(backend):

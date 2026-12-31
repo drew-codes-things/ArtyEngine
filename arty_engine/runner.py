@@ -710,6 +710,7 @@ class RunnerPool:
         self.memory = memory or partial(gpu.card_memory, self.backend.memory_backend)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.memory_backend))
         self.cards = cards or partial(gpu.listed_cards, self.backend.memory_backend)
+        self._keep_the_budget_within_shared_memory()
         self.card_links = partial(gpu.card_links, self.backend.memory_backend)
         self.card_metrics = card_metrics or partial(gpu.card_metrics, self.backend.memory_backend)
         self.ram = ram or gpu.host_memory_available_mb
@@ -753,6 +754,16 @@ class RunnerPool:
         self._remove_stale_key_files()
         self._reaper = threading.Thread(target=self._reap_forever, name="keep-alive-reaper", daemon=True)
         self._watcher = threading.Thread(target=self._watch_workers_forever, name="rpc-worker-watch", daemon=True)
+
+    def _keep_the_budget_within_shared_memory(self) -> None:
+        card = self.memory() if self.backend.shares_memory_with_the_processor else None
+        if card and card.total_mb < self.config.vram_budget_mb:
+            log.info("vram_budget_mb is %d, but the system lets its graphics use %d MiB, so the engine keeps to that",
+                     self.config.vram_budget_mb, card.total_mb)
+            self.config = replace(self.config, vram_budget_mb=card.total_mb)
+
+    def _off_device_bytes(self, model: Model) -> int:
+        return 0 if self.backend.shares_memory_with_the_processor else model.gguf.per_layer_embedding_bytes
 
     def start_reaper(self) -> None:
         self._reaper.start()
@@ -992,7 +1003,7 @@ class RunnerPool:
         return None, f"{chosen.note}, so default_ctx {self.config.default_ctx} is used"
 
     def _weights_mb(self, model: Model, speculative: SpeculativeSettings) -> tuple[int, int]:
-        off_device = model.gguf.per_layer_embedding_bytes
+        off_device = self._off_device_bytes(model)
         size = model.model_path.stat().st_size - off_device
         if model.projector_path:
             size += model.projector_path.stat().st_size
@@ -1024,6 +1035,9 @@ class RunnerPool:
             returned = sum(measured.get(runner.process.pid) or runner.estimate_mb for runner in leaving)
         free = [card.free_mb for card in cards]
         free[0] += returned
+        if self.backend.shares_memory_with_the_processor:
+            ram = gpu.left_beside_the_card_mb(ram, cards[0].free_mb)
+            free[0] = min(free[0], cards[0].total_mb)
         others = sum(runner.estimate_mb for runner in staying)
         return MemoryReading(gpu_free_mb=tuple(sorted(free, reverse=True)), ram_free_mb=ram,
                              gpu_cap_mb=max(0, self.config.vram_budget_mb - others))
@@ -1201,7 +1215,7 @@ class RunnerPool:
         return min(needed_mb, needed_mb - movable_mb + self.config.fit_target_mb)
 
     def full_estimate_mb(self, plan: LaunchPlan) -> int:
-        files = plan.model.model_path.stat().st_size - plan.model.gguf.per_layer_embedding_bytes
+        files = plan.model.model_path.stat().st_size - self._off_device_bytes(plan.model)
         if plan.model.projector_path:
             files += plan.model.projector_path.stat().st_size
         if plan.draft_path:

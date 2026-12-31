@@ -4,6 +4,7 @@ import re
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 
+from . import system
 from .aliases import alias_targets
 from .callers import named_networks
 from .guestdoor import check_guests
@@ -15,8 +16,11 @@ from .store import parse_name
 
 CONFIG_ENV = "ARTY_ENGINE_CONFIG"
 AUTO_BACKEND = "auto"
-RUNTIME_BACKENDS = ("cuda", "rocm", "vulkan", "cpu")
-GPU_BACKENDS = (AUTO_BACKEND, *RUNTIME_BACKENDS)
+METAL_BACKEND, CPU_BACKEND = "metal", "cpu"
+CARD_BACKENDS = ("cuda", "rocm", "vulkan")
+RUNTIME_BACKENDS = (*CARD_BACKENDS, METAL_BACKEND, CPU_BACKEND)
+NEEDS_APPLE_SILICON = "metal runs only on a Mac with Apple Silicon"
+NOT_ON_A_MAC = "on a Mac models run on Apple Silicon with metal, or on the processor"
 RUNTIME_SETTINGS = ("runner_binary", "library_path")
 DEFAULT_RUNTIME_NAME = "default"
 RELEASE_FOLDER_DEPTH = 2
@@ -306,9 +310,18 @@ def check_main_model(name) -> None:
         raise ValueError("main_model must be the name of an installed model, or empty for none")
 
 
+def gpu_backends_on(own: system.System) -> tuple:
+    if own.is_mac:
+        return (AUTO_BACKEND, *([METAL_BACKEND] if own.is_apple_silicon else []), CPU_BACKEND)
+    return (AUTO_BACKEND, *CARD_BACKENDS, CPU_BACKEND)
+
+
 def check_gpu_settings(backend, runtimes) -> None:
-    if backend not in GPU_BACKENDS:
-        raise ValueError(f"gpu_backend must be one of {', '.join(GPU_BACKENDS)}, not {backend!r}")
+    usable = gpu_backends_on(system.current())
+    if backend not in usable:
+        reason = {METAL_BACKEND: f"; {NEEDS_APPLE_SILICON}", **dict.fromkeys(CARD_BACKENDS, f"; {NOT_ON_A_MAC}")}
+        why = reason.get(backend, "") if isinstance(backend, str) else ""
+        raise ValueError(f"gpu_backend must be one of {', '.join(usable)}, not {backend!r}{why}")
     if not isinstance(runtimes, dict):
         raise ValueError("runtimes must be an object of backend name to runtime settings")
     for name, settings in runtimes.items():

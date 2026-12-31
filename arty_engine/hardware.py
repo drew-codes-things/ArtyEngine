@@ -2,12 +2,12 @@ import struct
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import gpu, wsl
-from .backend import CPU, CUDA, DRM_SYSFS, ROCM, VULKAN, Machine, too_old_for_cuda
+from . import gpu, mac, system, wsl
+from .backend import CPU, CUDA, DRM_SYSFS, METAL, ROCM, VULKAN, Machine, too_old_for_cuda
 from .config import AUTO_BACKEND
 
 INTEGRATED, DISCRETE, UNKNOWN_KIND, NO_DEVICE = "integrated", "discrete", "unknown", "none"
-NVIDIA, AMD, INTEL = "NVIDIA", "AMD", "Intel"
+NVIDIA, AMD, INTEL, APPLE = "NVIDIA", "AMD", "Intel", "Apple"
 NVIDIA_DRIVER = "nvidia"
 VENDOR_OF_DRIVER = {gpu.AMD_DRIVER: AMD, "radeon": AMD, "i915": INTEL, "xe": INTEL, "nouveau": NVIDIA}
 ROOT_BUS = "00"
@@ -81,7 +81,14 @@ def wsl_devices(machine: Machine, memory_backend: str) -> list[Device]:
     return [Device(wsl.LABEL, AMD, UNKNOWN_KIND, True)] if is_chosen_by_hand else []
 
 
+def mac_devices(own: system.System) -> list[Device]:
+    return [Device(mac.chip_name(), APPLE, INTEGRATED)] if own.is_apple_silicon else []
+
+
 def fitted_devices(machine: Machine, memory_backend: str) -> list[Device]:
+    own = system.current()
+    if own.is_mac:
+        return mac_devices(own)
     if not machine.has_nvidia() and memory_backend != CUDA:
         return wsl_devices(machine, memory_backend) + render_devices(machine)
     names = gpu.nvidia_names() or ["NVIDIA graphics"]
@@ -94,7 +101,7 @@ def device_in_use(devices: list[Device], backend) -> Device | None:
     if backend.memory_backend == CUDA:
         candidates = [device for device in devices if device.vendor == NVIDIA]
     else:
-        candidates = [device for device in devices if device.vendor == AMD] or (devices if backend.name == VULKAN else [])
+        candidates = [device for device in devices if device.vendor == AMD] or (devices if backend.name in (VULKAN, METAL) else [])
     return min(candidates, key=lambda device: device.kind == INTEGRATED, default=None)
 
 

@@ -4,11 +4,16 @@ from . import system
 
 SYSCTL = ("/usr/sbin/sysctl", "-n")
 MEMORY_BYTES = (*SYSCTL, "hw.memsize")
+CARD_LIMIT_MB = (*SYSCTL, "iogpu.wired_limit_mb")
+CHIP_NAME = (*SYSCTL, "machdep.cpu.brand_string")
 MEMORY_PAGES = ("/usr/bin/vm_stat",)
 PAGE_SIZE = re.compile(r"\(page size of (\d+) bytes\)")
 PAGE_COUNT = re.compile(r'^"?([^":]+)"?:\s+(\d+)\.?\s*$', re.MULTILINE)
 PAGES_THAT_CAN_BE_USED = ("Pages free", "Pages purgeable", "File-backed pages")
 MIB = 1024 * 1024
+LEAST_SHARE_FOR_THE_CARD = 2 / 3
+KEPT_FOR_THE_SYSTEM_MB = 2048
+UNNAMED_CHIP = "Apple graphics"
 
 
 def whole_number(command: tuple) -> int | None:
@@ -28,3 +33,19 @@ def memory_available_mb() -> int | None:
         return None
     available = sum(int(pages[kind]) for kind in PAGES_THAT_CAN_BE_USED) * int(size.group(1)) // MIB
     return available if available <= total else None
+
+
+def card_limit_mb(total_mb: int) -> int:
+    return min(whole_number(CARD_LIMIT_MB) or int(total_mb * LEAST_SHARE_FOR_THE_CARD), total_mb)
+
+
+def card_memory_mb() -> tuple[int, int] | None:
+    total, available = memory_total_mb(), memory_available_mb()
+    if total is None or available is None:
+        return None
+    limit = card_limit_mb(total)
+    return limit, max(0, min(limit, available - KEPT_FOR_THE_SYSTEM_MB))
+
+
+def chip_name() -> str:
+    return (system.current().ask(CHIP_NAME) or "").strip() or UNNAMED_CHIP
