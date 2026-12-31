@@ -203,7 +203,7 @@ def test_a_remote_server_that_does_not_answer_in_time_is_a_504(tmp_path, upstrea
     assert time.monotonic() - started < 2.5
 
 
-def test_an_unreachable_remote_server_is_left_out_of_the_list_and_a_chat_says_why(tmp_path, upstream):
+def test_an_unreachable_remote_server_is_left_out_of_the_list_and_a_chat_says_why(tmp_path, upstream, caplog):
     address = upstream.url
     upstream.close()
     running = make_engine(tmp_path, {"remote": {"url": address, "key_file": key_file(tmp_path)}})

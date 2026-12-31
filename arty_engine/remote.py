@@ -42,7 +42,6 @@ STANDARD_SAMPLING = ("temperature", "top_p", "presence_penalty", "frequency_pena
 OPENAI_CHAT_FIELDS = ("messages", "stream", "stream_options", "tools", "tool_choice", "response_format", *STANDARD_SAMPLING)
 LOCAL_RUNNER_ONLY = ("chat_template_kwargs", "reasoning_effort")
 OTHERS_CAN_READ = 0o077
-KEY_HIDDEN = "[key hidden]"
 LOG_SAYS_MORE = "the engine's log says more"
 GATEWAY_FAILED = 502
 GATEWAY_TIMEOUT = 504
@@ -321,9 +320,6 @@ class Remote:
             raise RemoteError(SETUP_FAILED, f"{self.label}: its key file {self.key_file} is empty")
         return key
 
-    def hidden(self, text: str, key: str) -> str:
-        return text.replace(key, KEY_HIDDEN) if key else text
-
     def open(self, path: str, body: dict | None, timeout: float):
         key = self.key()
         headers = {"Accept": "application/json"}
@@ -335,11 +331,12 @@ class Remote:
             data = json.dumps(body).encode()
         request = urllib.request.Request(f"{self.url}{path}", data=data, headers=headers,
                                          method="POST" if data is not None else "GET")
+        is_known_offline = body is None and self.list_failure is not None
+        level = logging.DEBUG if is_known_offline else logging.WARNING
         try:
             return self.opener(request, timeout=timeout)
         except urllib.error.HTTPError as error:
-            is_known_offline = body is None and self.list_failure is not None
-            failure = refusal_in(error, keys_in(headers), logging.DEBUG if is_known_offline else logging.WARNING)
+            failure = refusal_in(error, keys_in(headers), level)
             raise self.refusal(error.code, failure, error.headers) from None
         except (TimeoutError, socket.timeout):
             raise RemoteError(GATEWAY_TIMEOUT, f"{self.label} did not answer within {timeout:g} s") from None
@@ -347,7 +344,8 @@ class Remote:
             reason = getattr(error, "reason", error)
             if isinstance(reason, (TimeoutError, socket.timeout)):
                 raise RemoteError(GATEWAY_TIMEOUT, f"{self.label} did not answer within {timeout:g} s") from None
-            raise RemoteError(GATEWAY_FAILED, self.hidden(f"{self.label} isn't reachable at {self.url}: {reason}", key)) from None
+            log.log(level, "%s isn't reachable at %s", self.label, failure_to_log(f"{self.url}: {reason}", keys_in(headers)))
+            raise RemoteError(GATEWAY_FAILED, f"{self.label} isn't reachable; {LOG_SAYS_MORE}") from None
 
     def refusal(self, status: int, failure: Failure, headers) -> RemoteError:
         if failure.is_too_long:
