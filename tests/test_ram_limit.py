@@ -18,6 +18,7 @@ LIMIT_MB, ENGINE_MB, SMALL_RUNTIME_MB = 6500, 100, 3230
 CACHE_MB = 1024
 BIG_FILE_MB, ROOMY_CARD_MB = 16000, 100000
 CHAT_MB, EMBEDDER_MB, ONE_MODEL_AND_A_SMALL_ONE_MB = 3100, 500, 5120
+LAYERS = 40
 ONE_BIG_MODEL_MB = 18500
 BESIDE_TWO_SMALL_ONES = {"limit_mb": ONE_BIG_MODEL_MB, "big": (LARGE,), "taken_mb": {LARGE: 16500, SMALL: 1200, EMBEDDER: 1200}}
 
@@ -294,15 +295,25 @@ def gets_two_slots(machine) -> None:
     machine.pool._with_guess_and_slots = lambda plan: replace(plan, fitted_slots=2)
 
 
-@pytest.mark.parametrize("change", [reads_directly, is_locked, has_another_file, keeps_layers_in_ram, has_another_cache, gets_two_slots])
-def test_a_measured_load_counts_only_for_a_load_like_it(machine_with, change):
+def part_in_ram(whole_mb: int, layers: int) -> int:
+    return -(-whole_mb * layers // LAYERS)
+
+
+def layers_off_the_card_mb(machine, on_card: int) -> int:
+    launched = machine.pool._as_it_would_launch(machine.pool.plan(machine.store.get(LARGE), None))
+    return part_in_ram(machine.pool.full_estimate_mb(launched), LAYERS + 1 - on_card)
+
+
+@pytest.mark.parametrize("change, on_card", [(reads_directly, None), (is_locked, None), (has_another_file, None), (keeps_layers_in_ram, 7),
+                                             (has_another_cache, None), (gets_two_slots, None)])
+def test_a_measured_load_counts_only_for_a_load_like_it(machine_with, change, on_card):
     machine = machine_with(taken_mb={LARGE: 1300}, parallel="auto")
     unmeasured_mb = needed_mb(machine, LARGE)
     machine.load_once(LARGE)
     machine.pool.unload(LARGE)
     assert needed_mb(machine, LARGE) == 1300 + CACHE_MB
     change(machine)
-    assert needed_mb(machine, LARGE) == unmeasured_mb
+    assert needed_mb(machine, LARGE) == unmeasured_mb + (layers_off_the_card_mb(machine, on_card) if on_card else 0)
     machine.load_once(LARGE)
     assert needed_mb(machine, LARGE) == 1300 + CACHE_MB
 
@@ -312,7 +323,8 @@ def test_a_measured_load_does_not_count_for_a_request_with_other_options(machine
     machine = machine_with(taken_mb={LARGE: 1300})
     unmeasured_mb = needed_mb(machine, LARGE)
     machine.load_once(LARGE)
-    assert machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(LARGE), None, load_options=asked)) == unmeasured_mb
+    in_ram_mb = layers_off_the_card_mb(machine, asked["gpu_layers"]) if "gpu_layers" in asked else 0
+    assert machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(LARGE), None, load_options=asked)) == unmeasured_mb + in_ram_mb
 
 
 def test_a_load_measured_on_one_card_does_not_count_for_another(machine_with):
@@ -386,6 +398,14 @@ def test_a_model_kept_off_the_card_by_hand_still_needs_its_memory_after_a_tuning
     assert machine.loaded == [LARGE] and machine.pool.runners[LARGE].plan.tuned.settings == {"threads": 2}
 
 
+@pytest.mark.parametrize("mode", [{}, {"load_mode": MAPPED}, {"load_mode": DIRECT}, {"load_mode": LOCKED}])
+def test_layers_kept_off_the_card_count_at_the_first_load_in_every_load_mode(machine_with, mode):
+    machine = machine_with(**BESIDE_TWO_SMALL_ONES, model_settings={LARGE: {"gpu_layers": 0, **mode}})
+    for name in (SMALL, EMBEDDER, LARGE):
+        machine.load_once(name)
+    assert machine.loaded == [LARGE]
+
+
 def has_tuned_threads(machine) -> dict:
     save_tuning(machine, {"threads": 2})
     return {}
@@ -397,3 +417,61 @@ def test_a_measured_load_counts_whatever_the_threads_are(machine_with, change):
     machine.load_once(LARGE)
     asked = change(machine)
     assert machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(LARGE), None, load_options=asked)) == 1300 + CACHE_MB
+
+
+@pytest.mark.parametrize("on_card, in_ram", [(0, LAYERS), (1, LAYERS), (10, 31), (LAYERS, 1), (LAYERS + 1, 0), (99, 0), ("all", 0),
+                                             ("auto", 0)])
+def test_the_layers_the_card_does_not_get_count(machine_with, on_card, in_ram):
+    machine = machine_with(model_settings={LARGE: {"gpu_layers": on_card}})
+    whole_mb = machine.pool.full_estimate_mb(machine.pool.plan(machine.store.get(LARGE), 1024))
+    assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + part_in_ram(whole_mb, in_ram)
+
+
+@pytest.mark.parametrize("settings, extra_args, asked", [({}, ["-ngl", "10"], {}), ({"gpu_layers": "all"}, ["--gpu-layers=10"], {}),
+                                                         ({"gpu_layers": "all"}, [], {"gpu_layers": 10})])
+def test_layers_kept_off_the_card_another_way_count_too(machine_with, settings, extra_args, asked):
+    machine = machine_with(model_settings={LARGE: settings}, extra_args={LARGE: extra_args})
+    whole_mb = machine.pool.full_estimate_mb(machine.pool.plan(machine.store.get(LARGE), 1024))
+    assert needed_beside_the_runtime(machine, LARGE, load_options=asked) == CACHE_MB + part_in_ram(whole_mb, 31)
+
+
+@pytest.mark.parametrize("settings, extra_args", [({"tensor_overrides": ["blk\\.1\\..*=CPU"]}, []), ({}, ["-ot", "blk=CPU"]),
+                                                  ({}, ["--n-cpu-moe=4"])])
+def test_a_model_with_an_unknown_part_off_the_card_counts_as_a_whole(machine_with, settings, extra_args):
+    machine = machine_with(model_settings={LARGE: settings}, extra_args={LARGE: extra_args})
+    whole_mb = machine.pool.full_estimate_mb(machine.pool.plan(machine.store.get(LARGE), 1024))
+    assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + whole_mb
+
+
+def test_layers_of_a_model_that_does_not_say_how_many_it_has_count_as_a_whole(machine_with):
+    machine = machine_with(model_settings={LOOKER: {"gpu_layers": 10}})
+    whole_mb = machine.pool.full_estimate_mb(machine.pool.plan(machine.store.get(LOOKER), 1024))
+    assert needed_beside_the_runtime(machine, LOOKER) == CACHE_MB + whole_mb
+
+
+def test_a_cache_kept_off_the_card_counts(machine_with):
+    machine = machine_with(model_settings={LARGE: {"gpu_layers": "all", "kv_offload": False}})
+    plan = machine.pool.plan(machine.store.get(LARGE), 1024)
+    assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + machine.pool._cache_mb(plan, plan.model)
+
+
+def test_experts_and_layers_kept_off_the_card_add_up_to_the_whole_model_at_most(machine_with):
+    machine = machine_with(model_settings={LARGE: {"gpu_layers": 10, "cpu_moe": True}})
+    model = machine.store.get(LARGE)
+    whole_mb = machine.pool.full_estimate_mb(machine.pool.plan(model, 1024))
+    machine.store.get = lambda name: model
+    model.gguf.expert_bytes = 100 * MIB
+    assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + part_in_ram(whole_mb, 31) + 100
+    model.gguf.expert_bytes = BIG_FILE_MB * MIB
+    assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + whole_mb
+
+
+@pytest.mark.parametrize("settings", [{}, {"gpu_layers": "all"}, {"gpu_layers": 99}, {"gpu_layers": "auto"}, {"load_mode": DIRECT},
+                                      {"gpu_layers": "all", "load_mode": LOCKED}])
+@pytest.mark.parametrize("order", [(LARGE, EMBEDDER), (EMBEDDER, LARGE)])
+def test_a_small_embedding_model_stays_beside_the_main_one_on_the_card(machine_with, settings, order):
+    machine = machine_with(limit_mb=ONE_MODEL_AND_A_SMALL_ONE_MB, big=(LARGE,), taken_mb={LARGE: 2500, EMBEDDER: EMBEDDER_MB},
+                           main_model=LARGE, model_settings={LARGE: settings} if settings else {})
+    for name in order * 2:
+        machine.load_once(name)
+    assert machine.loaded == list(order) and machine.pool.evictions == 0

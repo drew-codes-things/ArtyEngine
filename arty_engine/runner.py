@@ -43,7 +43,8 @@ from .model_settings import (ANY_CARD, AUTO_PARALLEL, BY_LAYER, EXPERT_CACHE_MB,
                              RUNTIME_CHOICE, SPLIT_MODE, CardShare, card_shares, expert_cache_refusal, extra_args_refusal,
                              layout_arguments, layout_for, run_arguments, run_settings, sizing_slots, split_layout, split_refusal,
                              whole_split_refusal)
-from .processor import RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, read_processor, threads_for_load
+from .processor import (RUNTIME_DEFAULT, Processor, ThreadChoice, loaded_cpu_library, names_a_flag, read_processor,
+                        threads_for_load)
 from .processgroup import ProcessGroup
 from .promptdisk import ANY_CALLER, PromptKeeper, PromptWork
 from .runtime import SERVER, binary_in, locate_binary, runs_a_pinned_release
@@ -178,6 +179,8 @@ LAYERS_FLAGS = ("-ngl", "--gpu-layers", "--n-gpu-layers")
 FIT_FLAGS = ("-fit", "--fit")
 AUTO_LAYERS = ("auto", "-1")
 FIT_OFF = ("off", "disabled", "false", "0")
+OFF_THE_CARD_FLAGS = ("-ot", "--override-tensor", "-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe")
+CACHE_OFF_THE_CARD_FLAGS = ("-nkvo", "--no-kv-offload")
 THREAD_SETTINGS = ("threads", "prompt_threads")
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
 MOST_AUTO_SLOTS = 4
@@ -538,13 +541,16 @@ def with_passed_on_layout(plan: LaunchPlan) -> LaunchPlan:
     return replace(plan, settings={**plan.settings, **asked}, load_options={**plan.load_options, **asked})
 
 
+def keeps_tensors_on_the_cpu(layout: dict) -> bool:
+    return any(item.endswith(ON_THE_CPU) for item in layout.get("tensor_overrides", []))
+
+
 def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
     layout = layout_of(plan)
     layers, listed = layout.get("gpu_layers"), whole_number(plan.model.gguf.arch_value("block_count"))
     keeps_layers = isinstance(layers, int) and (layers == 0 or layers < (listed or 0))
     keeps_experts = bool(plan.model.gguf.expert_bytes) and bool(layout.get("cpu_moe") or layout.get("cpu_moe_layers"))
-    keeps_tensors = any(item.endswith(ON_THE_CPU) for item in layout.get("tensor_overrides", []))
-    return keeps_layers or keeps_experts or keeps_tensors or plan.run.get("kv_offload") is False
+    return keeps_layers or keeps_experts or keeps_tensors_on_the_cpu(layout) or plan.run.get("kv_offload") is False
 
 
 def experts_in_ram_mb(plan: LaunchPlan, expert_mb: int) -> int | None:
@@ -554,6 +560,24 @@ def experts_in_ram_mb(plan: LaunchPlan, expert_mb: int) -> int | None:
     if "cpu_moe_layers" in layout:
         return tuning.expert_layers(plan.model.gguf, expert_mb).in_ram_mb(layout["cpu_moe_layers"])
     return 0 if layout.get("gpu_layers") == tuning.ALL_LAYERS and "tensor_overrides" not in layout else None
+
+
+def layers_in_ram_mb(plan: LaunchPlan, whole_mb: int) -> int:
+    layout = layout_of(with_passed_on_layout(plan))
+    if keeps_tensors_on_the_cpu(layout) or names_a_flag(passed_on_arguments(plan), OFF_THE_CARD_FLAGS):
+        return whole_mb
+    on_card, listed = layout.get("gpu_layers"), whole_number(plan.model.gguf.arch_value("block_count"))
+    if not isinstance(on_card, int):
+        return 0
+    if listed <= 0:
+        return whole_mb
+    with_the_output_layer = listed + 1
+    in_ram = min(max(with_the_output_layer - on_card, 0), listed)
+    return math.ceil(whole_mb * in_ram / listed)
+
+
+def keeps_cache_in_ram(plan: LaunchPlan) -> bool:
+    return plan.run.get("kv_offload") is False or names_a_flag(passed_on_arguments(plan), CACHE_OFF_THE_CARD_FLAGS)
 
 
 def keeps_part_in_ram(plan: LaunchPlan) -> bool:
@@ -2704,7 +2728,13 @@ class RunnerPool:
             return self.full_estimate_mb(plan)
         cards = chosen_cards.chosen_memories(plan.card_shares, self.cards()) if plan.card_shares else self.memories()
         spilled_mb = max(0, self.estimate_mb(plan) - sum(card.free_mb for card in cards)) if cards else 0
-        return max(spilled_mb, experts_in_ram_mb(plan, int(plan.model.gguf.expert_bytes / gpu.MIB)) or 0)
+        return max(spilled_mb, self._kept_off_the_card_mb(plan))
+
+    def _kept_off_the_card_mb(self, plan: LaunchPlan) -> int:
+        whole_mb = self.full_estimate_mb(plan)
+        experts_mb = experts_in_ram_mb(plan, int(plan.model.gguf.expert_bytes / gpu.MIB)) or 0
+        cache_mb = self._cache_mb(plan, plan.model) if keeps_cache_in_ram(plan) else 0
+        return min(whole_mb, layers_in_ram_mb(plan, whole_mb) + experts_mb + cache_mb)
 
     def ram_needed_mb(self, plan: LaunchPlan) -> int:
         launched = self._as_it_would_launch(plan)
@@ -2712,7 +2742,7 @@ class RunnerPool:
         if measured:
             return measured.needed_mb + max(0, self._part_in_ram_mb(launched) - measured.off_the_card_mb)
         runtime_mb = RUNTIME_RAM_MB if self.extras.is_extra(plan.runtime_name) else runtime_ram_mb(plan)
-        return runtime_mb + prompt_cache_mb(self.config, plan) + self._part_in_ram_mb(plan)
+        return runtime_mb + prompt_cache_mb(self.config, plan) + self._part_in_ram_mb(launched)
 
     def _as_it_would_launch(self, plan: LaunchPlan) -> LaunchPlan:
         plan = self._by_layers_if_refused(self._with_guess_and_slots(plan))
