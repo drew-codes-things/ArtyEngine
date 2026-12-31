@@ -184,6 +184,7 @@ NOT_ABOUT_THE_LENGTH = [
 @pytest.mark.parametrize("words, is_too_long", [
     ("Requested 9000 tokens but context length is 8192", True),
     ("Requested 9,000 tokens, but the context window is 8192", True),
+    ("You requested 9000 tokens, the context window is only 8192", True),
     ("Reached context length of 4096 tokens", True),
     ("reached the maximum context size", True),
     ("Requested tokens (9000) exceed context window of 8192", True),
@@ -192,6 +193,7 @@ NOT_ABOUT_THE_LENGTH = [
     ("Requested 9000 tokens. The context length is 8192", False),
     ("reached the server; its context length is 4096", False),
     ("Requested 9000 tokens per minute", False),
+    ("Requested 9000 tokens. The context length is only 8192", False),
     ("failed to load model: requested 9000 tokens but context length is 8192", False),
     ("cannot allocate: reached context size of 4096", False),
 ])

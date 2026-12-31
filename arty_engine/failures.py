@@ -28,7 +28,7 @@ TOO_LONG_PHRASES = re.compile(r"exceeds the available context|longer than the co
 CONTEXT_NAMED = re.compile(r"context (?:size|length|window)", re.IGNORECASE)
 GOES_PAST = re.compile(r"\bexceed|\btoo (?:long|large|big|many)\b|\b(?:longer|larger|greater|more) than\b|(?:\bnot|n't) fit\b|\boverflow",
                        re.IGNORECASE)
-AT_ITS_CONTEXT = re.compile(r"\brequested \d[\d,]* tokens\b[^.;]{0,40}\bcontext (?:size|length|window) is \d"
+AT_ITS_CONTEXT = re.compile(r"\brequested \d[\d,]* tokens\b[^.;]{0,40}\bcontext (?:size|length|window) is (?:only )?\d"
                             r"|\breached (?:the |its )?(?:maximum )?context (?:size|length|window)", re.IGNORECASE)
 COULD_NOT_LOAD = re.compile(r"\b(?:fail(?:ed|ure)? to|cannot|can't|could not|couldn't|unable to) (?:load|allocate|create|reserve|init\w*)\b"
                             r"|\berror loading\b|\bout of memory\b", re.IGNORECASE)
