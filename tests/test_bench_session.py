@@ -61,6 +61,16 @@ shutil.disk_usage = disk_usage
 """
 
 
+DISK_THAT_CANNOT_BE_READ = """import shutil
+measured = shutil.disk_usage
+def disk_usage(path):
+    if str(path) == {place!r}:
+        raise OSError(5, "Input/output error", str(path))
+    return measured(path)
+shutil.disk_usage = disk_usage
+"""
+
+
 SETTLES_AT_ONCE = """import time
 wait = time.sleep
 time.sleep = lambda seconds: wait(0.1 if seconds == 2 else seconds)
@@ -641,6 +651,19 @@ def test_no_step_starts_on_a_disk_that_is_too_full(bench, name, keeps, limit):
     bench.disk(keeps - 1, full)
     code, said = bench.run("--steps", "sizes")
     assert code == 3 and f"the disk of {full} has {keeps - 1} MiB free and {keeps} MiB stay free ({limit})" in said, said
+    assert bench.launches() == [] and bench.is_as_it_was()
+
+
+@pytest.mark.parametrize("name", ["folder", "store", "system"])
+def test_no_step_starts_on_a_disk_that_cannot_be_read(bench, name):
+    unreadable = place_of(bench, name)
+    bench.folder.mkdir()
+    bench.at_start_of_python(DISK_THAT_CANNOT_BE_READ.format(place=str(unreadable)))
+    told = f"the disk of {unreadable} cannot be read ([Errno 5] Input/output error: '{unreadable}')"
+    code, said = bench.run("--dry-run", "--steps", "sizes")
+    assert code == 0 and f"the session would not start a step now: {told}" in said, said
+    code, said = bench.run("--steps", "sizes")
+    assert code == 3 and f"stopped: {told} (before sizes:{SMALL})" in said and "Traceback" not in said, said
     assert bench.launches() == [] and bench.is_as_it_was()
 
 
