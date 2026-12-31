@@ -6,7 +6,7 @@ import urllib.request
 import pytest
 
 from arty_engine.compat import errors_scrubbed, event_line_scrubbed
-from arty_engine.failures import MODEL_FAILED, NOT_READABLE
+from arty_engine.failures import MODEL_FAILED, NOT_READABLE, tells_too_long
 from arty_engine.scrub import CUT, HIDDEN, LONGEST_LINE_BYTES, failure_to_log, json_text_without_chat, without_quotes
 from arty_engine.translate import CONTEXT_OVERFLOW, is_context_overflow
 from engine_harness import RunningEngine
@@ -179,6 +179,24 @@ NOT_ABOUT_THE_LENGTH = [
     "failed to load model with context size 8192",
     "context window set to 8192",
 ]
+
+
+@pytest.mark.parametrize("words, is_too_long", [
+    ("Requested 9000 tokens but context length is 8192", True),
+    ("Requested 9,000 tokens, but the context window is 8192", True),
+    ("Reached context length of 4096 tokens", True),
+    ("reached the maximum context size", True),
+    ("Requested tokens (9000) exceed context window of 8192", True),
+    ("maximum context length is 8192 tokens, however you requested 9000 tokens", True),
+    ("requested model has a context length of 8192", False),
+    ("Requested 9000 tokens. The context length is 8192", False),
+    ("reached the server; its context length is 4096", False),
+    ("Requested 9000 tokens per minute", False),
+    ("failed to load model: requested 9000 tokens but context length is 8192", False),
+    ("cannot allocate: reached context size of 4096", False),
+])
+def test_the_wordings_of_other_servers_and_their_near_misses_are_told_apart(words, is_too_long):
+    assert tells_too_long(words) is is_too_long
 
 
 @pytest.mark.parametrize("status", [200, 400, 500])

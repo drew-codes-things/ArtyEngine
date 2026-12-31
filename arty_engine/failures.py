@@ -28,6 +28,8 @@ TOO_LONG_PHRASES = re.compile(r"exceeds the available context|longer than the co
 CONTEXT_NAMED = re.compile(r"context (?:size|length|window)", re.IGNORECASE)
 GOES_PAST = re.compile(r"\bexceed|\btoo (?:long|large|big|many)\b|\b(?:longer|larger|greater|more) than\b|(?:\bnot|n't) fit\b|\boverflow",
                        re.IGNORECASE)
+AT_ITS_CONTEXT = re.compile(r"\brequested \d[\d,]* tokens\b[^.;]{0,40}\bcontext (?:size|length|window) is \d"
+                            r"|\breached (?:the |its )?(?:maximum )?context (?:size|length|window)", re.IGNORECASE)
 COULD_NOT_LOAD = re.compile(r"\b(?:fail(?:ed|ure)? to|cannot|can't|could not|couldn't|unable to) (?:load|allocate|create|reserve|init\w*)\b"
                             r"|\berror loading\b|\bout of memory\b", re.IGNORECASE)
 NEVER_ABOUT_THE_LENGTH = frozenset(("401", "403", "429", "503"))
@@ -97,7 +99,7 @@ def tells_too_long(said: str) -> bool:
         return True
     if COULD_NOT_LOAD.search(said):
         return False
-    return bool(TOO_LONG_PHRASES.search(said) or CONTEXT_NAMED.search(said) and GOES_PAST.search(said))
+    return bool(TOO_LONG_PHRASES.search(said) or AT_ITS_CONTEXT.search(said) or CONTEXT_NAMED.search(said) and GOES_PAST.search(said))
 
 
 def unless_too_long(told: int | str) -> int | str:
