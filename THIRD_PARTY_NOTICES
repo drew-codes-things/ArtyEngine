@@ -5,7 +5,8 @@ The model runtime
 ArtyEngine starts a prebuilt model runtime: a server binary (arty-runtime-server), an RPC worker binary
 (arty-runtime-worker) and the shared libraries they load. They are not part of this repository. They are
 official release builds (build 12110), repackaged under these names and published as assets of
-ArtyEngine's own "runtime-b12110" GitHub release; `arty-engine runtime install` downloads them. Each
+ArtyEngine's own "runtime-b12110" GitHub release; `arty-engine runtime install` downloads them. The macOS
+builds are compiled from the source of the same build 12110, with tools/build-runtime-macos.sh. Each
 runtime zip carries this file and the runtime's own LICENSE file. The runtime is distributed under the
 MIT License:
 

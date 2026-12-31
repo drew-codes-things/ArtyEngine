@@ -2,6 +2,7 @@ import argparse
 import hashlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -14,7 +15,8 @@ from pathlib import Path, PurePosixPath
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arty_engine import VERSION
-from arty_engine.runtime import SERVER_BINARY, WINDOWS_SUFFIX, WORKER_BINARY, ReleaseInfo, RuntimeInstallError, asset_name
+from arty_engine.runtime import (MAC_METAL, MAC_PLATFORMS, MAC_PROCESSOR, SERVER_BINARY, WINDOWS_SUFFIX, WORKER_BINARY, ReleaseInfo,
+                                 RuntimeInstallError, asset_name, lacks_mac_runtime)
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 NOTICES = REPOSITORY / "THIRD_PARTY_NOTICES"
@@ -42,6 +44,14 @@ OPENMP_LICENCE_PATTERN = "LICENSE-*OpenMP*"
 NOTICES_MIT_TEXT = re.compile(r"^MIT License\n.*?^SOFTWARE\.\n", re.MULTILINE | re.DOTALL)
 ARCHIVE_ROOT_ENTRIES = (".", "./")
 EXTRA_LICENCE_PREFIX = "LICENSE-"
+MACH_O_HEADER = struct.Struct("<IiiIIIII")
+MACH_O_COMMAND = struct.Struct("<II")
+MACH_O_MAGIC = 0xFEEDFACF
+MACH_O_PROCESSORS = {MAC_METAL: 0x0100000C, MAC_PROCESSOR: 0x01000007}
+LIBRARY_COMMANDS = (0xC, 0x80000018, 0x8000001F)
+SIGNATURE_COMMAND = 0x1D
+LONGEST_MACH_O_COMMANDS = 1024 * 1024
+MAC_SYSTEM_FOLDERS = ("/usr/lib/", "/System/Library/")
 PE_TOOL_HINT = "install it with: pip install lief"
 
 
@@ -315,6 +325,47 @@ def windows_files(pe_tool, server: Path, worker: Path, staging: Path) -> list[tu
     return files
 
 
+def mach_o_commands(path: Path, platform: str) -> list[tuple[int, bytes]]:
+    with open(path, "rb") as handle:
+        header, rest = handle.read(MACH_O_HEADER.size), handle.read(LONGEST_MACH_O_COMMANDS)
+    fields = MACH_O_HEADER.unpack(header) if len(header) == MACH_O_HEADER.size else (0,) * 8
+    if fields[0] != MACH_O_MAGIC or fields[1] != MACH_O_PROCESSORS[platform]:
+        raise PackagingError(f"{path.name} is not a macOS (Mach-O) binary for {platform}")
+    commands, offset = [], 0
+    for _ in range(fields[4]):
+        if offset + MACH_O_COMMAND.size > len(rest):
+            raise PackagingError(f"{path.name} has a cut off list of load commands")
+        kind, size = MACH_O_COMMAND.unpack_from(rest, offset)
+        if size < MACH_O_COMMAND.size:
+            raise PackagingError(f"{path.name} has a load command of {size} bytes")
+        commands.append((kind, rest[offset:offset + size]))
+        offset += size
+    return commands
+
+
+def mach_o_library(command: bytes) -> str:
+    name_offset, = struct.unpack_from("<I", command, MACH_O_COMMAND.size)
+    return command[name_offset:].split(b"\0")[0].decode(errors="replace")
+
+
+def check_mac_binary(path: Path, platform: str) -> None:
+    commands = mach_o_commands(path, platform)
+    libraries = [mach_o_library(command) for kind, command in commands if kind in LIBRARY_COMMANDS]
+    foreign = [library for library in libraries if not library.startswith(MAC_SYSTEM_FOLDERS)]
+    if foreign:
+        raise PackagingError(f"{path.name} loads {', '.join(foreign)}, which other Macs do not have; build it with "
+                             "tools/build-runtime-macos.sh, which puts everything in the binary")
+    if platform == MAC_METAL and not any(kind == SIGNATURE_COMMAND for kind, _ in commands):
+        raise PackagingError(f"{path.name} is not signed, and Apple Silicon starts no unsigned program; codesign -s - {path.name} "
+                             "signs it for this use")
+
+
+def mac_files(server: Path, worker: Path, platform: str) -> list[tuple[Path, str, int]]:
+    for binary in (server, worker):
+        check_mac_binary(binary, platform)
+    return [(server, SERVER_BINARY, EXECUTABLE_MODE), (worker, WORKER_BINARY, EXECUTABLE_MODE)]
+
+
 def add_file(bundle: zipfile.ZipFile, source: Path, name: str, mode: int) -> None:
     entry = zipfile.ZipInfo(name, date_time=FIXED_TIME)
     entry.external_attr = (0o100000 | mode) << 16
@@ -388,7 +439,7 @@ def package(platform: str, source: Path, sha256: str, out: Path, server_name: st
         raise PackagingError(str(error)) from error
     extras = extra_licence_entries(extra_licences)
     check_unique_names(extras)
-    if platform not in info.platforms:
+    if platform not in info.platforms and not lacks_mac_runtime(platform, info):
         raise PackagingError(f"unknown platform {platform!r}; one of {', '.join(info.platforms)}")
     notices = chosen_notices(info, notices_file, extras)
     found = sha256_of(source)
@@ -408,6 +459,10 @@ def package(platform: str, source: Path, sha256: str, out: Path, server_name: st
             licence = license_file(unpacked) or licence_from_notices(staging)
             check_licence(licence, notices)
             files = windows_files(load_pe_tool(), server, worker, staging)
+        elif platform in MAC_PLATFORMS:
+            licence = required_license_file(unpacked)
+            check_licence(licence, notices)
+            files = mac_files(server, worker, platform)
         else:
             licence = required_license_file(unpacked)
             check_licence(licence, notices)

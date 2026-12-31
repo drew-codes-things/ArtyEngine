@@ -41,6 +41,9 @@ EXECUTABLE_BITS = stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
 CLOSED_FOLDER_MODE = 0o755
 PARTIAL_SUFFIX = ".partial"
 OTHER_RELEASES = "other_releases"
+MAC_METAL, MAC_PROCESSOR = "macos-metal-arm64", "macos-x64"
+MAC_PLATFORMS = (MAC_METAL, MAC_PROCESSOR)
+MAC_BUILDER = "tools/build-runtime-macos.sh"
 
 
 class RuntimeInstallError(RuntimeError):
@@ -77,6 +80,14 @@ def runs_a_pinned_release(binary: str) -> bool:
 
 def asset_name(platform: str) -> str:
     return f"arty-runtime-{platform}.zip"
+
+
+def lacks_mac_runtime(platform: str, info: ReleaseInfo) -> bool:
+    return info.default and platform in MAC_PLATFORMS and platform not in info.platforms
+
+
+def no_mac_runtime(platform: str) -> str:
+    return f"there is no runtime for this kind of Mac ({platform}) yet; build one with {MAC_BUILDER} (docs/macos.md)"
 
 
 def release_url(release: str, asset: str) -> str:
@@ -213,7 +224,11 @@ def swap_in(staging: Path, folder: Path) -> None:
 def install(platform: str, runtime_dir: Path, custom_url: str = "", sha256: str = "", replace: bool = False,
             info: ReleaseInfo | None = None, opener=open_url, allow_unpinned: bool = False) -> Path:
     info = info or ReleaseInfo.read()
-    if platform not in info.platforms:
+    is_own_mac_build = lacks_mac_runtime(platform, info) and custom_url and sha256
+    if lacks_mac_runtime(platform, info) and not is_own_mac_build:
+        raise RuntimeInstallError(f"{no_mac_runtime(platform)}, then install its zip with --url and --sha256, or set runner_binary "
+                                  "to a runtime you have")
+    if platform not in info.platforms and not is_own_mac_build:
         raise RuntimeInstallError(f"unknown platform {platform!r}; one of {', '.join(info.platforms)}")
     asset = asset_name(platform)
     url = custom_url or release_url(info.release, asset)

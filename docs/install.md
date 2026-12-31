@@ -1,6 +1,7 @@
 # Installing ArtyEngine
 
-The short version is in the [README](../README.md#install). This page is the whole walk-through.
+The short version is in the [README](../README.md#install). This page is the whole walk-through on Linux; for a Mac, see
+[macos.md](macos.md).
 
 The defaults expect everything under `/srv/ai/arty-engine`, with the models in `/srv/ai/arty-engine/models`, the
 layout Arty uses. Any other folders work; set them in the config.
@@ -32,7 +33,8 @@ checking it). A platform with no pin and no `--sha256` is refused; `--allow-unpi
 there, so a new release is one changed link; `--replace` moves the old folder aside before the new one goes in and
 puts it back if that fails. Platforms: `linux-x64` (CPU only), `linux-cuda-12.8-x64`,
 `linux-cuda-13.4-x64`, `linux-vulkan-x64`, `linux-rocm-10.0-x64`, `windows-x64`, `windows-cuda-12.4-x64`,
-`windows-cuda-13.4-x64`, `windows-vulkan-x64`. The CUDA builds need NVIDIA's CUDA runtime libraries; list their folder
+`windows-cuda-13.4-x64`, `windows-vulkan-x64`. There is none for macOS yet; [macos.md](macos.md#the-model-runtime) has the
+steps to build one. The CUDA builds need NVIDIA's CUDA runtime libraries; list their folder
 in `library_path`.
 
 To use a runtime zip from somewhere else, set `runtime_url` in `engine.json` (or pass `--url`) together with
@@ -46,8 +48,9 @@ builds it ships only the libraries the two binaries load (and the backend module
 `libggml-cpu-*.so`), gives the runtime's own libraries `libarty-runtime*` names and rewrites the links to them with
 `patchelf` (`apt install patchelf`, or `--patchelf <path>`). For Windows builds it ships only the DLLs the two `.exe`
 files import (and the backend modules), renames the runtime's own DLLs to `arty-runtime*.dll` and rewrites the import
-tables with [lief](https://lief.re) (`pip install lief`, needed only to package Windows builds). A
-Windows archive without a LICENSE file gets the MIT text from THIRD_PARTY_NOTICES, and the OpenMP runtime ships with
+tables with [lief](https://lief.re) (`pip install lief`, needed only to package Windows builds). For macOS
+builds, made with `tools/build-runtime-macos.sh`, it ships the two programs as they are, since they load only libraries of
+the system. A Windows archive without a LICENSE file gets the MIT text from THIRD_PARTY_NOTICES, and the OpenMP runtime ships with
 its own licence file.
 
 ### A second runtime beside the default one

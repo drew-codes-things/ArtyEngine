@@ -37,6 +37,7 @@ from Hugging Face and runs speculative decoding, behind one HTTP API.**
 | [docs/rpc.md](docs/rpc.md) | Spreading a model over another machine's GPU, per-model layer placement, the worker on Linux and Windows |
 | [docs/security.md](docs/security.md) | Loopback, `Origin` and `Host` checks, proxies |
 | [docs/store-migration.md](docs/store-migration.md) | Converting and undoing a store in the older layout, unused blobs |
+| [docs/macos.md](docs/macos.md) | macOS: building the runtime, memory on Apple Silicon (not tried on a Mac yet) |
 | [docs/amd.md](docs/amd.md) | AMD setup: ROCm, Vulkan, supported cards, container devices |
 | [docs/amd-check.md](docs/amd-check.md) | The check to run on a machine with an AMD card |
 | [docs/arty-integration.md](docs/arty-integration.md) | `arty-backend.sh`, `site.env`, the drop-ins Arty uses |
@@ -115,14 +116,16 @@ Python standard library only (see [License](#license)).
   request and `/done` after it, so something else (such as a training job) can use the card while the engine is idle.
 
 The engine is Python standard library only. It reads the card's free memory with `nvidia-smi` on an NVIDIA card, and
-with `amd-smi`, `rocm-smi` or the amdgpu driver's own files on an AMD card ([one card tested](#amd-gpus)).
+with `amd-smi`, `rocm-smi` or the amdgpu driver's own files on an AMD card ([one card tested](#amd-gpus)), and with
+`vm_stat` and `sysctl` on a Mac.
 
 ---
 
 ## Requirements
 
 - **Linux with an NVIDIA GPU**, with `nvidia-smi` on the `PATH`. Built and tested on an RTX 3060 (12 GB) in a Debian 13
-  container. One AMD card has been tested so far; see [AMD GPUs](#amd-gpus).
+  container. One AMD card has been tested so far; see [AMD GPUs](#amd-gpus). macOS (Apple Silicon with Metal, Intel on the
+  processor) is written but not tried on a Mac, and has no published runtime yet; see [macOS](docs/macos.md).
 - **Python 3.10 or newer.** No packages to install. The tests need `pytest`; packaging Windows runtime builds needs
   `lief` (`pip install lief`).
 - **The model runtime**, a prebuilt release for your GPU (see [Install](#install)). It needs the system's OpenMP library,

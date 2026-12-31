@@ -363,7 +363,8 @@ a restricted one also has `"restricted": true`, installed or not.
 
 - A model must fit with its context, after the same safety margin and `load_overhead_mb` a load leaves. A sparse model (a
   mixture of experts) may keep its experts in RAM; a dense one must fit wholly. An integrated chip is given half of the
-  available RAM besides the memory set aside for it.
+  available RAM besides the memory set aside for it, except on Apple Silicon, where the [card's share](macos.md#memory-on-apple-silicon)
+  is all there is.
 - Expected quality is the parameter count divided by one plus the quality cost of the quant ([above](#which-file-to-pull)),
   so a 1 or 2 bit file ranks far below a Q4 one. A lower quant is left out when a better one of the same model fits,
   and one that keeps its experts in RAM when a copy without a large quality cost fits wholly.

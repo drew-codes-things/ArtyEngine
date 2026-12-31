@@ -51,7 +51,7 @@
 | `runtime_url` | empty | A runtime zip at another address for `python3 -m arty_engine runtime install` (which then needs `--sha256`); empty for ArtyEngine's own release ([install.md](install.md#the-model-runtime)) |
 | `allowed_hosts` | `[]` | Host names besides localhost, 127.0.0.1 and ::1 that requests may name in `Host` while the engine listens on loopback |
 | `allowed_origins` | `[]` | Host names of web pages besides localhost whose requests (with an `Origin` header) are served |
-| `gpu_backend` | `auto` | `cuda`, `rocm`, `vulkan` or `cpu`; `auto` picks one at start ([how](#choosing-a-gpu-backend)) |
+| `gpu_backend` | `auto` | `cuda`, `rocm`, `vulkan`, `cpu`, or on a Mac with Apple Silicon `metal`; `auto` picks one at start ([how](#choosing-a-gpu-backend)) |
 | `vulkan_for_old_cards` | `false` | `true` lets `auto` run an NVIDIA card that is too old for the configured CUDA build on the Vulkan runtime in `runtimes` ([how](#choosing-a-gpu-backend)) |
 | `runtimes` | `{}` | Per backend: `{"runner_binary": "<path>", "library_path": ["<folder>"]}`; a backend not listed uses `runner_binary` and `library_path` above |
 | `named_runtimes` | `{}` | Other runtimes a model can run on, by name: `{"<name>": {"runner_binary": "<absolute path or folder>", "library_path": ["<folder>"]}}`; a model picks one with `runtime` in its `model_settings` ([below](#a-second-runtime-for-some-models)) |
@@ -123,11 +123,12 @@ ships no such file.
 target (read from `/sys/class/kfd/kfd/topology/nodes/*/properties`) is one the ROCm build carries code for (the list
 in [AMD GPUs](../README.md#amd-gpus)); otherwise `rocm` when `/dev/dxg` is there without `/dev/kfd` and `rocminfo`
 shows an AMD card with such a target ([WSL2](amd.md#inside-windows-wsl2)); otherwise `vulkan` when a render node (amdgpu first) is there and `runtimes` lists `vulkan`;
-otherwise `cpu`. The engine logs its choice, the reason and the card's free memory once at start. A config without
+otherwise `cpu`. On a Mac it picks `metal` on Apple Silicon and `cpu` on Intel, and only those two can be set there
+([macOS](macos.md), not tried on a Mac yet). The engine logs its choice, the reason and the card's free memory once at start. A config without
 `gpu_backend` or `runtimes` works as before: on an NVIDIA machine it resolves to `cuda` with the top-level
 `runner_binary` and `library_path`. A request with `num_gpu: 0` runs on the CPU with `-ngl 0 --device none` and the
 devices hidden: `CUDA_VISIBLE_DEVICES` empty for `cuda`, `ROCR_VISIBLE_DEVICES` empty for `rocm` (an empty
-`HIP_VISIBLE_DEVICES` hides nothing), nothing more for `vulkan`. With `cpu` every request runs that way, with both
+`HIP_VISIBLE_DEVICES` hides nothing), nothing more for `vulkan` and `metal`. With `cpu` every request runs that way, with both
 variables empty.
 
 An NVIDIA card can be too old for the CUDA build: a build for CUDA 12 needs compute capability 5.0, one for CUDA 13 needs
@@ -142,7 +143,8 @@ one models run on) and `devices` (every one found), each with `name`, `vendor` a
 `integrated`, `unknown`, or `none` when models run on the processor); `backend`, `backend_reason`, and `advice`, one
 sentence that says what is used and, when a fitted device is not used or a card is too old for the CUDA build, which setting
 changes that. An AMD device is told apart by the revision of its `gpu_metrics` file, an Intel one by its place on the PCI
-bus. The devices are read once, the memory at each request. RAM and render devices are read on Linux only.
+bus. The devices are read once, the memory at each request. RAM is read on Linux and macOS, render
+devices on Linux only. On Apple Silicon `vram` is the part of the same RAM that the graphics may use, not memory beside it.
 
 ## Models on the processor
 
@@ -548,7 +550,7 @@ real chats can be smaller or larger than measured.
   far is saved.
 - A value that would need more memory than is free, after the margin of the [automatic context
   size](#automatic-context-size), is not tried. A model whose current settings need more than is free is refused, and so
-  is one that needs RAM on a system whose free RAM cannot be read (Windows and macOS).
+  is one that needs RAM on a system whose free RAM cannot be read (Windows).
 - When the current settings fit on the cards, a value that would move a part of the model to RAM is not tried.
 - When a value fails, the remaining values of that setting are left out.
 - It is refused while a model is answering or loading, and stops, saving nothing, as soon as a request needs the engine
@@ -1123,6 +1125,8 @@ used when it is smaller than `default_ctx`:
    lowered to the room left under the limit of the engine's own cgroup, or of any cgroup above it (versions 1 and 2, so a
    service's `MemoryMax` counts). Cards hidden by `CUDA_VISIBLE_DEVICES` (or
    `HIP_VISIBLE_DEVICES`), left out of `devices`, or not the `main_gpu` under `split_mode: none` are not counted.
+   On a Mac `vm_stat` and `sysctl` are read, and on Apple Silicon the card and the RAM are one memory that is counted once
+   ([how](macos.md#memory-on-apple-silicon)).
 2. Each card keeps a safety margin of 10 percent of its free memory, at least 512 MiB, and each card takes
    `load_overhead_mb` off. The usable total is the sum over cards, capped at `vram_budget_mb` less the models already
    loaded, with the overhead taken off after the cap. Idle models are not counted as free; when only an unloaded idle
