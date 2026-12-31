@@ -504,6 +504,17 @@ def test_a_check_failure_is_logged_once_not_every_minute(tmp_path, caplog):
     assert caplog.text.count("is offline") == 1
 
 
+@pytest.mark.parametrize("has_a_key_file, words", [(True, "isn't reachable at"), (False, "gone.key")])
+def test_the_cause_of_a_server_known_to_be_away_is_logged_once(tmp_path, upstream, caplog, has_a_key_file, words):
+    path = key_file(tmp_path) if has_a_key_file else str(tmp_path / "gone.key")
+    upstream.close()
+    caplog.set_level(logging.INFO)
+    remotes = remote_module.Remotes({"remote": {"url": upstream.url, "key_file": path, "models": ["Only-This"]}})
+    for _ in range(3):
+        remotes.check_all()
+    assert caplog.text.count(words) == 1
+
+
 @pytest.mark.parametrize("message", ["is offline", "out of the model list"])
 def test_a_line_break_in_the_error_of_a_server_starts_no_line_in_the_log(engine, monkeypatch, caplog, message):
     def refuse(*_):
