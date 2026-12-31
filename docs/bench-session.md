@@ -19,6 +19,8 @@ file or folder, and `--system-prompt` and `--support` name your own. Run it as t
    python3 bench/session.py --models small:4b,middle:14b,big:35b --folder /srv/ai/arty-engine/runs/session --dry-run
    ```
 
+   When a disk is too full right now, the last lines say that the session would not start a step, and which disk it is.
+
 2. Pick a time when nobody needs the assistant. The session does not start a step while the live service has a model loaded.
    `slice.sh` ([bench.md](bench.md)) unloads the models, tells the trainer controller, and puts the main model back afterwards.
 3. Start the same command through it, without `--dry-run` and with the time you need the card back:
@@ -86,9 +88,15 @@ It also stops by itself:
 |---|---|
 | The card is warmer than `--hottest` (80 C), or its temperature cannot be read | Before each step and every 5 seconds or so |
 | The live service answers a request, has a model loaded, or cannot be asked | Before each step and every 5 seconds or so |
-| The folder's disk or the system's has less free than the live `pull_keep_free_mb`, or less than 15360 MiB when that is smaller | Before each step and every 5 seconds or so |
+| The disk of the session's folder or of the live service's `store` has less free than the live `pull_keep_free_mb`, or less than 15360 MiB when that is smaller | Before each step and every 5 seconds or so |
+| The system disk (`/`) has less than 4096 MiB free | Before each step and every 5 seconds or so |
 | It is the time of `--until` | Before each step and every 5 seconds or so |
 | Less than `--least-free-mb` (85% of the card) is free | Before each step |
+
+The message about a disk names the disk, what is free, what stays free and which limit that is. The state, the saved prompts and
+the logs of the session all go in its folder. The system disk only takes what the runtimes and the system write on their own, such
+as temporary files, the system log and the graphics driver's cache of compiled programs; the code part writes its small files under
+`/run`. Its limit is therefore smaller. When the folder or the store lies on the system disk, the larger limit counts there.
 
 A live service that is not running counts as not in use. A request that reaches the live service during a step finds the card
 taken until the step has ended, so it can be slow or fail.
