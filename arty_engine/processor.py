@@ -11,11 +11,10 @@ from pathlib import Path
 from .gpu import CGROUP_ROOT, SELF_CGROUP, cgroup_cpu_limit
 from .runtime import runs_a_pinned_release
 from .scrub import CORE_WORD, LIBRARY_WORD
+from .system import LINUX, MAC, SYSTEMS, WINDOWS
 
 log = logging.getLogger("arty-engine.processor")
 
-LINUX, WINDOWS, MAC = "linux", "windows", "macos"
-SYSTEMS = {"linux": LINUX, "win32": WINDOWS, "darwin": MAC}
 BINDING_SYSTEMS = (LINUX, WINDOWS)
 AVX2, AVX512, AMX = "avx2", "avx512", "amx"
 INSTRUCTION_SETS = (AVX2, AVX512, AMX)

@@ -19,7 +19,7 @@ from functools import partial
 from pathlib import Path
 
 from . import cards as chosen_cards
-from . import gpu, loadmode, rpc, tuning, wsl
+from . import gpu, loadmode, rpc, system, tuning, wsl
 from .autoctx import (KV_BYTES_PER_ELEMENT, ORIGIN_AUTO, ORIGIN_DEFAULT, ORIGIN_MODEL, ORIGIN_REQUEST, ORIGIN_SETTING,
                       PLACEMENT_GPU_AND_RAM, UNKNOWN_CACHE_TYPE_BYTES, AutoContext, MemoryReading, SizingInputs, VISION_BUFFER_MB,
                       choose_on_cards, choose_spilled, gpu_usable_mb, kv_cache_mb, kv_shape, largest_count, usable_mb,
@@ -705,8 +705,8 @@ class RunnerPool:
         warn_about_unknown_names({parse_name(name).display for name in config.model_settings}, store, "model_settings")
         warn_about_context_settings(config, store)
         warn_about_unknown_names({parse_name(config.main_model).display} if config.main_model else set(), store, "main_model")
-        self.launcher = launcher
         self.extra_launcher = ProcessGroup if launcher is subprocess.Popen else launcher
+        self.launcher = self.extra_launcher if system.current().is_mac else launcher
         self.memory = memory or partial(gpu.card_memory, self.backend.memory_backend)
         self.memories = memories or (partial(self._cards_from, memory) if memory else partial(gpu.card_memories, self.backend.memory_backend))
         self.cards = cards or partial(gpu.listed_cards, self.backend.memory_backend)
@@ -2877,7 +2877,8 @@ class RunnerPool:
         environment = wsl.runtime_environment(library_folders(plan), self.backend.name)
         is_extra = self.extras.is_extra(plan.runtime_name)
         if is_extra:
-            environment = {**needed_environment(environment), wsl.LIBRARY_PATH: environment[wsl.LIBRARY_PATH],
+            library_variable = system.current().library_path_variable
+            environment = {**needed_environment(environment), library_variable: environment[library_variable],
                            **without_kept_bytecode(self.state_dir.absolute())}
         if plan.cpu_only:
             environment.update(self.backend.cpu_only_environment)

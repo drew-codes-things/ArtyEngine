@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
 
+from . import system
+
 ROOT = Path("/")
 DXG_DEVICE = "dev/dxg"
 KFD_DEVICE = "dev/kfd"
@@ -112,6 +114,6 @@ def card_choice() -> dict[str, str]:
 
 def runtime_environment(folders: list[str], backend_name: str) -> dict[str, str]:
     if not reaches_the_card(backend_name):
-        return {**os.environ, LIBRARY_PATH: ":".join(folders)}
+        return {**os.environ, system.current().library_path_variable: ":".join(folders)}
     given = [folder for folder in os.environ.get(LIBRARY_PATH, "").split(":") if folder]
     return {**os.environ, **card_choice(), LIBRARY_PATH: ":".join([*given, *folders])}
