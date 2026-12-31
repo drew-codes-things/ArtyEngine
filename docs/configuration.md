@@ -398,6 +398,12 @@ A type that the help does not list, or that this model cannot use, answers 409 w
 the rule below is the one `auto` uses; `types` in the answer has the result of each. A later test
 of the model replaces the result of the one before. With `tune` only the lookup is tried.
 
+A model that `auto` leaves off because it reads pictures, or because its guessing is set by hand in `speculative` or
+`extra_args`, is only compared: its text answers are timed with and without guessing, nothing is recorded and nothing is
+switched on. The settings by hand are left out of both sides and stay as they are in the settings file. For a model that
+reads pictures `note` in the answer says that pictures were not measured. `types` has what each type gained. Guessing set in the
+runtime's own environment cannot be left out, so that model is refused, and so is `--draft` for a model with an entry in `speculative`.
+
 The test unloads every idle model, then loads this one twelve times, by turns without and with guessing (six more for each further type), and asks at
 temperature 0 with the same seed: a code edit, a rewrite and a free question, in short answers. Each pair of loads gets
 prompts of its own, of the same length and kind, so no runtime is asked the same thing twice, and the first answer after
@@ -462,7 +468,7 @@ whatever a test says.
 - A model with an entry in `speculative`, a speculation argument in `extra_args`, or the runtime's own environment
   variable for it, keeps exactly that; `guess_ahead` adds nothing.
 - Embedding models never guess.
-- A model that reads pictures would be measured without them, so `auto` leaves it off and it cannot be measured; `on` works.
+- A model that reads pictures would be measured without them, so `auto` leaves it off; `on` works.
 - A result measured with the card is not used by `auto` for a request that runs on the processor (`num_gpu: 0`).
 - A model that is spread over RPC workers cannot be measured.
 

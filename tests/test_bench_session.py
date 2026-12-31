@@ -23,7 +23,7 @@ from test_promptdisk import SETUP
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
-SMALL, BIG, EXPERTS = "small:1b", "big:14b", "mix:30b"
+SMALL, BIG, EXPERTS, LOOKER = "small:1b", "big:14b", "mix:30b", "looker:9b"
 TOTAL_MB, IDLE_MB = 12288, 300
 WAIT_SECONDS = 240
 MOST_SECONDS_WITHOUT_A_STEP = 60
@@ -293,6 +293,23 @@ def test_a_whole_session_measures_each_step_alone_and_leaves_everything_as_it_wa
     assert "What each size can do" in page and f"| {BIG} |" in page and page in said
     assert files() == before and bench.live.launcher.launched == [] and not (bench.tmp_path / "live-state").exists()
     assert bench.is_as_it_was()
+
+
+@pytest.mark.parametrize("model, extra_args, says", [
+    (LOOKER, {}, True), (BIG, {BIG: ["--spec-type", "ngram-simple"]}, False)], ids=["reads pictures", "set by hand"])
+def test_a_model_auto_leaves_alone_is_measured_when_it_is_named(bench, model, extra_args, says):
+    add_model(bench.store, "looker", "9b", QWEN3, {"blk.0.w": (10, 10)}, projector={"general.architecture": "clip"})
+    bench.settings(extra_args=extra_args)
+    before = bench.live_config.read_bytes()
+    code, said = bench.run("--steps", "guess", models=model)
+    record = bench.records()[f"guess:{model}"]
+    assert code == 0 and record["status"] == "done" and record["verdict"]["passes"], said
+    assert record["verdict"]["setting"]["speculative"][model]["spec_type"].startswith("ngram-")
+    assert ("only text answers were measured, pictures were not" in record["verdict"]["why"]) is says
+    assert ("pictures were not" in (bench.folder / "table.md").read_text()) is says
+    guessed = [launch["arguments"].count("--spec-type") for launch in bench.launches()]
+    assert guessed == [0, 1, 1] * 18 and bench.live_config.read_bytes() == before
+    assert bench.live.launcher.launched == [] and bench.is_as_it_was()
 
 
 def test_the_expert_cache_is_compared_off_against_the_sizes(bench):

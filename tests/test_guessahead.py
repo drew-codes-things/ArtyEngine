@@ -13,7 +13,7 @@ import fake_runner
 from arty_engine import cli, guesstest
 from arty_engine.config import DEFAULT_RUNTIME_NAME, Config
 from arty_engine.gpu import GpuMemory
-from arty_engine.guessahead import Lookup, lookup_in_help, read_runtime_help
+from arty_engine.guessahead import Lookup, lookup_in_help, read_runtime_help, without_hand_set
 from arty_engine.runner import FOREVER, LoadTestRefused, RunnerPool
 from arty_engine.scrub import LIBRARY_WORD
 from arty_engine.store import ModelStore
@@ -451,10 +451,54 @@ def test_a_model_that_reads_pictures_is_left_out_of_auto(tmp_path):
     arguments, guess = load(pool, launcher, PICTURE_MODEL)
     assert GUESSING not in arguments and "pictures" in guess.why
     assert "pictures" in pool.guesses.describe()[PICTURE_MODEL]["why"]
-    launched = len(launcher.launched)
-    with pytest.raises(LoadTestRefused, match="pictures"):
-        measured(pool, PICTURE_MODEL)
-    assert len(launcher.launched) == launched
+
+
+def test_text_answers_of_a_model_that_reads_pictures_are_compared_and_auto_stays_off(tmp_path):
+    pool, launcher = make_pool(tmp_path)
+    result = measured(pool, PICTURE_MODEL)
+    assert [GUESSING in process.arguments for process in launcher.launched] == [False, True] * 6
+    assert all("--mmproj" in process.arguments for process in launcher.launched)
+    assert result["types"]["ngram-mod"]["helps"] and result["kinds"]["code edit"]["gain"] == 0.3
+    assert result["note"] == "only text answers were measured, pictures were not"
+    assert not result["helps"] and not result["recorded"] and "auto leaves it off" in result["why"]
+    assert pool.guesses.records.all() == {}
+    arguments, guess = load(pool, launcher, PICTURE_MODEL)
+    assert GUESSING not in arguments and "pictures" in guess.why
+
+
+@pytest.mark.parametrize("by_hand", [
+    {"speculative": {MODEL: {"spec_type": "ngram-simple"}}},
+    {"extra_args": {MODEL: ["--threads-http", "2", "--spec-type", "ngram-simple", "--spec-draft-p-min=-1", "--no-mmap"]}}],
+    ids=["speculative", "extra_args"])
+def test_a_model_whose_guessing_is_set_by_hand_is_compared_with_and_without_and_keeps_its_setting(tmp_path, by_hand):
+    pool, launcher = make_pool(tmp_path, **by_hand)
+    result = measured(pool)
+    types = [[value for flag, value in zip(process.arguments, process.arguments[1:]) if flag == GUESSING] for process in launcher.launched]
+    assert types == [[], ["ngram-mod"]] * 6
+    if "extra_args" in by_hand:
+        assert all(process.arguments[process.arguments.index("--threads-http"):][:3] == ["--threads-http", "2", "--no-mmap"]
+                   and not any(argument.startswith("--spec-draft") for argument in process.arguments) for process in launcher.launched)
+    assert result["types"]["ngram-mod"]["helps"] and result["note"] == ""
+    assert not result["helps"] and not result["recorded"] and result["why"].startswith("only compared") and "wins" in result["why"]
+    assert pool.guesses.records.all() == {}
+    arguments, _ = load(pool, launcher)
+    assert arguments[arguments.index(GUESSING) + 1] == "ngram-simple" and arguments.count(GUESSING) == 1
+
+
+@pytest.mark.parametrize("given, kept", [
+    (["--spec-type", "ngram-mod", "-b", "512"], ["-b", "512"]), (["-b", 512, "--spec-type=ngram-mod"], ["-b", 512]),
+    (["--draft-min", "-1", "-np", "2"], ["-np", "2"]), (["--spec-default", "-np", "2"], ["-np", "2"]),
+    (["-md", "/models/small.gguf"], []), (["-np", "2"], ["-np", "2"])])
+def test_only_the_arguments_about_guessing_are_left_out(given, kept):
+    assert without_hand_set(given) == kept
+
+
+def test_a_guessing_setting_in_the_environment_cannot_be_compared(tmp_path, monkeypatch):
+    monkeypatch.setenv(f"{LIBRARY_WORD.upper()}_ARG_SPEC_TYPE", "ngram-mod")
+    pool, launcher = make_pool(tmp_path)
+    with pytest.raises(LoadTestRefused, match="environment"):
+        measured(pool)
+    assert not launcher.launched
 
 
 def test_a_model_that_reads_pictures_can_be_switched_on(tmp_path):
@@ -471,7 +515,6 @@ def test_a_load_on_the_processor_does_not_use_the_card_s_measurement(tmp_path):
 
 @pytest.mark.parametrize("settings, why", [
     ({"help_text": HELP_WITHOUT_LOOKUP}, "lists no lookup"),
-    ({"speculative": {MODEL: {"spec_type": "ngram-mod"}}}, "speculative is set"),
 ])
 def test_there_is_nothing_to_measure_without_a_choice(tmp_path, settings, why):
     pool, launcher = make_pool(tmp_path, **settings)

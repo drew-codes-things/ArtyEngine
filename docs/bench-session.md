@@ -62,6 +62,8 @@ spread of the runs. `guess-test` and `tune` take their own turns inside a run, a
 A step that cannot run is listed as left out, with the reason: a model that is not installed, no expert layers, a pair that
 does not fit. Without `--pairs big:35b=small:1b` the smallest installed model of the family, at most a quarter of the big
 one's size, is taken. Guessing with many types is split into one step per type when it would take over an hour.
+`guess` and `pair` also measure a model that reads pictures and one whose guessing is set by hand, which `auto` leaves alone.
+Only text answers are timed, and the table says so for a model that reads pictures.
 A step that takes longer than `--most-step-seconds` (7200) is ended and counts as failed. So does a step in which a request
 failed, also when other parts of it gave numbers, and one whose numbers rest on too few tokens
 ([which numbers count](bench.md)). A changed model, runtime or option gives a failed step new tries.
