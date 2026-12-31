@@ -48,7 +48,7 @@ MACH_O_HEADER = struct.Struct("<IiiIIIII")
 MACH_O_COMMAND = struct.Struct("<II")
 MACH_O_MAGIC = 0xFEEDFACF
 MACH_O_PROCESSORS = {MAC_METAL: 0x0100000C, MAC_PROCESSOR: 0x01000007}
-LIBRARY_COMMANDS = (0xC, 0x80000018, 0x8000001F)
+LIBRARY_COMMANDS = {"plain": 0xC, "lazy": 0x20, "weak": 0x80000018, "passed on": 0x8000001F, "upward": 0x80000023}
 SIGNATURE_COMMAND = 0x1D
 LONGEST_MACH_O_COMMANDS = 1024 * 1024
 MAC_SYSTEM_FOLDERS = ("/usr/lib/", "/System/Library/")
@@ -343,14 +343,17 @@ def mach_o_commands(path: Path, platform: str) -> list[tuple[int, bytes]]:
     return commands
 
 
-def mach_o_library(command: bytes) -> str:
-    name_offset, = struct.unpack_from("<I", command, MACH_O_COMMAND.size)
-    return command[name_offset:].split(b"\0")[0].decode(errors="replace")
+def mach_o_library(path: Path, command: bytes) -> str:
+    name_offset = int.from_bytes(command[MACH_O_COMMAND.size:][:4], "little")
+    name = command[name_offset:].split(b"\0")[0] if name_offset else b""
+    if not name:
+        raise PackagingError(f"{path.name} has a load command for a library without its name")
+    return name.decode(errors="replace")
 
 
 def check_mac_binary(path: Path, platform: str) -> None:
     commands = mach_o_commands(path, platform)
-    libraries = [mach_o_library(command) for kind, command in commands if kind in LIBRARY_COMMANDS]
+    libraries = [mach_o_library(path, command) for kind, command in commands if kind in LIBRARY_COMMANDS.values()]
     foreign = [library for library in libraries if not library.startswith(MAC_SYSTEM_FOLDERS)]
     if foreign:
         raise PackagingError(f"{path.name} loads {', '.join(foreign)}, which other Macs do not have; build it with "

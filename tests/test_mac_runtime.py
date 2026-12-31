@@ -23,12 +23,14 @@ METAL_LIBRARY = "/System/Library/Frameworks/Metal.framework/Versions/A/Metal"
 SHARED_LIBRARY = "@rpath/libcore.0.dylib"
 
 
-def mach_o(processor: int, *libraries: str, is_signed: bool = True) -> bytes:
+def mach_o(processor: int, *libraries: str, is_signed: bool = True, kind: int = 0xC, more: bytes = b"") -> bytes:
     commands = []
     for library in libraries:
         name = library.encode() + b"\0"
         name += bytes(-len(name) % 8)
-        commands.append(struct.pack("<6I", 0xC, 24 + len(name), 24, 2, 0x10000, 0x10000) + name)
+        commands.append(struct.pack("<6I", kind, 24 + len(name), 24, 2, 0x10000, 0x10000) + name)
+    if more:
+        commands.append(more)
     if is_signed:
         commands.append(struct.pack("<4I", 0x1D, 16, 4096, 512))
     body = b"".join(commands)
@@ -100,6 +102,23 @@ def test_the_packager_refuses_a_mac_build_that_would_not_start_elsewhere(tmp_pat
     finished = package(tmp_path, mac_archive(tmp_path, binary), platform)
     assert finished.returncode == 1 and message in finished.stderr
     assert not list(tmp_path.glob("out/*.zip"))
+
+
+@pytest.mark.parametrize("kind", [0xC, 0x20, 0x80000018, 0x8000001F, 0x80000023], ids=["plain", "lazy", "weak", "passed on", "upward"])
+def test_the_packager_takes_a_library_only_from_the_system_however_it_is_loaded(tmp_path, kind):
+    (tmp_path / "own").mkdir()
+    refused = package(tmp_path / "own", mac_archive(tmp_path / "own", mach_o(ARM, SHARED_LIBRARY, kind=kind)), METAL_BUILD)
+    assert refused.returncode == 1 and f"loads {SHARED_LIBRARY}, which other Macs do not have" in refused.stderr
+    taken = package(tmp_path, mac_archive(tmp_path, mach_o(ARM, SYSTEM_LIBRARY, METAL_LIBRARY, kind=kind)), METAL_BUILD)
+    assert taken.returncode == 0, taken.stderr
+
+
+@pytest.mark.parametrize("command", [struct.pack("<2I", 0xC, 8), struct.pack("<4I", 0xC, 16, 0, 0), struct.pack("<4I", 0xC, 16, 4096, 0)],
+                         ids=["too short", "no name", "a name outside"])
+def test_the_packager_says_when_a_library_has_no_name(tmp_path, command):
+    finished = package(tmp_path, mac_archive(tmp_path, mach_o(ARM, SYSTEM_LIBRARY, more=command)), METAL_BUILD)
+    assert finished.returncode == 1 and "has a load command for a library without its name" in finished.stderr
+    assert "Traceback" not in finished.stderr
 
 
 CMAKE = """echo "$*" >> "$CALLS"
