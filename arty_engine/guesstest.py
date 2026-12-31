@@ -14,8 +14,8 @@ from http.client import HTTPException
 from pathlib import Path
 
 from .config import SpeculativeSettings, load_config
-from .guessahead import (DRAFTER_PREFIX, NO_GUESSES, NO_ROOM_FOR_BOTH, NOT_FOR_THE_PROCESSOR, RESTS_WHILE_THINKING, SPECULATIVE_WINS,
-                         UNKNOWN_CARD, Guess, needs_draft_model)
+from .guessahead import (AUTO, DRAFTER_PREFIX, NO_GUESSES, NO_ROOM_FOR_BOTH, NOT_FOR_THE_PROCESSOR, READS_PICTURES, RESTS_WHILE_THINKING,
+                         SPECULATIVE_WINS, UNKNOWN_CARD, Guess, needs_draft_model, without_hand_set)
 from .keys import client_headers
 from .rename import error_text
 from .runner import GUESS_TEST, LaunchPlan, LoadAborted, LoadError, LoadTestRefused, Runner, RunnerPool, slots_of
@@ -66,7 +66,8 @@ KIND_PROMPTS = {"code edit": CODE, "text rewrite": TEXT, "free chat": CHAT}
 THROWN_AWAY_KIND = "code edit"
 THINKING, THINKING_AT_REST = "thinking", "thinking without guesses"
 PUZZLE = "Work out in which order a {0}, a {1} and a {2} cross a river in a boat for two, and check every crossing."
-ONLY_COMPARED = "only compared, nothing is switched on: speculative names a draft model for this model, and what is set by hand wins"
+ONLY_COMPARED = "only compared, nothing is switched on"
+WITHOUT_PICTURES = "only text answers were measured, pictures were not"
 NO_TYPE_FOR_A_DRAFT = "none of the types compared uses a draft model"
 FAILED = "not used: the runtime failed with it; the engine log has the details"
 TOGETHER_RUN = 2 * ALL_RUNS
@@ -311,9 +312,11 @@ def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool, 
     plan = pool.plan(model, None)
     pool._check_chosen_cards(plan)
     plan = pool._on_installed_runtime(plan)
+    left_off = pool.guesses.ruled_out(plan, AUTO, pool.resolve_name)
+    plan = replace(plan, extra_args=without_hand_set(plan.extra_args))
     alone = plan
     plan = with_draft(pool, plan, draft) if draft else plan
-    lookups, problem = pool.guesses.types_to_compare(plan, types, pool.resolve_name)
+    lookups, problem = pool.guesses.types_to_compare(plan, types)
     if draft and not problem and not any(needs_draft_model(lookup.value) for lookup in lookups):
         problem = NO_TYPE_FOR_A_DRAFT
     identity = None if problem else pool.guesses.identity(alone, draft)
@@ -327,7 +330,8 @@ def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool, 
     slots = slots_of(pool.config, plan)
     arm = partial(run_arm, pool, estimate=estimate, slots=slots,
                   times_thinking=times_thinking or any(lookup.value.startswith(DRAFTER_PREFIX) for lookup in lookups))
-    result = {"model": model.name, "runtime_arguments": list(lookups[0].arguments), "recorded": False, "interrupted": ""}
+    result = {"model": model.name, "runtime_arguments": list(lookups[0].arguments), "recorded": False, "interrupted": "",
+              "note": WITHOUT_PICTURES if READS_PICTURES in model.capabilities else ""}
     without = replace(plan, speculative=SpeculativeSettings(), draft_path=None, guess=Guess())
     try:
         by_type = compared(arm, without, {lookup.value: with_type(plan, without, lookup) for lookup in lookups},
@@ -337,8 +341,8 @@ def _measure(pool: RunnerPool, model, types: list | None, times_thinking: bool, 
     best = max(lookups, key=lambda lookup: worth_of(by_type[lookup.value]))
     found = {**by_type[best.value], "types": by_type}
     result["runtime_arguments"] = list(best.arguments)
-    if plan.draft_path and not draft:
-        return {**result, **found, "helps": False, "why": ONLY_COMPARED}
+    if left_off:
+        return {**result, **found, "helps": False, "why": f"{ONLY_COMPARED}: {left_off}"}
     if draft and needs_draft_model(best.value):
         found["draft"] = draft.name
     pool.guesses.note_measurement(model.name, {"identity": identity, "arguments": list(best.arguments),
@@ -397,6 +401,8 @@ def report(answer: dict) -> None:
         print(f"{answer['model']}: stopped, nothing was recorded: {answer['interrupted']}")
         return
     print(f"{answer['model']}: {answer['why']}")
+    if answer.get("note"):
+        print(f"  {answer['note']}")
     if len(answer.get("types") or {}) > 1:
         for name, found in answer["types"].items():
             print(f"  {name}: {found['why']}")

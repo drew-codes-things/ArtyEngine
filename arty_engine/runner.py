@@ -179,7 +179,8 @@ LAYERS_FLAGS = ("-ngl", "--gpu-layers", "--n-gpu-layers")
 FIT_FLAGS = ("-fit", "--fit")
 AUTO_LAYERS = ("auto", "-1")
 FIT_OFF = ("off", "disabled", "false", "0")
-OFF_THE_CARD_FLAGS = ("-ot", "--override-tensor", "-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe")
+EXPERTS_OFF_THE_CARD_FLAGS = ("-cmoe", "--cpu-moe", "-ncmoe", "--n-cpu-moe")
+OVERRIDE_FLAGS = ("-ot", "--override-tensor")
 CACHE_OFF_THE_CARD_FLAGS = ("-nkvo", "--no-kv-offload")
 THREAD_SETTINGS = ("threads", "prompt_threads")
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
@@ -545,6 +546,13 @@ def keeps_tensors_on_the_cpu(layout: dict) -> bool:
     return any(item.endswith(ON_THE_CPU) for item in layout.get("tensor_overrides", []))
 
 
+def places_of_overrides(layout: dict, arguments: list[str]) -> set[str]:
+    passed_on = [value if joined else following for argument, following in zip(arguments, [*arguments[1:], ""])
+                 for flag, joined, value in [argument.partition("=")] if flag in OVERRIDE_FLAGS]
+    overrides = [*layout.get("tensor_overrides", []), *(part for override in passed_on for part in override.split(","))]
+    return {override.rpartition("=")[2] for override in overrides}
+
+
 def is_laid_out_on_the_cpu(plan: LaunchPlan) -> bool:
     layout = layout_of(plan)
     layers, listed = layout.get("gpu_layers"), whole_number(plan.model.gguf.arch_value("block_count"))
@@ -562,9 +570,10 @@ def experts_in_ram_mb(plan: LaunchPlan, expert_mb: int) -> int | None:
     return 0 if layout.get("gpu_layers") == tuning.ALL_LAYERS and "tensor_overrides" not in layout else None
 
 
-def layers_in_ram_mb(plan: LaunchPlan, whole_mb: int) -> int:
-    layout = layout_of(with_passed_on_layout(plan))
-    if keeps_tensors_on_the_cpu(layout) or names_a_flag(passed_on_arguments(plan), OFF_THE_CARD_FLAGS):
+def layers_in_ram_mb(plan: LaunchPlan, whole_mb: int, names_of_cards: Callable[[], set[str]]) -> int:
+    layout, arguments = layout_of(with_passed_on_layout(plan)), passed_on_arguments(plan)
+    places = places_of_overrides(layout, arguments)
+    if names_a_flag(arguments, EXPERTS_OFF_THE_CARD_FLAGS) or places and not places <= names_of_cards():
         return whole_mb
     on_card, listed = layout.get("gpu_layers"), whole_number(plan.model.gguf.arch_value("block_count"))
     if not isinstance(on_card, int):
@@ -2755,7 +2764,10 @@ class RunnerPool:
         whole_mb = self.full_estimate_mb(plan)
         experts_mb = experts_in_ram_mb(plan, int(plan.model.gguf.expert_bytes / gpu.MIB)) or 0
         cache_mb = self._cache_mb(plan, plan.model) if keeps_cache_in_ram(plan) else 0
-        return min(whole_mb, layers_in_ram_mb(plan, whole_mb) + experts_mb + cache_mb)
+        return min(whole_mb, layers_in_ram_mb(plan, whole_mb, partial(self._names_of_cards, plan)) + experts_mb + cache_mb)
+
+    def _names_of_cards(self, plan: LaunchPlan) -> set[str]:
+        return self.backend.device_names(len(plan.card_shares or self._cards_the_runner_can_use({}) or ()))
 
     def ram_needed_mb(self, plan: LaunchPlan) -> int:
         launched = self._as_it_would_launch(plan)

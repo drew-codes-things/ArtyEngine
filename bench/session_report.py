@@ -131,6 +131,8 @@ def guessing(record: dict, records: dict) -> dict:
         passing[name] = times == len(found) and any(gain.middle > max(1 - FASTER_SHARE, gain.width) for gain in gains.values())
         spread = f", at best {best.described('{:+.0%}'.format)}" if best else ""
         reasons.append(f"{name}: helped in {times} of {len(found)} runs{spread}; {middle[name]['why']}")
+    if limit := answers[0].get("note"):
+        reasons.append(limit)
     best = max(by_type, key=lambda name: (passing[name], worth_of(middle[name])))
     draft = {"draft": record["about"]["draft"]} if needs_draft_model(best) else {}
     note = ("it should rest in chats that think, which only a guess-test on the live service switches on"

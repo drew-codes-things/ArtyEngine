@@ -35,7 +35,7 @@ CHECK_ROOT = "/run/arty-bench-checks"
 SANDBOX_START_SECONDS = 10
 SANDBOX_FOLDER = "/check"
 SANDBOX_PROPERTIES = ("DynamicUser=yes", "PrivateNetwork=yes", "ProtectSystem=strict", "ProtectHome=yes",
-                      "InaccessiblePaths=/srv/ai", "NoNewPrivileges=yes", "MemoryMax=512M",
+                      "InaccessiblePaths=/srv/ai", "NoNewPrivileges=yes", "MemoryMax=512M", "LimitCORE=0",
                       f"RuntimeMaxSec={CHECK_TIMEOUT_SECONDS}")
 SANDBOX_PROBE = """import os
 import socket

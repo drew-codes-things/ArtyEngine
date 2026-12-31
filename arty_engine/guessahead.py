@@ -29,8 +29,13 @@ RESTS_WHILE_THINKING = "rests_while_thinking"
 PREFERRED_LOOKUPS = ("ngram-mod", "ngram-simple", "ngram-map-k", "ngram-map-k4v", "ngram-cache")
 OPTION_LINE = re.compile(r"^(?:-[\w-]+,\s+)*(--[\w-]+)\s+(\S+)")
 VALUE_SEPARATORS = re.compile(r"[,|\[\]{}<>()]+")
-HAND_SET_FLAGS = ("--spec-", "--draft", "--model-draft", "-md")
-HAND_SET_VARIABLES = tuple(f"{LIBRARY_WORD.upper()}_ARG_{name}" for name in ("SPEC", "MODEL_DRAFT"))
+HAND_SET_FLAGS = ("--spec-", "--draft", "--model-draft", "-md", "-hfd", "-hfrd", "--hf-repo-draft")
+HAND_SET_VARIABLES = tuple(f"{LIBRARY_WORD.upper()}_ARG_{name}" for name in ("SPEC", "MODEL_DRAFT", "HFD_REPO"))
+GUESSING_PREFIXES, OF_THE_DRAFT_MODEL = ("--spec-", "--no-spec-", "--draft"), "-draft"
+SHORT_GUESSING_FLAGS = frozenset(("-md", "-hfd", "-hfrd", "-ngld", "-cd", "-devd", "-ctkd", "-ctvd", "-otd", "-cmoed", "-ncmoed", "-td",
+                                  "-tbd", "-Cd", "-Crd", "-Cbd", "-Crbd", "-lcs", "-lcd", "--lookup-cache-static", "--lookup-cache-dynamic"))
+SWITCHES = frozenset(("--spec-default", "--cpu-moe-draft", "-cmoed", "--spec-draft-cpu-moe", "--spec-draft-backend-sampling"))
+VALUES_TAKEN = {"--spec-replace": 2}
 READS_PICTURES = "vision"
 FLAG_AND_VALUE = 2
 COMMAND = "python3 -m arty_engine guess-test"
@@ -40,6 +45,7 @@ SET_OFF = "guess_ahead is off for this model"
 NOT_FOR_EMBEDDINGS = "an embedding model writes no text, so there is nothing to guess"
 SPECULATIVE_WINS = "speculative is set for this model in the config, and what is set by hand wins"
 ARGUMENTS_WIN = "a speculation setting in extra_args or the runtime's environment wins"
+ENVIRONMENT_WINS = "a speculation setting in the runtime's environment counts for every start, so nothing runs without it"
 NOT_MEASURED = "not measured on this machine yet"
 NOT_FOR_THE_PROCESSOR = "measured with the card, so it is not used for a load on the processor"
 NOT_FOR_PICTURES = "a model that reads pictures would be measured without them, so auto leaves it off"
@@ -172,6 +178,27 @@ def installed_server(runtime: Runtime) -> tuple[Path, list[int]] | None:
 def set_by_hand(extra_args: list) -> bool:
     named = any(str(item).startswith(HAND_SET_FLAGS) for item in extra_args)
     return named or any(name.startswith(HAND_SET_VARIABLES) for name in os.environ)
+
+
+def is_about_guessing(flag: str) -> bool:
+    return flag in SHORT_GUESSING_FLAGS or flag.startswith(GUESSING_PREFIXES) or flag.startswith("--") and flag.endswith(OF_THE_DRAFT_MODEL)
+
+
+def values_taken(flag: str) -> int:
+    return 0 if flag in SWITCHES or flag.startswith("--no-") else VALUES_TAKEN.get(flag, 1)
+
+
+def without_hand_set(extra_args: list) -> list:
+    kept, left_out = [], 0
+    for item in extra_args:
+        flag, joined, _ = str(item).partition("=")
+        if left_out:
+            left_out -= 1
+        elif is_about_guessing(flag):
+            left_out = 0 if joined else values_taken(flag)
+        else:
+            kept.append(item)
+    return kept
 
 
 def is_record(entry) -> bool:
@@ -318,16 +345,21 @@ class GuessAhead:
                       record.get(RESTS_WHILE_THINKING) is True)
         return replace(guess, draft=draft.name, draft_path=draft.model_path) if draft and record["helps"] else guess
 
-    def ruled_out(self, plan, setting: str, resolve=None, compares_draft_model: bool = False) -> str:
+    def ruled_out(self, plan, setting: str, resolve=None) -> str:
         if setting == OFF:
             return SET_OFF
         if plan.model.is_embedding:
             return NOT_FOR_EMBEDDINGS
-        if self.config.speculative_for(plan.model.name, resolve).enabled and not compares_draft_model:
+        if self.config.speculative_for(plan.model.name, resolve).enabled:
             return SPECULATIVE_WINS
         if set_by_hand(plan.extra_args):
             return ARGUMENTS_WIN
         return NOT_FOR_PICTURES if setting == AUTO and READS_PICTURES in plan.model.capabilities else ""
+
+    def cannot_be_compared(self, plan) -> str:
+        if plan.model.is_embedding:
+            return NOT_FOR_EMBEDDINGS
+        return ENVIRONMENT_WINS if set_by_hand(without_hand_set(plan.extra_args)) else ""
 
     def lookup_for(self, runtime: Runtime) -> tuple[Lookup | None, str]:
         known, problem = self._read_help_of(runtime)
@@ -349,11 +381,11 @@ class GuessAhead:
         known = self.lookups.get(str(binary))
         return (known, "") if known and known["stamp"] == stamped else ({}, HELP_UNREAD)
 
-    def types_to_compare(self, plan, wanted: list | None, resolve=None) -> tuple[list[Lookup], str]:
-        ruled_out = self.ruled_out(plan, AUTO, resolve, compares_draft_model=plan.draft_path is not None)
+    def types_to_compare(self, plan, wanted: list | None) -> tuple[list[Lookup], str]:
+        obstacle = self.cannot_be_compared(plan)
         offered, unread = self.types_for(plan.runtime)
-        if ruled_out or unread:
-            return [], ruled_out or unread
+        if obstacle or unread:
+            return [], obstacle or unread
         for name in wanted or ():
             if name not in offered.names:
                 return [], f"this runtime's help does not list {name}; it lists {', '.join(offered.names) or 'no type'}"

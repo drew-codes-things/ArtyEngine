@@ -70,8 +70,6 @@ same texts and questions.
 
 - `--context-from-engine` asks with the context the engine itself chooses for the model instead of `--num-ctx`.
 
-Results of real runs are in [tested-on.md](tested-on.md).
-
 `--parts prompt` (not run unless asked for) times the first word of a chat with the `--system-prompt`, for each model in
 `--prompt-models`: read afresh, from memory, and after a new load that took the saved state back from disk. The model needs
 [`prompt_on_disk`](configuration.md#the-fixed-prompt-on-disk). The restore happens in the load, so `restore_seconds` comes on top

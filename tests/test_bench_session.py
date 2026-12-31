@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -22,7 +23,7 @@ from test_promptdisk import SETUP
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 RELEASE = "runtime-b12110-linux-cuda-12.8-x64"
-SMALL, BIG, EXPERTS = "small:1b", "big:14b", "mix:30b"
+SMALL, BIG, EXPERTS, LOOKER = "small:1b", "big:14b", "mix:30b", "looker:9b"
 TOTAL_MB, IDLE_MB = 12288, 300
 WAIT_SECONDS = 240
 MOST_SECONDS_WITHOUT_A_STEP = 60
@@ -60,10 +61,27 @@ shutil.disk_usage = disk_usage
 """
 
 
+DISK_THAT_CANNOT_BE_READ = """import shutil
+measured = shutil.disk_usage
+def disk_usage(path):
+    if str(path) == {place!r}:
+        raise OSError(5, "Input/output error", str(path))
+    return measured(path)
+shutil.disk_usage = disk_usage
+"""
+
+
 SETTLES_AT_ONCE = """import time
 wait = time.sleep
 time.sleep = lambda seconds: wait(0.1 if seconds == 2 else seconds)
 """
+
+
+def is_a_child_of(session_pid: int, folder: Path) -> bool:
+    try:
+        return int((folder / "stat").read_text().rpartition(")")[2].split()[1]) == session_pid
+    except OSError:
+        return False
 
 
 def answer_of(record: dict) -> dict:
@@ -274,6 +292,23 @@ def test_a_whole_session_measures_each_step_alone_and_leaves_everything_as_it_wa
     assert "What each size can do" in page and f"| {BIG} |" in page and page in said
     assert files() == before and bench.live.launcher.launched == [] and not (bench.tmp_path / "live-state").exists()
     assert bench.is_as_it_was()
+
+
+@pytest.mark.parametrize("model, extra_args, says", [
+    (LOOKER, {}, True), (BIG, {BIG: ["--spec-type", "ngram-simple"]}, False)], ids=["reads pictures", "set by hand"])
+def test_a_model_auto_leaves_alone_is_measured_when_it_is_named(bench, model, extra_args, says):
+    add_model(bench.store, "looker", "9b", QWEN3, {"blk.0.w": (10, 10)}, projector={"general.architecture": "clip"})
+    bench.settings(extra_args=extra_args)
+    before = bench.live_config.read_bytes()
+    code, said = bench.run("--steps", "guess", models=model)
+    record = bench.records()[f"guess:{model}"]
+    assert code == 0 and record["status"] == "done" and record["verdict"]["passes"], said
+    assert record["verdict"]["setting"]["speculative"][model]["spec_type"].startswith("ngram-")
+    assert ("only text answers were measured, pictures were not" in record["verdict"]["why"]) is says
+    assert ("pictures were not" in (bench.folder / "table.md").read_text()) is says
+    guessed = [launch["arguments"].count("--spec-type") for launch in bench.launches()]
+    assert guessed == [0, 1, 1] * 18 and bench.live_config.read_bytes() == before
+    assert bench.live.launcher.launched == [] and bench.is_as_it_was()
 
 
 def test_the_expert_cache_is_compared_off_against_the_sizes(bench):
@@ -635,6 +670,19 @@ def test_no_step_starts_on_a_disk_that_is_too_full(bench, name, keeps, limit):
     assert bench.launches() == [] and bench.is_as_it_was()
 
 
+@pytest.mark.parametrize("name", ["folder", "store", "system"])
+def test_no_step_starts_on_a_disk_that_cannot_be_read(bench, name):
+    unreadable = place_of(bench, name)
+    bench.folder.mkdir()
+    bench.at_start_of_python(DISK_THAT_CANNOT_BE_READ.format(place=str(unreadable)))
+    told = f"the disk of {unreadable} cannot be read ([Errno 5] Input/output error: '{unreadable}')"
+    code, said = bench.run("--dry-run", "--steps", "sizes")
+    assert code == 0 and f"the session would not start a step now: {told}" in said, said
+    code, said = bench.run("--steps", "sizes")
+    assert code == 3 and f"stopped: {told} (before sizes:{SMALL})" in said and "Traceback" not in said, said
+    assert bench.launches() == [] and bench.is_as_it_was()
+
+
 def test_a_session_runs_beside_a_small_system_disk(bench):
     bench.disk(5670, SYSTEM)
     code, said = bench.run("--steps", "sizes")
@@ -731,6 +779,26 @@ def test_a_guard_without_a_slice_starts_as_before(monkeypatch, value):
     guard = session.Guard("no such token")
     guard.dismiss()
     assert guard.process.returncode == 0
+
+
+def test_nothing_the_session_starts_leaves_a_core_dump(bench):
+    bench.runtime(waits=100)
+    most = resource.getrlimit(resource.RLIMIT_CORE)[1]
+    assert most != 0, "this machine allows no core dump at all, so the test would show nothing"
+    bench.at_start_of_python(f"import resource\nif 'session.py' in ' '.join(__import__('sys').orig_argv):\n"
+                             f"    resource.setrlimit(resource.RLIMIT_CORE, ({most}, {most}))\n")
+    limits_of_runtimes, runtime = bench.tmp_path / "limits", bench.tmp_path / RELEASE / "arty-runtime-server"
+    runtime.write_text(runtime.read_text().replace("exec ", f'echo "$1 $(ulimit -c) $(ulimit -Hc)" >> {limits_of_runtimes}\nexec '))
+    process = bench.start("--steps", "guess")
+    bench.wait_for_launch()
+    children = [int(folder.name) for folder in Path("/proc").glob("[0-9]*") if is_a_child_of(process.pid, folder)]
+    limits = {Path(f"/proc/{pid}/cmdline").read_text(): resource.prlimit(pid, resource.RLIMIT_CORE) for pid in children}
+    process.send_signal(signal.SIGINT)
+    bench.finish(process)
+    for program in ("session_guard.py", "arty_engine\0--config", "guess-test"):
+        assert [limit for command, limit in limits.items() if program in command] == [(0, 0)], program
+    asked = [line.split() for line in limits_of_runtimes.read_text().splitlines()]
+    assert asked[0] == ["--help", "0", "0"] and len(asked) > 1 and all(limit == ["0", "0"] for _, *limit in asked)
 
 
 def test_a_killed_runtime_is_loaded_again_by_the_engine_and_nothing_is_left(bench):
@@ -839,6 +907,17 @@ def test_a_disk_without_room_is_told_in_a_sentence(bench, step, most_bytes, file
     assert code == 3 and "Traceback" not in said, said
     assert f"stopped: {bench.folder / file} cannot be written or read (File too large). The same command goes on from here" in said, said
     assert bench.is_as_it_was()
+
+
+@pytest.mark.parametrize("inside", ["", "session"])
+@pytest.mark.parametrize("options", [(), ("--dry-run",)], ids=["start", "dry run"])
+def test_a_folder_behind_a_broken_link_is_told_in_a_sentence(bench, options, inside):
+    link, gone = bench.tmp_path / "link", bench.tmp_path / "gone"
+    link.symlink_to(gone)
+    bench.folder = link / inside
+    code, said = bench.run("--steps", "sizes", *options)
+    assert (code, said) == (2, f"not started: {link} is a link to {gone}, which is not there; make that folder or name another --folder\n")
+    assert not gone.exists() and bench.launches() == []
 
 
 def test_a_folder_that_cannot_be_made_is_told_in_a_sentence(bench):

@@ -41,7 +41,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if SLOW_PATH and self.path == SLOW_PATH:
-            time.sleep(60)
+            Path(os.environ["FAKE_ROOT"], "slow-step-reached").touch()
+            time.sleep(180)
         on_cpu = (body.get("options") or {}).get("num_gpu") == 0
         kind = "cpu" if on_cpu else "big" if "Big" in body.get("model", "") else "card"
         if self.path == "/api/pull":
