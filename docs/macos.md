@@ -46,7 +46,8 @@ To use a runtime you have already, set `runner_binary` to its server. When the b
 macOS marks files that a browser downloads and does not start marked programs that Apple has not checked. The engine's
 own download and unpacking set no such mark, so a runtime from `runtime install` needs nothing more, also when the zip itself
 came from a browser. Nothing is switched off in the system for that. A runtime you unpacked yourself can carry the mark;
-`python3 -m arty_engine check` then says so and names the step. Take it only when you trust where the files came from:
+`python3 -m arty_engine check` then says so and names the step, unless you have allowed the runtime in the
+settings of macOS. Take it only when you trust where the files came from:
 
 ```bash
 xattr -dr com.apple.quarantine <folder of the runtime>

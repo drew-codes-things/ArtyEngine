@@ -38,8 +38,8 @@ def test_the_check_on_a_mac_says_how_to_get_a_runtime(monkeypatch, tmp_path, own
     assert f"runtime install --platform {platform} --dir {tmp_path}/runtime" in found.text
 
 
-def marked(*files: Path) -> System:
-    known = {("/usr/bin/xattr", "-p", "com.apple.quarantine", str(file)): QUARANTINE_MARK for file in files}
+def marked(*files: Path, mark: str = QUARANTINE_MARK) -> System:
+    known = {("/usr/bin/xattr", "-p", "com.apple.quarantine", str(file)): mark for file in files}
     return System(MAC, "arm64", known.get)
 
 
@@ -50,6 +50,15 @@ def test_the_check_says_how_to_take_the_mark_off_a_downloaded_runtime_and_does_n
     assert found.state == "missing" and found.text.endswith(f"xattr -dr com.apple.quarantine '{folder}'")
     assert not (tmp_path / "started").exists()
     assert runtime_line(monkeypatch, marked(), folder, "metal").state == "ok"
+
+
+@pytest.mark.parametrize(("mark", "state"), [
+    ("00c3;65a1b2c3;Safari;", "ok"), ("01c1;65a1b2c3;Safari;", "ok"), ("0081;65a1b2c3;Safari;", "missing"), ("nonsense", "missing"),
+    (";;", "missing")], ids=["approved", "approved with another flag", "not approved", "no flags", "empty flags"])
+def test_the_check_lets_a_download_pass_that_the_owner_approved(monkeypatch, tmp_path, mark, state):
+    put_server(tmp_path / "runtime", VERSION_ANSWER)
+    own = marked(tmp_path / "runtime" / "server", mark=mark)
+    assert runtime_line(monkeypatch, own, tmp_path / "runtime", "metal").state == state
 
 
 def test_the_check_names_a_library_the_loader_of_a_mac_misses(monkeypatch, tmp_path):

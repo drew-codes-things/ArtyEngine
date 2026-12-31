@@ -10,6 +10,8 @@ CHIP_NAME = (*SYSCTL, "machdep.cpu.brand_string")
 MEMORY_PAGES = ("/usr/bin/vm_stat",)
 QUARANTINE = "com.apple.quarantine"
 QUARANTINE_OF = ("/usr/bin/xattr", "-p", QUARANTINE)
+QUARANTINE_FLAGS = re.compile(r"[0-9a-fA-F]{1,8}(?=;)")
+APPROVED_BY_THE_OWNER = 0x40
 NUMBER = r"[0-9]{1,15}"
 PAGE_SIZE = re.compile(rf"\(page size of (?!0)({NUMBER}) bytes\)")
 PAGE_COUNT = re.compile(rf'^"?([^":]+)"?:\s+({NUMBER})\.?\s*$', re.MULTILINE)
@@ -56,4 +58,8 @@ def chip_name() -> str:
 
 
 def is_quarantined(file: Path) -> bool:
-    return system.current().is_mac and bool(system.current().ask((*QUARANTINE_OF, str(file))))
+    mark = system.current().is_mac and system.current().ask((*QUARANTINE_OF, str(file)))
+    if not mark:
+        return False
+    flags = QUARANTINE_FLAGS.match(mark)
+    return flags is None or not int(flags[0], 16) & APPROVED_BY_THE_OWNER
