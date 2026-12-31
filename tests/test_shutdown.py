@@ -197,7 +197,7 @@ def test_a_second_signal_ends_a_runtime_that_is_slow_to_stop(tmp_path, stopping_
 
 STARTS_LISTENING_LATE = """import sys, time
 from arty_engine import cli, server
-server.EngineServer.__init__ = lambda *_: time.sleep(120)
+server.EngineServer.__init__ = lambda *_: [time.sleep(0.05) for _ in range(2400)]
 sys.argv[0] = "arty-engine"
 cli.entry()
 """
