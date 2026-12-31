@@ -230,7 +230,8 @@ def test_a_refusal_of_a_remote_server_never_says_the_prompt_is_too_long(running,
 
 @pytest.mark.parametrize("path", ["/srv/x/model.gguf", "C:\\models\\x", "C:/models/x", "file:/srv/x", "~/x", "../x", "srv/x/model.gguf",
                                   "home/drew/m.bin", "home/drew/model", "models/m.safetensors", "10.0.0.5:8000/x", "10.0.0.5",
-                                  "drew@10.0.0.5/x", "far.example:8000/x"])
+                                  "drew@10.0.0.5/x", "far.example:8000/x", "home/drew", "home/model", "users/drew", "data/models/drew/m",
+                                  "x/far.example:8000/y"])
 @pytest.mark.parametrize("name", ["id", "model"])
 def test_a_path_in_a_name_beside_an_error_reaches_no_client(name, path):
     beside = {name: path, "response": {name: path, "status": "failed"}, "message": {name: path, "role": "assistant"}}
@@ -239,7 +240,7 @@ def test_a_path_in_a_name_beside_an_error_reaches_no_client(name, path):
 
 
 @pytest.mark.parametrize("name", [MODEL, "remote/far/x-1.5", "example.com/org/Model-GGUF:Q4_K_M", "chatcmpl-1", "msg_01",
-                                  "@cf/meta/llama", "owner/model:tag", "home/model", "m-1.2.3.4", "owner/model:7"])
+                                  "@cf/meta/llama", "owner/model:tag", "remote/home/model", "data/model", "m-1.2.3.4", "owner/model:7"])
 def test_a_plain_name_beside_an_error_is_kept(name):
     told = json.loads(errors_scrubbed(json.dumps({"id": name, "model": name, "error": "broke"})))
     assert told == {"id": name, "model": name, "error": MODEL_FAILED}
