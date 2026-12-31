@@ -866,6 +866,17 @@ def test_a_disk_without_room_is_told_in_a_sentence(bench, step, most_bytes, file
     assert bench.is_as_it_was()
 
 
+@pytest.mark.parametrize("inside", ["", "session"])
+@pytest.mark.parametrize("options", [(), ("--dry-run",)], ids=["start", "dry run"])
+def test_a_folder_behind_a_broken_link_is_told_in_a_sentence(bench, options, inside):
+    link, gone = bench.tmp_path / "link", bench.tmp_path / "gone"
+    link.symlink_to(gone)
+    bench.folder = link / inside
+    code, said = bench.run("--steps", "sizes", *options)
+    assert (code, said) == (2, f"not started: {link} is a link to {gone}, which is not there; make that folder or name another --folder\n")
+    assert not gone.exists() and bench.launches() == []
+
+
 def test_a_folder_that_cannot_be_made_is_told_in_a_sentence(bench):
     bench.folder = Path("/proc/no-such-folder")
     code, said = bench.run("--steps", "sizes")

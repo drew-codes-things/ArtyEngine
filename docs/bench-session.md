@@ -31,7 +31,7 @@ file or folder, and `--system-prompt` and `--support` name your own. Run it as t
    ```
 
 4. Read `table.md` in the folder. A folder inside the live service's store or state is refused, and so is one
-   in which a file or folder of the session is a link. State folders are removed only when `made-folders.json` says a session made them.
+   in which a file or folder of the session is a link, or one behind a link to a place that is not there. State folders are removed only when `made-folders.json` says a session made them.
    `results.json` holds every number, and `logs/` what each step said.
 
 With `api_keys` on the live service, put a key in `ARTY_ENGINE_KEY`; it is only used to ask whether the service is in use.

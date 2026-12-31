@@ -412,6 +412,8 @@ def live_address(listen: str) -> str:
 
 
 def folder_problem(folder: Path, live) -> str:
+    if broken := next((place for place in (folder, *folder.parents) if place.is_symlink() and not place.exists()), None):
+        return f"{broken} is a link to {os.readlink(broken)}, which is not there; make that folder or name another --folder"
     if linked := next((folder / name for name in WRITTEN_BY_THE_SESSION if (folder / name).is_symlink()), None):
         return f"{linked} is a link, and the session only writes in its own folder"
     asked, own = folder.resolve(), [Path(place).resolve() for place in (*live.roots, live.state_dir)]
