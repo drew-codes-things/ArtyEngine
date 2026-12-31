@@ -178,6 +178,7 @@ LAYERS_FLAGS = ("-ngl", "--gpu-layers", "--n-gpu-layers")
 FIT_FLAGS = ("-fit", "--fit")
 AUTO_LAYERS = ("auto", "-1")
 FIT_OFF = ("off", "disabled", "false", "0")
+THREAD_SETTINGS = ("threads", "prompt_threads")
 BY_HAND_SETTINGS = ("gpu_layers", "tensor_split", "tensor_overrides", "cpu_moe", "cpu_moe_layers", "kv_offload")
 MOST_AUTO_SLOTS = 4
 FEWER_AUTO_SLOTS = (2, 1)
@@ -348,6 +349,10 @@ class LaunchPlan:
     @property
     def weight_files(self) -> list[Path]:
         return [path for path in (self.model.model_path, self.model.projector_path, self.draft_path) if path]
+
+
+def without_threads(settings: dict) -> dict:
+    return {key: value for key, value in settings.items() if key not in THREAD_SETTINGS}
 
 
 def without_expert_cache(settings: dict) -> dict:
@@ -638,8 +643,10 @@ def start_settings(config: Config, backend_name: str, plan: LaunchPlan) -> str:
 
 
 def ram_settings(config: Config, backend_name: str, plan: LaunchPlan) -> tuple:
-    at_any_context = replace(plan, ctx=0, thread_choice=ThreadChoice(RUNTIME_DEFAULT))
-    return launch_fingerprint(config, at_any_context, backend_name), plan.load_choice.mode, plan.card_shares
+    at_any_context_and_threads = replace(
+        plan, ctx=0, thread_choice=ThreadChoice(RUNTIME_DEFAULT), settings=without_threads(plan.settings),
+        load_options=without_threads(plan.load_options), tuned=replace(plan.tuned, settings=without_threads(plan.tuned.settings)))
+    return launch_fingerprint(config, at_any_context_and_threads, backend_name), plan.load_choice.mode, plan.card_shares
 
 
 def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) -> list[str]:

@@ -11,12 +11,15 @@ from arty_engine.loadmode import DIRECT, LOCKED, MAPPED
 from arty_engine.runner import FOREVER, LEAST_RUNTIME_RAM_MB, LOADED, NO_ROOM, RUNTIME_RAM_MB, TunedChoice, runtime_ram_mb
 from fake_runner import FakeLauncher
 from test_load_modes import ANSWER, make_pool, remember
+from test_processor_wiring import hybrid
 
 LARGE, SMALL, EMBEDDER, LOOKER = "qwen3:14b", "untemplated:latest", "nomic-embed-text:latest", "looker:9b"
 LIMIT_MB, ENGINE_MB, SMALL_RUNTIME_MB = 6500, 100, 3230
 CACHE_MB = 1024
 BIG_FILE_MB, ROOMY_CARD_MB = 16000, 100000
 CHAT_MB, EMBEDDER_MB, ONE_MODEL_AND_A_SMALL_ONE_MB = 3100, 500, 5120
+ONE_BIG_MODEL_MB = 18500
+BESIDE_TWO_SMALL_ONES = {"limit_mb": ONE_BIG_MODEL_MB, "big": (LARGE,), "taken_mb": {LARGE: 16500, SMALL: 1200, EMBEDDER: 1200}}
 
 
 class Machine:
@@ -365,3 +368,32 @@ def test_an_extra_runtime_counts_in_full_at_its_first_load_however_small_the_mod
     assert machine.pool.ram_needed_mb(plan) == LEAST_RUNTIME_RAM_MB + CACHE_MB
     machine.pool.extras.is_extra = lambda name: True
     assert machine.pool.ram_needed_mb(plan) == RUNTIME_RAM_MB + CACHE_MB
+
+
+def save_tuning(machine, settings: dict) -> None:
+    machine.pool.processor = hybrid()
+    key = machine.pool._tuning_key(machine.pool.plan(machine.store.get(LARGE), None))
+    machine.pool.tuning.note_winner(key, {"model": LARGE, "settings": settings, "why": "made up"})
+
+
+def test_a_model_kept_off_the_card_by_hand_still_needs_its_memory_after_a_tuning_of_its_threads(machine_with):
+    machine = machine_with(**BESIDE_TWO_SMALL_ONES, model_settings={LARGE: {"gpu_layers": 0, "load_mode": DIRECT}})
+    machine.load_once(LARGE)
+    machine.pool.unload(LARGE)
+    save_tuning(machine, {"threads": 2})
+    for name in (SMALL, EMBEDDER, LARGE):
+        machine.load_once(name)
+    assert machine.loaded == [LARGE] and machine.pool.runners[LARGE].plan.tuned.settings == {"threads": 2}
+
+
+def has_tuned_threads(machine) -> dict:
+    save_tuning(machine, {"threads": 2})
+    return {}
+
+
+@pytest.mark.parametrize("change", [has_tuned_threads, lambda machine: {"threads": 3}, lambda machine: {"prompt_threads": 3}])
+def test_a_measured_load_counts_whatever_the_threads_are(machine_with, change):
+    machine = machine_with(taken_mb={LARGE: 1300}, model_settings={LARGE: {"gpu_layers": 0}})
+    machine.load_once(LARGE)
+    asked = change(machine)
+    assert machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(LARGE), None, load_options=asked)) == 1300 + CACHE_MB
