@@ -319,7 +319,7 @@ class Session:
             log.unlink(missing_ok=True)
         with open(output, "xb") as out, open(errors, "ab" if errors == output else "xb") as err:
             return subprocess.Popen(command, cwd=REPOSITORY, env=own_environment(self.token), stdin=subprocess.DEVNULL, stdout=out,
-                                    stderr=err, start_new_session=True, preexec_fn=leave_no_core_dump)
+                                    stderr=err, start_new_session=True)
 
     def _wait_until_ready(self, engine: subprocess.Popen, url: str, log: Path) -> None:
         ends = time.monotonic() + READY_SECONDS
@@ -494,6 +494,7 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     arguments = parser().parse_args()
+    leave_no_core_dump()
     for name in ("live_config", "support", "system_prompt", "tools", "edit_tools", "folder"):
         setattr(arguments, name, os.path.abspath(getattr(arguments, name)))
     if arguments.short:

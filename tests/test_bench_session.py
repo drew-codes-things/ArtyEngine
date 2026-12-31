@@ -77,10 +77,9 @@ time.sleep = lambda seconds: wait(0.1 if seconds == 2 else seconds)
 """
 
 
-def is_the_measuring_child(folder: Path, session_pid: int) -> bool:
+def is_a_child_of(session_pid: int, folder: Path) -> bool:
     try:
-        parent = int((folder / "stat").read_text().rpartition(")")[2].split()[1])
-        return parent == session_pid and "bench.py" in (folder / "cmdline").read_text()
+        return int((folder / "stat").read_text().rpartition(")")[2].split()[1]) == session_pid
     except OSError:
         return False
 
@@ -788,14 +787,18 @@ def test_nothing_the_session_starts_leaves_a_core_dump(bench):
     assert most != 0, "this machine allows no core dump at all, so the test would show nothing"
     bench.at_start_of_python(f"import resource\nif 'session.py' in ' '.join(__import__('sys').orig_argv):\n"
                              f"    resource.setrlimit(resource.RLIMIT_CORE, ({most}, {most}))\n")
-    process = bench.start("--steps", "sizes")
-    runtime = bench.wait_for_launch()["pid"]
-    engine = int(Path(f"/proc/{runtime}/stat").read_text().rpartition(")")[2].split()[1])
-    measuring = [int(folder.name) for folder in Path("/proc").glob("[0-9]*") if is_the_measuring_child(folder, process.pid)]
-    limits = {pid: resource.prlimit(pid, resource.RLIMIT_CORE) for pid in (runtime, engine, *measuring)}
+    limits_of_runtimes, runtime = bench.tmp_path / "limits", bench.tmp_path / RELEASE / "arty-runtime-server"
+    runtime.write_text(runtime.read_text().replace("exec ", f'echo "$1 $(ulimit -c) $(ulimit -Hc)" >> {limits_of_runtimes}\nexec '))
+    process = bench.start("--steps", "guess")
+    bench.wait_for_launch()
+    children = [int(folder.name) for folder in Path("/proc").glob("[0-9]*") if is_a_child_of(process.pid, folder)]
+    limits = {Path(f"/proc/{pid}/cmdline").read_text(): resource.prlimit(pid, resource.RLIMIT_CORE) for pid in children}
     process.send_signal(signal.SIGINT)
     bench.finish(process)
-    assert len(limits) == 3 and set(limits.values()) == {(0, 0)}
+    for program in ("session_guard.py", "arty_engine\0--config", "guess-test"):
+        assert [limit for command, limit in limits.items() if program in command] == [(0, 0)], program
+    asked = [line.split() for line in limits_of_runtimes.read_text().splitlines()]
+    assert asked[0] == ["--help", "0", "0"] and len(asked) > 1 and all(limit == ["0", "0"] for _, *limit in asked)
 
 
 def test_a_killed_runtime_is_loaded_again_by_the_engine_and_nothing_is_left(bench):

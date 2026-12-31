@@ -20,7 +20,7 @@ def test_model_written_code_runs_as_a_throwaway_user_without_network_or_secrets(
     assert command[:2] == ["systemd-run", "--wait"] and "--pipe" in command
     properties = property_values(command)
     for expected in ("DynamicUser=yes", "PrivateNetwork=yes", "ProtectSystem=strict", "ProtectHome=yes",
-                     "InaccessiblePaths=/srv/ai", "NoNewPrivileges=yes",
+                     "InaccessiblePaths=/srv/ai", "NoNewPrivileges=yes", "LimitCORE=0",
                      f"BindReadOnlyPaths=/run/arty-bench-checks/abc:{bench.SANDBOX_FOLDER}"):
         assert expected in properties
     assert command[-4:] == [sys.executable, "-E", "-s", "check.py"]
