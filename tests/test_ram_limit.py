@@ -1,27 +1,34 @@
 import logging
+import os
 
 import pytest
 
-from arty_engine.gpu import GpuMemory
-from arty_engine.runner import FOREVER, LOADED, NO_ROOM, RUNTIME_RAM_MB
+from arty_engine.gpu import MIB, GpuMemory
+from arty_engine.runner import FOREVER, LEAST_RUNTIME_RAM_MB, LOADED, NO_ROOM, RUNTIME_RAM_MB, runtime_ram_mb
 from fake_runner import FakeLauncher
 from test_load_modes import ANSWER, make_pool
 
 LARGE, SMALL, EMBEDDER, LOOKER = "qwen3:14b", "untemplated:latest", "nomic-embed-text:latest", "looker:9b"
 LIMIT_MB, ENGINE_MB, SMALL_RUNTIME_MB = 6500, 100, 3230
 CACHE_MB = 1024
+BIG_FILE_MB, ROOMY_CARD_MB = 16000, 100000
+CHAT_MB, EMBEDDER_MB, ONE_MODEL_AND_A_SMALL_ONE_MB = 3100, 500, 5120
 
 
 class Machine:
-    def __init__(self, tmp_path, limit_mb: int | None = LIMIT_MB, runtime_mb: int = SMALL_RUNTIME_MB, **settings):
+    def __init__(self, tmp_path, limit_mb: int | None = LIMIT_MB, runtime_mb: int = SMALL_RUNTIME_MB, big: tuple = (LARGE, SMALL, LOOKER),
+                 taken_mb: dict | None = None, **settings):
         self.launcher = FakeLauncher(ANSWER)
-        self.limit_mb, self.runtime_mb = limit_mb, runtime_mb
-        self.pool, self.store, _ = make_pool(tmp_path, launcher=self.launcher, gpu_backend="cuda", **settings)
+        self.limit_mb, self.runtime_mb, self.taken_mb = limit_mb, runtime_mb, taken_mb or {}
+        self.pool, self.store, _ = make_pool(tmp_path, launcher=self.launcher, gpu_backend="cuda", free_mb=ROOMY_CARD_MB, **settings)
+        for name in big:
+            os.truncate(self.store.get(name).model_path, BIG_FILE_MB * MIB)
         self.pool.ram_under_limit = self.room_mb
 
     def room_mb(self) -> int | None:
-        running = sum(process.returncode is None for process in self.launcher.launched)
-        return None if self.limit_mb is None else max(0, self.limit_mb - ENGINE_MB - running * self.runtime_mb)
+        running = [process.arguments[process.arguments.index("-a") + 1] for process in self.launcher.launched if process.returncode is None]
+        used_mb = sum(self.taken_mb.get(name, self.runtime_mb) for name in running)
+        return None if self.limit_mb is None else max(0, self.limit_mb - ENGINE_MB - used_mb)
 
     def load(self, name: str, **request):
         return self.pool.acquire(self.store.get(name), None, **request)[0]
@@ -112,7 +119,8 @@ def test_a_model_alone_loads_however_low_the_limit_is(machine_with):
 
 
 def needed_beside_the_runtime(machine, name: str, **changes) -> int:
-    return machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(name), 1024, **changes)) - RUNTIME_RAM_MB
+    plan = machine.pool.plan(machine.store.get(name), 1024, **changes)
+    return machine.pool.ram_needed_mb(plan) - runtime_ram_mb(plan)
 
 
 @pytest.mark.parametrize("extra_args, cache_mb", [([], 512), (["--cache-ram", "300"], 300), (["-cram=0"], 0), (["-cram", "-1"], CACHE_MB)])
@@ -131,3 +139,76 @@ def test_what_does_not_go_on_the_card_counts(machine_with):
     assert needed_beside_the_runtime(machine, LARGE, cpu_only=True) == CACHE_MB + whole_mb
     machine.pool.memories = lambda: [GpuMemory(total_mb=whole_mb, used_mb=40)]
     assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + 40
+
+
+@pytest.mark.parametrize("asked", [{}, {"cpu_only": True}], ids=["on the card", "on the processor"])
+@pytest.mark.parametrize("first, second", [(SMALL, EMBEDDER), (EMBEDDER, SMALL)])
+def test_a_chat_and_an_embedder_that_fit_stay_together_however_they_take_turns(machine_with, asked, first, second):
+    machine = machine_with(limit_mb=ONE_MODEL_AND_A_SMALL_ONE_MB, big=(), taken_mb={SMALL: CHAT_MB, EMBEDDER: EMBEDDER_MB})
+    for name in (first, second) * 3:
+        machine.load_once(name, **(asked if name == SMALL else {}))
+    assert machine.loaded == [first, second] and machine.pool.evictions == 0
+
+
+def test_models_the_estimate_parted_stay_together_once_they_were_measured(machine_with):
+    machine = machine_with(limit_mb=4500, runtime_mb=1000)
+    machine.load_once(SMALL)
+    machine.load_once(LARGE)
+    assert machine.loaded == [LARGE]
+    for name in (SMALL, LARGE) * 3:
+        machine.load_once(name)
+    assert machine.loaded == [LARGE, SMALL] and machine.pool.evictions == 1
+
+
+def test_two_big_models_never_run_together_however_often_they_take_turns(machine_with):
+    machine = machine_with()
+    for name in (SMALL, LARGE) * 3:
+        machine.load_once(name)
+        assert machine.loaded == [name]
+
+
+def test_what_a_runtime_grew_to_counts_for_its_next_load(machine_with):
+    machine = machine_with(limit_mb=6000, taken_mb={SMALL: 1000, EMBEDDER: EMBEDDER_MB}, cache_ram_mb=0)
+    machine.load_once(SMALL)
+    machine.taken_mb[SMALL] = 5000
+    machine.pool.unload(SMALL)
+    assert machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(SMALL), None)) == 5000
+    machine.load_once(EMBEDDER)
+    machine.load_once(SMALL)
+    assert machine.loaded == [SMALL]
+
+
+def needed_mb(machine, name: str, ctx: int | None = None) -> int:
+    return machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(name), ctx))
+
+
+def test_a_measured_load_holds_for_its_context_and_smaller_ones(machine_with):
+    machine = machine_with(taken_mb={LARGE: 1300})
+    machine.pool.release(machine.pool.acquire(machine.store.get(LARGE), 8192)[0], FOREVER)
+    machine.pool.unload(LARGE)
+    assert [needed_mb(machine, LARGE, ctx) for ctx in (4096, 8192, 16384)] == [1300 + CACHE_MB, 1300 + CACHE_MB, RUNTIME_RAM_MB + CACHE_MB]
+
+
+def test_what_no_longer_goes_on_the_card_counts_beside_a_measured_load(machine_with):
+    machine = machine_with(taken_mb={LARGE: 1300})
+    machine.load_once(LARGE)
+    machine.pool.unload(LARGE)
+    plan = machine.pool.plan(machine.store.get(LARGE), None)
+    machine.pool.memories = lambda: [GpuMemory(total_mb=machine.pool.full_estimate_mb(plan), used_mb=700)]
+    assert machine.pool.ram_needed_mb(plan) == 1300 + CACHE_MB + 700
+
+
+def test_a_load_beside_a_running_answer_is_not_taken_as_measured(machine_with):
+    machine = machine_with(limit_mb=20000)
+    before = needed_mb(machine, LARGE)
+    machine.load(SMALL)
+    machine.load_once(LARGE)
+    assert needed_mb(machine, LARGE) == before
+
+
+@pytest.mark.parametrize("file_mb, runtime_mb", [(0, LEAST_RUNTIME_RAM_MB), (4096, 1024), (BIG_FILE_MB, RUNTIME_RAM_MB)])
+def test_the_runtime_of_a_smaller_file_is_taken_to_need_less(machine_with, file_mb, runtime_mb):
+    machine = machine_with(big=())
+    if file_mb:
+        os.truncate(machine.store.get(LARGE).model_path, file_mb * MIB)
+    assert runtime_ram_mb(machine.pool.plan(machine.store.get(LARGE), 1024)) == runtime_mb

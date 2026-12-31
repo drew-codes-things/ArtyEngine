@@ -272,9 +272,13 @@ the card's memory. Without such a limit nothing is unloaded for this reason.
 - **What is used** is read from the control group: the engine and all its runtimes together. Files the kernel only keeps in
   memory, such as the model files, don't count, because the kernel drops them before it kills anything. 10 percent of
   what is left, at least 512 MiB, is kept free.
-- **What the new model needs** is an estimate: 2048 MiB for its runtime, its prompt cache (`cache_ram_mb`, or `--cache-ram` in
-  its `extra_args`; none for an embedding model), and the part of the model that does not go onto the card. The 2048 MiB
-  come from a 27B model whose runtime had 3.1 GB of its own with a prompt cache of 1 GB.
+- **What the new model needs** is an estimate at its first load: 512 MiB and an eighth of its files for its runtime, at most
+  2048 MiB, its prompt cache (`cache_ram_mb`, or `--cache-ram` in its `extra_args`; none for an embedding model), and the
+  part of the model that does not go onto the card. The 2048 MiB come from a 27B model whose runtime had 3.1 GB of its own
+  with a prompt cache of 1 GB. An [extra runtime](#extra-runtimes) always counts with 2048 MiB at its first load.
+- **After a load** the engine knows what the runtime really took under the limit, and goes by that and the prompt cache, or
+  by what the runtime had grown to when it was unloaded, if that was more. This holds until the engine restarts, for the
+  same settings and the same or a smaller context. It is only measured while no other model answers.
 - **What stays**: a model that is answering or has a request waiting, and the `main_model` when the new model is the smaller
   one. The new model is not refused and does not wait for them. It loads beside them, and the log says that the memory
   is short.

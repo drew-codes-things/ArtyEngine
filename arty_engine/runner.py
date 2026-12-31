@@ -98,6 +98,8 @@ CARD_VARIABLE_PREFIXES = ("CUDA_", "HIP_", "ROCR_", "HSA_")
 DRAFT_DID_NOT_LOAD = "the model did not load with its measured draft model; the engine log has the details"
 DIED_FOR_THIS_REQUEST = "the runtime died with its measured draft model during the request this start answers"
 RUNTIME_RAM_MB = 2048
+LEAST_RUNTIME_RAM_MB = 512
+WEIGHTS_PER_RUNTIME_RAM = 8
 CACHE_RAM_FLAGS = ("--cache-ram", "-cram")
 CHECK_HINT = "python3 -m arty_engine check, run on the engine's machine with its settings file, says what is missing"
 
@@ -396,6 +398,22 @@ class CardReadings:
     by_process: dict[int, dict[str, int]]
 
 
+@dataclass(frozen=True)
+class RamReading:
+    room_mb: int | None
+    idle_since: dict[int, float] | None
+
+    def taken_until(self, later: "RamReading") -> int | None:
+        is_known = None not in (self.room_mb, later.room_mb, self.idle_since)
+        return self.room_mb - later.room_mb if is_known and self.idle_since == later.idle_since else None
+
+
+@dataclass(frozen=True)
+class MeasuredRam:
+    needed_mb: int
+    off_the_card_mb: int
+
+
 @dataclass
 class Runner:
     plan: LaunchPlan
@@ -590,6 +608,11 @@ def prompt_cache_mb(config: Config, plan: LaunchPlan) -> int:
     return Config.cache_ram_mb if has_no_limit else most_mb
 
 
+def runtime_ram_mb(plan: LaunchPlan) -> int:
+    weights_mb = sum(path.stat().st_size for path in plan.weight_files) // gpu.MIB
+    return min(RUNTIME_RAM_MB, LEAST_RUNTIME_RAM_MB + weights_mb // WEIGHTS_PER_RUNTIME_RAM)
+
+
 def launch_fingerprint(config: Config, plan: LaunchPlan, backend_name: str) -> str:
     without_timed_mode = replace(plan, load_choice=LoadChoice(plan.load_choice.why), slot_dir=None)
     arguments = build_arguments(config, without_timed_mode, 0)
@@ -654,6 +677,7 @@ class RunnerPool:
         self.card_metrics = card_metrics or partial(gpu.card_metrics, self.backend.memory_backend)
         self.ram = ram or gpu.host_memory_available_mb
         self.ram_under_limit = gpu.room_before_the_kernel_kills_mb
+        self.measured_ram: dict[tuple, dict[int, MeasuredRam]] = {}
         self.processor = processor or read_processor()
         self.process_memory = partial(gpu.memory_by_process, self.backend.name)
         self.process_memory_by_card = partial(gpu.memory_by_process_and_card, self.backend.name)
@@ -2670,7 +2694,41 @@ class RunnerPool:
         return max(spilled_mb, experts_in_ram_mb(plan, int(plan.model.gguf.expert_bytes / gpu.MIB)) or 0)
 
     def ram_needed_mb(self, plan: LaunchPlan) -> int:
-        return RUNTIME_RAM_MB + prompt_cache_mb(self.config, plan) + self._part_in_ram_mb(plan)
+        measured, off_the_card_mb = self._measured_ram(plan), self._part_in_ram_mb(plan)
+        if measured:
+            return measured.needed_mb + max(0, off_the_card_mb - measured.off_the_card_mb)
+        runtime_mb = RUNTIME_RAM_MB if self.extras.is_extra(plan.runtime_name) else runtime_ram_mb(plan)
+        return runtime_mb + prompt_cache_mb(self.config, plan) + off_the_card_mb
+
+    def _measured_ram(self, plan: LaunchPlan) -> MeasuredRam | None:
+        with self.state:
+            by_context = self.measured_ram.get(replace(plan, ctx=0).key, {})
+            return by_context.get(min((ctx for ctx in by_context if ctx >= plan.ctx), default=None))
+
+    def _ram_beside(self, runner: Runner | None = None) -> RamReading:
+        room_mb = self.ram_under_limit()
+        if room_mb is None:
+            return RamReading(None, None)
+        with self.state:
+            others = [other for other in self.started if other is not runner and other.process.poll() is None]
+            is_quiet = not any(other.in_flight for other in others)
+            return RamReading(room_mb, {id(other): other.last_used for other in others} if is_quiet else None)
+
+    def _note_ram_after_start(self, runner: Runner, before: RamReading, off_the_card_mb: int) -> None:
+        taken_mb = before.taken_until(self._ram_beside(runner))
+        if taken_mb is None or runner.plan.purpose == TEST:
+            return
+        needed_mb = max(taken_mb, LEAST_RUNTIME_RAM_MB) + prompt_cache_mb(self.config, runner.plan)
+        with self.state:
+            self.measured_ram.setdefault(replace(runner.plan, ctx=0).key, {})[runner.plan.ctx] = MeasuredRam(needed_mb, off_the_card_mb)
+
+    def _note_ram_after_stop(self, runner: Runner, before: RamReading) -> None:
+        returned_mb = self._ram_beside(runner).taken_until(before)
+        with self.state:
+            by_context = self.measured_ram.get(replace(runner.plan, ctx=0).key, {})
+            measured = by_context.get(runner.plan.ctx)
+            if returned_mb is not None and runner.plan.purpose != TEST and measured:
+                by_context[runner.plan.ctx] = replace(measured, needed_mb=max(measured.needed_mb, returned_mb))
 
     def _may_leave_for(self, plan: LaunchPlan, runner: Runner) -> bool:
         is_larger_main_model = runner.name == self.main_model() and runner.plan.model.size > plan.model.size
@@ -2780,6 +2838,8 @@ class RunnerPool:
             if is_extra and (problem := self.extras.start_problem(plan.runtime_name)):
                 raise LoadError(f"{plan.runtime_name} cannot be started: {problem}")
             self._wait_for_runtimes_that_died()
+            ram_before = self._ram_beside()
+            off_the_card_mb = 0 if ram_before.room_mb is None else self._part_in_ram_mb(plan)
             with self._starting():
                 try:
                     process = launcher(arguments, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=environment, start_new_session=True)
@@ -2798,6 +2858,7 @@ class RunnerPool:
                 runner.log_thread = start_scrubbed_log(process, log_path, api_key)
                 self._wait_until_ready(runner, log_path)
                 self._finish_loading(runner, started, log_path, log_offset)
+                self._note_ram_after_start(runner, ram_before, off_the_card_mb)
                 runner.prompt_launch = self._prompt_launch(plan)
                 slot_is_clean = not restores_prompt or self.prompts.restore(runner, partial(self._check_abandoned, runner))
             except LoadError as error:
@@ -2951,7 +3012,9 @@ class RunnerPool:
             is_asked, runner.asked_to_end = runner.asked_to_end, True
         is_in_the_way = runner.plan.purpose == TEST and self._keeps_a_request_waiting(runner)
         grace_seconds = GRACE_WHILE_A_REQUEST_WAITS_SECONDS if is_in_the_way else STOP_GRACE_SECONDS
+        ram_before = self._ram_beside(runner)
         end_process(runner.process, grace_seconds, self.stop_signals, is_asked)
+        self._note_ram_after_stop(runner, ram_before)
         log.info("unloaded %s", runner.name)
 
     def reap_once(self) -> None:
