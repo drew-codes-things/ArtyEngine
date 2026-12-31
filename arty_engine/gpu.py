@@ -6,7 +6,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import wsl
+from . import mac, system, wsl
 
 SMI_TIMEOUT_SECONDS = 10
 MIB = 1024 * 1024
@@ -540,10 +540,14 @@ def _meminfo_mb(meminfo: Path, key: str) -> int | None:
 
 
 def host_memory_total_mb(meminfo: Path = MEMINFO) -> int | None:
+    if system.current().is_mac:
+        return mac.memory_total_mb()
     return _meminfo_mb(meminfo, "MemTotal")
 
 
 def host_memory_available_mb(meminfo: Path = MEMINFO, cgroup: Path = CGROUP_ROOT, listing: Path = SELF_CGROUP) -> int | None:
+    if system.current().is_mac:
+        return mac.memory_available_mb()
     available = _meminfo_mb(meminfo, "MemAvailable")
     if available is None:
         return None
