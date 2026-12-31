@@ -34,6 +34,7 @@ from arty_engine.store import ModelStore
 from engine_harness import RunningEngine, error_of, http_json
 from extra_helpers import (LAUNCH, SERVER, Served, entry_of, every_pick_counts_as_measured, list_accounts, machine, needs, package_of,
                            tarred)
+from fake_mac import apple_silicon, run_on
 from fake_runner import FakeLauncher
 from fake_store import build_store
 from stand_in_runtime import is_gone, is_listening, kills_take_half_a_second
@@ -288,6 +289,17 @@ def test_a_runtime_on_a_card_reached_through_wsl_keeps_its_libraries_and_nothing
     stand_in.load()
     given = stand_in.start["environment"]
     assert given["LD_LIBRARY_PATH"].split(":")[0] == "/usr/lib/wsl/lib" and "made-up" not in given.values()
+    stand_in.pool.shutdown()
+
+
+def test_a_runtime_on_a_mac_finds_its_libraries_by_the_variable_of_the_system(tmp_path, monkeypatch):
+    for name in ("DYLD_LIBRARY_PATH", "LD_LIBRARY_PATH"):
+        monkeypatch.delenv(name, raising=False)
+    stand_in = StandIn(tmp_path, monkeypatch, "extra-2")
+    run_on(monkeypatch, apple_silicon())
+    stand_in.load()
+    given = stand_in.start["environment"]
+    assert given["DYLD_LIBRARY_PATH"] and "LD_LIBRARY_PATH" not in given
     stand_in.pool.shutdown()
 
 

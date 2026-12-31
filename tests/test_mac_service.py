@@ -20,4 +20,5 @@ def test_the_agent_of_launchd_starts_the_engine_and_never_as_root(tmp_path):
     assert agent["EnvironmentVariables"] == {"ARTY_ENGINE_CONFIG": f"{tmp_path}/arty-engine/engine.json"}
     assert agent["WorkingDirectory"] == f"{tmp_path}/arty-engine/src" and agent["KeepAlive"] == {"SuccessfulExit": False}
     assert agent["StandardOutPath"] == agent["StandardErrorPath"] == f"{tmp_path}/Library/Logs/arty-engine.log"
+    assert agent["ExitTimeOut"] == 90 and "waits 90 seconds" in page
     assert "UserName" not in agent and "sudo" not in page
