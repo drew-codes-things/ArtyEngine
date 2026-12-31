@@ -13,6 +13,7 @@ HIDDEN_DEVICES = {CUDA: HIDDEN_CUDA_DEVICES, ROCM: HIDDEN_ROCM_DEVICES, VULKAN: 
                   CPU: {**HIDDEN_CUDA_DEVICES, **HIDDEN_ROCM_DEVICES}}
 CARD_LIST_VARIABLES = {CUDA: "CUDA_VISIBLE_DEVICES", ROCM: "ROCR_VISIBLE_DEVICES"}
 VARIABLES_THAT_NUMBER_CARDS = {ROCM: ("HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")}
+DEVICE_NAMES = {CUDA: "CUDA", ROCM: "ROCm", VULKAN: "Vulkan"}
 NVIDIA_DEVICE = "dev/nvidia0"
 AMD_COMPUTE_DEVICE = "dev/kfd"
 RENDER_NODES = "dev/dri"
@@ -51,6 +52,9 @@ class Backend:
     @property
     def variables_that_number_cards(self) -> tuple:
         return VARIABLES_THAT_NUMBER_CARDS.get(self.name, ())
+
+    def device_names(self, count: int) -> set[str]:
+        return {f"{DEVICE_NAMES[self.name]}{number}" for number in range(count)} if self.name in DEVICE_NAMES else set()
 
     @property
     def runs_everything_on_the_cpu(self) -> bool:

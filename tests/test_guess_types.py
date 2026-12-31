@@ -174,11 +174,18 @@ def test_a_configured_draft_model_is_compared_and_nothing_is_recorded(tmp_path):
     assert "set by hand wins" in result["why"] and pool.guesses.records.all() == {}
 
 
-def test_a_draft_model_beside_a_speculation_argument_is_not_compared(tmp_path):
+def test_a_draft_model_beside_a_speculation_argument_is_compared_without_the_argument(tmp_path):
     pool, launcher = typed_pool(tmp_path, speculative={MODEL: {"draft": "untemplated"}}, extra_args={MODEL: ["--spec-type", "ngram-mod"]})
-    with pytest.raises(LoadTestRefused, match="extra_args"):
-        compare(pool, MODEL)
-    assert not launcher.launched
+    result = compare(pool, MODEL)
+    assert launched_types(launcher) == ["", "ngram-mod", "draft-simple"] * 6
+    assert all(process.arguments.count(GUESSING) == bool(type_of(process.arguments)) for process in launcher.launched)
+    assert not result["recorded"] and pool.guesses.records.all() == {}
+
+
+def test_the_command_says_that_pictures_were_not_measured(running, capsys):
+    assert cli.run(["guess-test", "looker:9b", "--type", "ngram-mod", "--engine", running.url]) == 0
+    printed = capsys.readouterr().out
+    assert "only text answers were measured, pictures were not" in printed and "code edit: 10.0 tokens/s without, 13.0 with" in printed
 
 
 def test_a_help_read_before_the_types_were_kept_is_read_again_only_for_a_test(tmp_path):

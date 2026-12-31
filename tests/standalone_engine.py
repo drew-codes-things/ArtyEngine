@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import site
 import subprocess
 import sys
 import time
@@ -53,7 +54,8 @@ class StandaloneEngine:
     @property
     def environment(self) -> dict:
         kept = {name: os.environ[name] for name in KEPT_VARIABLES if name in os.environ}
-        return {**kept, "HOME": str(self.home), "TMPDIR": str(self.home), "PYTHONDONTWRITEBYTECODE": "1"}
+        return {**kept, "HOME": str(self.home), "TMPDIR": str(self.home), "PYTHONUSERBASE": site.getuserbase(),
+                "PYTHONDONTWRITEBYTECODE": "1"}
 
     def run(self, *arguments: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-m", "arty_engine", *arguments], cwd=REPO, env=self.environment,

@@ -31,7 +31,7 @@ file or folder, and `--system-prompt` and `--support` name your own. Run it as t
    ```
 
 4. Read `table.md` in the folder. A folder inside the live service's store or state is refused, and so is one
-   in which a file or folder of the session is a link. State folders are removed only when `made-folders.json` says a session made them.
+   in which a file or folder of the session is a link, or one behind a link to a place that is not there. State folders are removed only when `made-folders.json` says a session made them.
    `results.json` holds every number, and `logs/` what each step said.
 
 With `api_keys` on the live service, put a key in `ARTY_ENGINE_KEY`; it is only used to ask whether the service is in use.
@@ -62,6 +62,8 @@ spread of the runs. `guess-test` and `tune` take their own turns inside a run, a
 A step that cannot run is listed as left out, with the reason: a model that is not installed, no expert layers, a pair that
 does not fit. Without `--pairs big:35b=small:1b` the smallest installed model of the family, at most a quarter of the big
 one's size, is taken. Guessing with many types is split into one step per type when it would take over an hour.
+`guess` and `pair` also measure a model that reads pictures and one whose guessing is set by hand, which `auto` leaves alone.
+Only text answers are timed, and the table says so for a model that reads pictures.
 A step that takes longer than `--most-step-seconds` (7200) is ended and counts as failed. So does a step in which a request
 failed, also when other parts of it gave numbers, and one whose numbers rest on too few tokens
 ([which numbers count](bench.md)). A changed model, runtime or option gives a failed step new tries.
@@ -97,6 +99,8 @@ The message about a disk names the disk, what is free, what stays free and which
 the logs of the session all go in its folder. The system disk only takes what the runtimes and the system write on their own, such
 as temporary files, the system log and the graphics driver's cache of compiled programs; the code part writes its small files under
 `/run`. Its limit is therefore smaller. When the folder or the store lies on the system disk, the larger limit counts there.
+Everything the session starts runs with a core dump limit of 0, also the code part's units under `systemd-run`, so a crash writes
+no copy of its memory to it.
 
 A live service that is not running counts as not in use. A request that reaches the live service during a step finds the card
 taken until the step has ended, so it can be slow or fail.
