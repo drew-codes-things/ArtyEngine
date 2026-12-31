@@ -461,6 +461,16 @@ def test_a_place_that_is_no_card_of_this_machine_counts_as_its_memory(machine_wi
     assert needed_beside_the_runtime(machine, LARGE) == CACHE_MB + whole_mb
 
 
+@pytest.mark.parametrize("choice, cards", [("first", {"CUDA0"}), ("auto", {"CUDA0", "CUDA1"}),
+                                          ([{"id": "first", "weight": 1}, {"id": "second", "weight": 1}], {"CUDA0", "CUDA1"})])
+def test_a_model_kept_on_chosen_cards_knows_only_those(machine_with, choice, cards):
+    machine = machine_with()
+    machine.pool.memories = lambda: [GpuMemory(ROOMY_CARD_MB, 0)] * 2
+    plan = machine.pool.plan(machine.store.get(LARGE), 1024)
+    plan = replace(plan, settings={**plan.settings, "gpu": choice})
+    assert machine.pool._names_of_cards(plan) == cards
+
+
 @pytest.mark.parametrize("visible, is_there", [("0", False), ("0,1", True), ("", False)])
 def test_a_card_hidden_from_the_runtime_is_not_there(machine_with, monkeypatch, visible, is_there):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", visible)

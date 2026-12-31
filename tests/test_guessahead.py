@@ -177,7 +177,7 @@ def test_an_argument_that_only_starts_alike_is_not_a_speculation_setting(tmp_pat
     assert GUESSING in load(*make_pool(tmp_path, setting="on", extra_args={MODEL: ["--special"]}))[0]
 
 
-@pytest.mark.parametrize("name", ["SPEC_TYPE", "MODEL_DRAFT"])
+@pytest.mark.parametrize("name", ["SPEC_TYPE", "MODEL_DRAFT", "HFD_REPO"])
 def test_a_runtime_variable_for_speculation_wins(tmp_path, monkeypatch, name):
     monkeypatch.setenv(f"{LIBRARY_WORD.upper()}_ARG_{name}", "set by hand")
     arguments, guess = load(*make_pool(tmp_path, setting="on"))
