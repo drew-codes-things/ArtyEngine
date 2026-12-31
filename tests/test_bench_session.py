@@ -648,6 +648,34 @@ def test_a_machine_with_one_disk_keeps_the_owners_limit(bench):
     assert bench.launches() == [] and bench.is_as_it_was()
 
 
+def test_a_limit_above_the_owners_is_told_as_the_least_of_the_session(bench):
+    bench.settings(pull_keep_free_mb=2048)
+    bench.disk(15359, bench.store)
+    said = bench.run("--dry-run", "--steps", "sizes")[1]
+    assert "15360 MiB stay free (the session's least, as pull_keep_free_mb of the live service is 2048, for the model store)" in said, said
+
+
+@pytest.mark.parametrize("name, keeps, limit", DISKS)
+def test_the_dry_run_tells_that_a_disk_is_too_full(bench, name, keeps, limit):
+    bench.settings(pull_keep_free_mb=15360)
+    full = place_of(bench, name)
+    measured = bench.tmp_path if name == "folder" else full
+    bench.disk(keeps, measured)
+    code, said = bench.run("--dry-run", "--steps", "sizes")
+    assert code == 0 and "would not start" not in said and f"{keeps} MiB free on the disk of {full}" in said, said
+    bench.disk(keeps - 1, measured)
+    code, said = bench.run("--dry-run", "--steps", "sizes")
+    told = f"the session would not start a step now: the disk of {full} has {keeps - 1} MiB free and {keeps} MiB stay free ({limit})"
+    assert code == 0 and told in said and not bench.folder.exists(), said
+
+
+def test_the_dry_run_of_a_finished_session_says_nothing_about_a_full_disk(bench):
+    assert bench.run("--steps", "sizes")[0] == 0
+    bench.disk(100, SYSTEM)
+    said = bench.run("--dry-run", "--steps", "sizes")[1]
+    assert f"sizes:{SMALL}: done before" in said and "would not start" not in said
+
+
 @pytest.mark.parametrize("name, keeps", [(name, keeps) for name, keeps, _ in DISKS])
 def test_a_step_ends_when_the_disk_fills_up(bench, name, keeps):
     bench.runtime(waits=100)

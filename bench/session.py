@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from arty_engine.config import listen_address
 from arty_engine.runner import free_port
-from session_guard import START_C, Guard, Limits, card_not_released, kill_own_processes, own_environment, read_card
+from session_guard import START_C, Guard, Limits, card_not_released, disk_problem, kill_own_processes, own_environment, read_card
 from session_plan import OWN_STORE, REPOSITORY, RUNS, Plan, Step, bench_answer, in_rounds, shortened
 from session_report import (CONTEXT, DONE, EXPERTS, FAILED, GUESS, KINDS, MEASURING, PAIR, PROMPT, SKIPPED, STOPPED, TUNE, BrokenAnswer,
                             compared_step, judged, name_apart, table, with_verdicts)
@@ -440,6 +440,8 @@ def print_plan(steps: list[Step], records: dict, limits: Limits) -> None:
     print(f"before each run: at least {limits.least_free_mb} MiB free, at most {limits.start_c} C (and {limits.hottest_c} C during it), "
           f"{', '.join(f'{disk.keep_free_mb} MiB free on the disk of {disk.place}' for disk in limits.disks)}, nobody on {limits.live_url}"
           + (f", before {limits.until:%H:%M}" if limits.until else ""))
+    if to_run and (problem := disk_problem(limits.disks)):
+        print(f"the session would not start a step now: {problem}")
 
 
 def is_too_long(seconds: float, until: datetime | None) -> bool:
