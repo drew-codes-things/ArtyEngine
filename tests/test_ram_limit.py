@@ -329,3 +329,39 @@ def test_what_was_measured_counts_again_once_the_model_loads_that_way_again(mach
     assert needed_mb(machine, LARGE) == RUNTIME_RAM_MB + CACHE_MB
     remember(machine.pool, machine.store, {}, LARGE)
     assert needed_mb(machine, LARGE) == 1300 + CACHE_MB
+
+
+def test_a_load_while_another_model_was_used_is_not_taken_as_measured(machine_with):
+    machine = machine_with(limit_mb=20000)
+    before = needed_mb(machine, LARGE)
+    machine.load_once(SMALL)
+    launch = machine.pool.launcher
+
+    def launch_while_the_other_answers(arguments, **kwargs):
+        machine.pool.runners[SMALL].last_used += 1
+        machine.taken_mb[SMALL] = 500
+        return launch(arguments, **kwargs)
+    machine.pool.launcher = launch_while_the_other_answers
+    machine.load_once(LARGE)
+    assert needed_mb(machine, LARGE) == before
+
+
+def test_the_loads_of_a_load_test_are_not_taken_as_measured(machine_with):
+    machine = machine_with(taken_mb={LARGE: 1300})
+    before = needed_mb(machine, LARGE)
+    assert machine.pool.time_load_modes(machine.store.get(LARGE))["recorded"]
+    assert needed_mb(machine, LARGE) == before
+
+
+def test_a_runtime_that_took_little_is_still_taken_to_need_the_least(machine_with):
+    machine = machine_with(taken_mb={LARGE: 40})
+    machine.load_once(LARGE)
+    assert needed_mb(machine, LARGE) == LEAST_RUNTIME_RAM_MB + CACHE_MB
+
+
+def test_an_extra_runtime_counts_in_full_at_its_first_load_however_small_the_model(machine_with):
+    machine = machine_with(big=())
+    plan = machine.pool.plan(machine.store.get(LARGE), 1024)
+    assert machine.pool.ram_needed_mb(plan) == LEAST_RUNTIME_RAM_MB + CACHE_MB
+    machine.pool.extras.is_extra = lambda name: True
+    assert machine.pool.ram_needed_mb(plan) == RUNTIME_RAM_MB + CACHE_MB
