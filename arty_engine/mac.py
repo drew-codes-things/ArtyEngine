@@ -1,4 +1,5 @@
 import re
+from pathlib import Path
 
 from . import system
 
@@ -7,6 +8,8 @@ MEMORY_BYTES = (*SYSCTL, "hw.memsize")
 CARD_LIMIT_MB = (*SYSCTL, "iogpu.wired_limit_mb")
 CHIP_NAME = (*SYSCTL, "machdep.cpu.brand_string")
 MEMORY_PAGES = ("/usr/bin/vm_stat",)
+QUARANTINE = "com.apple.quarantine"
+QUARANTINE_OF = ("/usr/bin/xattr", "-p", QUARANTINE)
 PAGE_SIZE = re.compile(r"\(page size of (\d+) bytes\)")
 PAGE_COUNT = re.compile(r'^"?([^":]+)"?:\s+(\d+)\.?\s*$', re.MULTILINE)
 PAGES_THAT_CAN_BE_USED = ("Pages free", "Pages purgeable", "File-backed pages")
@@ -49,3 +52,7 @@ def card_memory_mb() -> tuple[int, int] | None:
 
 def chip_name() -> str:
     return (system.current().ask(CHIP_NAME) or "").strip() or UNNAMED_CHIP
+
+
+def is_quarantined(file: Path) -> bool:
+    return system.current().is_mac and bool(system.current().ask((*QUARANTINE_OF, str(file))))

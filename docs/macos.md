@@ -41,6 +41,17 @@ python3 -m arty_engine runtime install --platform macos-metal-arm64 --dir ~/arty
 To use a runtime you have already, set `runner_binary` to its server. When the builds are published, their names go under
 `platforms` and their digests under `sha256` in `arty_engine/runtime_release.json`, and the command works without `--url`.
 
+### Downloads that macOS stops
+
+macOS marks files that a browser downloads and does not start marked programs that Apple has not checked. The engine's
+own download and unpacking set no such mark, so a runtime from `runtime install` needs nothing more, also when the zip itself
+came from a browser. Nothing is switched off in the system for that. A runtime you unpacked yourself can carry the mark;
+`python3 -m arty_engine check` then says so and names the step. Take it only when you trust where the files came from:
+
+```bash
+xattr -dr com.apple.quarantine <folder of the runtime>
+```
+
 ## Setting it up
 
 macOS keeps the folder `/srv` of the defaults out of reach, so put everything in your own folder. From the folder that holds

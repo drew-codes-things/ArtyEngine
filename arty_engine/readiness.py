@@ -8,9 +8,11 @@ import shlex
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import system
 from .backend import CPU, CUDA, ROCM, VULKAN, Backend, resolve_backend
 from .config import CONFIG_ENV, DEFAULT_LISTEN, Config, listen_address
-from .runtime import SERVER, locate_binary
+from .mac import QUARANTINE, is_quarantined
+from .runtime import MAC_METAL, MAC_PROCESSOR, SERVER, ReleaseInfo, lacks_mac_runtime, locate_binary, no_mac_runtime
 from .runtimequestion import ask_runtime
 from .scrub import scrub
 from .server import SETTINGS_ERRORS, address_error, read_settings, reason_of
@@ -25,7 +27,8 @@ INSTALL_COMMANDS = {"Debian and Ubuntu": "sudo apt install", "Fedora": "sudo dnf
 PACKAGES = {"libgomp.so.1": ("libgomp1", "libgomp", "gcc-libs", "libgomp"),
             "libvulkan.so.1": ("libvulkan1", "vulkan-loader", "vulkan-icd-loader", "vulkan-loader")}
 LIBRARY_NAME = r"(lib[\w.+-]{1,100})"
-MISSED_LIBRARY = re.compile(rf"{LIBRARY_NAME}: cannot open shared object file|Error loading shared library {LIBRARY_NAME}:")
+MISSED_LIBRARY = re.compile(rf"{LIBRARY_NAME}: cannot open shared object file|Error loading shared library {LIBRARY_NAME}:"
+                           rf"|Library not loaded: (?:\S*/)?{LIBRARY_NAME}")
 VERSION_TIMEOUT_SECONDS = 10
 VERSION_LINE = re.compile(r"\bversion\b.*\d", re.IGNORECASE)
 MOST_QUOTED_CHARS = 200
@@ -47,10 +50,22 @@ def without_local_models(config: Config) -> str:
     return NOTE if config.remote_models else MISSING
 
 
+def build_for(backend_name: str) -> str:
+    own = system.current()
+    if own.is_mac:
+        return MAC_METAL if own.is_apple_silicon else MAC_PROCESSOR
+    return BUILD_FOR[backend_name]
+
+
+def way_to_get_a_runtime(backend: Backend) -> str:
+    platform = build_for(backend.name)
+    return no_mac_runtime(platform) if lacks_mac_runtime(platform, ReleaseInfo.read()) else f"install it with {install_command(backend)}"
+
+
 def install_command(backend: Backend) -> str:
     configured = Path(backend.runner_binary)
     folder = configured if configured.is_dir() else configured.parent
-    return f"python3 -m arty_engine runtime install --platform {BUILD_FOR[backend.name]} --dir {shlex.quote(str(folder))}"
+    return f"python3 -m arty_engine runtime install --platform {build_for(backend.name)} --dir {shlex.quote(str(folder))}"
 
 
 def quoted_line(line: str) -> str:
@@ -73,7 +88,7 @@ def ask_version(binary: Path, backend: Backend) -> tuple[str, str]:
 
 def missed_library(text: str) -> str:
     found = MISSED_LIBRARY.search(text)
-    return found[1] or found[2] if found else ""
+    return next(filter(None, found.groups())) if found else ""
 
 
 def runtime_repair(problem: str, backend: Backend) -> str:
@@ -82,8 +97,10 @@ def runtime_repair(problem: str, backend: Backend) -> str:
         commands = [f"on {system} with {command} {package}"
                     for (system, command), package in zip(INSTALL_COMMANDS.items(), PACKAGES[library])]
         return f"install {library} on this system, {', '.join(commands)}"
-    return (f"add the folder of {library or 'a library it misses'} to library_path, or install it again with "
-            f"{install_command(backend)} --replace")
+    add_folder = f"add the folder of {library or 'a library it misses'} to library_path"
+    if lacks_mac_runtime(build_for(backend.name), ReleaseInfo.read()):
+        return f"{add_folder}, or build and install it again (docs/macos.md)"
+    return f"{add_folder}, or install it again with {install_command(backend)} --replace"
 
 
 def runtime_finding(config: Config, backend: Backend) -> Finding:
@@ -91,24 +108,39 @@ def runtime_finding(config: Config, backend: Backend) -> Finding:
     binary = Path(locate_binary(backend.runner_binary, SERVER))
     if not binary.is_file():
         return Finding(without_local_models(config), "runtime",
-                       f"no model runtime at {configured}; install it with {install_command(backend)}, "
+                       f"no model runtime at {configured}; {way_to_get_a_runtime(backend)}, "
                        f"or set runner_binary to one you have")
     if not os.access(binary, os.X_OK):
         return Finding(MISSING, "runtime", f"{binary} may not be run by this account; chmod a+x makes it a program")
+    if is_quarantined(binary.resolve()):
+        folder = shlex.quote(str(binary.resolve().parent))
+        return Finding(MISSING, "runtime", f"macOS stops {binary}, because it is marked as a download; if you trust where it came from, "
+                                           f"take the mark off its folder with xattr -dr {QUARANTINE} {folder}")
     version, problem = ask_version(binary, backend)
     if problem:
         return Finding(MISSING, "runtime", f"{binary} does not work as a model runtime, asked for its version: "
                                            f"{problem[:MOST_QUOTED_CHARS]}; "
                                            f"{runtime_repair(problem, backend)}")
     if backend.name != CPU and is_processor_build(binary):
-        return Finding(NOTE, "runtime", f"{binary} is the {BUILD_FOR[CPU]} build, for the processor only, so models do not use the card "
-                                        f"({backend.name}, {backend.reason}); {install_command(backend)} gets the build for it; "
+        return Finding(NOTE, "runtime", f"{binary} is the {processor_build()} build, for the processor only, so models do not use the card "
+                                        f"({backend.name}, {backend.reason}); {way_to_the_build(backend)}; "
                                         f"it answers {version}")
     return Finding(OK, "runtime", f"{binary}, for {backend.name} ({backend.reason}); it answers {version}")
 
 
+def way_to_the_build(backend: Backend) -> str:
+    platform = build_for(backend.name)
+    if lacks_mac_runtime(platform, ReleaseInfo.read()):
+        return no_mac_runtime(platform)
+    return f"{install_command(backend)} gets the build for it"
+
+
+def processor_build() -> str:
+    return MAC_PROCESSOR if system.current().is_mac else BUILD_FOR[CPU]
+
+
 def is_processor_build(binary: Path) -> bool:
-    return binary.resolve().parent.name.endswith(f"-{BUILD_FOR[CPU]}")
+    return binary.resolve().parent.name.endswith(f"-{processor_build()}")
 
 
 def cuda_library_findings(backend: Backend) -> list[Finding]:
