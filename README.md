@@ -37,7 +37,7 @@ from Hugging Face and runs speculative decoding, behind one HTTP API.**
 | [docs/rpc.md](docs/rpc.md) | Spreading a model over another machine's GPU, per-model layer placement, the worker on Linux and Windows |
 | [docs/security.md](docs/security.md) | Loopback, `Origin` and `Host` checks, proxies |
 | [docs/store-migration.md](docs/store-migration.md) | Converting and undoing a store in the older layout, unused blobs |
-| [docs/macos.md](docs/macos.md) | macOS: building the runtime, memory on Apple Silicon (not tried on a Mac yet) |
+| [docs/macos.md](docs/macos.md) | macOS: building the runtime, memory on Apple Silicon, the launchd agent (not tried on a Mac yet) |
 | [docs/amd.md](docs/amd.md) | AMD setup: ROCm, Vulkan, supported cards, container devices |
 | [docs/amd-check.md](docs/amd-check.md) | The check to run on a machine with an AMD card |
 | [docs/arty-integration.md](docs/arty-integration.md) | `arty-backend.sh`, `site.env`, the drop-ins Arty uses |

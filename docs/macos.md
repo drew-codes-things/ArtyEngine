@@ -93,9 +93,39 @@ The graphics and the processor share one memory, so the engine counts a model in
 An answer that is missing or cannot be right makes the memory unknown (`null` in `/api/status`), never a guess. On an Intel Mac,
 and for `num_gpu: 0`, the available memory is used as on Linux.
 
+## Running it as a service
+
+A launchd agent starts the engine when you log in, under your own account and not as root. It ends when you log out. The
+commands write the paths of your home folder and your `python3` into the agent; run them in `~/arty-engine/src`, with the
+`python3` that is 3.10 or newer first on the `PATH`:
+
+```bash
+mkdir -p ~/Library/LaunchAgents ~/Library/Logs
+sed -e "s|HOME_FOLDER|$HOME|g" -e "s|PYTHON_PROGRAM|$(command -v python3)|" deploy/arty-engine.plist > ~/Library/LaunchAgents/arty-engine.plist
+launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/arty-engine.plist
+curl -s --retry 5 --retry-connrefused localhost:11438/api/version
+```
+
+After a change in `engine.json`, run the `bootout` line below and then the `bootstrap` line again; when `bootstrap` fails, the
+old engine is still ending, so repeat it after a moment. launchd starts the engine again when it fails, not when it is stopped. It waits 90 seconds for the models to unload before it kills the engine. When the engine
+is killed, a small shell process beside each runtime ends that runtime.
+
+The engine's log is `~/Library/Logs/arty-engine.log`, and nothing shortens it by itself: stop the agent, delete the file and
+start the agent again. The logs of the models are in `state/logs`, and `GET /api/logs` shows both.
+
+To stop it and remove the agent:
+
+```bash
+launchctl bootout gui/$(id -u)/arty-engine
+rm ~/Library/LaunchAgents/arty-engine.plist ~/Library/Logs/arty-engine.log
+```
+
+The engine's files stay in `~/arty-engine` until you remove that folder.
+
 ## What does not work there
 
 - Load modes are not timed, because the kind of disk is not read.
 - `guess-test` keeps no result on Metal, because the graphics driver is not told apart by version.
 - Generation is not bound to the performance cores; macOS places threads itself.
+- There is no agent for the RPC worker, only for the engine.
 - No [extra runtime](configuration.md#extra-runtimes) can be installed.
