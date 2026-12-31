@@ -46,6 +46,9 @@ ANSWER_FIELDS = frozenset((
     "id", "model", "created_at", "item_id", "previous_response_id", "system_fingerprint", "choices", "content", "output", "response",
     "delta", "text", "tokens", "logprobs", "completion_probabilities", "reasoning_content", "usage", "timings", "prompt", "input",
     "instructions", "metadata", "tools", "tool_choice", "reasoning", "incomplete_details"))
+NAME_FIELDS = ("id", "model", "item_id", "previous_response_id", "system_fingerprint")
+FIELDS_WITH_NAMES_INSIDE = ("response", "message")
+PLAIN_NAME = re.compile(r"(?=.{1,200}$)(?![A-Za-z]:/)(?!.*:/)(?!.*/.*\.gguf$)\w[\w.:@+-]*(?:/\w[\w.:@+-]*)*", re.IGNORECASE)
 
 
 def plain_kind(value) -> str:
@@ -199,13 +202,21 @@ def is_kept_beside_an_error(name: str, value) -> bool:
         return True
     if name in SHAPE_FIELDS:
         return isinstance(value, str) and bool(SHAPE_WORD.fullmatch(value))
+    if name in NAME_FIELDS:
+        return isinstance(value, str) and bool(PLAIN_NAME.fullmatch(value))
     if name == "message":
         return isinstance(value, dict) and "role" in value
     return name in ANSWER_FIELDS
 
 
+def with_plain_names(name: str, value):
+    if name not in FIELDS_WITH_NAMES_INSIDE or not isinstance(value, dict):
+        return value
+    return {inner: found for inner, found in value.items() if inner not in NAME_FIELDS or is_kept_beside_an_error(inner, found)}
+
+
 def plain_payload(payload: dict, failure: Failure) -> dict:
-    plain = {name: value for name, value in payload.items() if is_kept_beside_an_error(name, value)}
+    plain = {name: with_plain_names(name, value) for name, value in payload.items() if is_kept_beside_an_error(name, value)}
     if payload.get("error"):
         plain["error"] = failure.message if isinstance(payload["error"], str) else failure.as_member()
     elif payload.get("type") == FAILED_EVENT:

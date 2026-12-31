@@ -208,6 +208,20 @@ def test_a_refusal_of_a_remote_server_never_says_the_prompt_is_too_long(running,
     assert code == told and not SAYS_TOO_LONG.search(said)
 
 
+@pytest.mark.parametrize("path", ["/srv/x/model.gguf", "C:\\models\\x", "C:/models/x", "file:/srv/x", "~/x", "../x", "srv/x/model.gguf"])
+@pytest.mark.parametrize("name", ["id", "model"])
+def test_a_path_in_a_name_beside_an_error_reaches_no_client(name, path):
+    beside = {name: path, "response": {name: path, "status": "failed"}, "message": {name: path, "role": "assistant"}}
+    told = json.loads(errors_scrubbed(json.dumps({**beside, "error": "broke"})))
+    assert told == {"response": {"status": "failed"}, "message": {"role": "assistant"}, "error": MODEL_FAILED}
+
+
+@pytest.mark.parametrize("name", [MODEL, "remote/far/x-1.5", "example.com/org/Model-GGUF:Q4_K_M", "chatcmpl-1", "msg_01"])
+def test_a_plain_name_beside_an_error_is_kept(name):
+    told = json.loads(errors_scrubbed(json.dumps({"id": name, "model": name, "error": "broke"})))
+    assert told == {"id": name, "model": name, "error": MODEL_FAILED}
+
+
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("detail", TOO_LONG_WORDINGS)
