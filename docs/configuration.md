@@ -278,7 +278,8 @@ the card's memory. Without such a limit nothing is unloaded for this reason.
   with a prompt cache of 1 GB. An [extra runtime](#extra-runtimes) always counts with 2048 MiB at its first load.
 - **After a load** the engine knows what the runtime really took under the limit, and goes by that and the prompt cache, or
   by what the runtime had grown to when it was unloaded, if that was more. This holds until the engine restarts, for the
-  same settings and the same or a smaller context. It is only measured while no other model answers.
+  same model file, load mode, split, slots and other settings, and the same or a smaller context. Any other load counts
+  with the estimate again. It is only measured while no other model answers.
 - **What stays**: a model that is answering or has a request waiting, and the `main_model` when the new model is the smaller
   one. The new model is not refused and does not wait for them. It loads beside them, and the log says that the memory
   is short.

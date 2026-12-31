@@ -1,14 +1,16 @@
 import logging
 import os
+from dataclasses import replace
 from functools import partial
 
 import pytest
 
 from arty_engine import gpu
 from arty_engine.gpu import MIB, GpuMemory, room_before_the_kernel_kills_mb
-from arty_engine.runner import FOREVER, LEAST_RUNTIME_RAM_MB, LOADED, NO_ROOM, RUNTIME_RAM_MB, runtime_ram_mb
+from arty_engine.loadmode import DIRECT, LOCKED, MAPPED
+from arty_engine.runner import FOREVER, LEAST_RUNTIME_RAM_MB, LOADED, NO_ROOM, RUNTIME_RAM_MB, TunedChoice, runtime_ram_mb
 from fake_runner import FakeLauncher
-from test_load_modes import ANSWER, make_pool
+from test_load_modes import ANSWER, make_pool, remember
 
 LARGE, SMALL, EMBEDDER, LOOKER = "qwen3:14b", "untemplated:latest", "nomic-embed-text:latest", "looker:9b"
 LIMIT_MB, ENGINE_MB, SMALL_RUNTIME_MB = 6500, 100, 3230
@@ -180,6 +182,18 @@ def test_what_a_runtime_grew_to_counts_for_its_next_load(machine_with):
     assert machine.loaded == [SMALL]
 
 
+def test_what_a_runtime_grew_to_counts_even_when_its_own_load_was_not_measured(machine_with):
+    machine = machine_with(limit_mb=20000, taken_mb={LARGE: 1000})
+    machine.load_once(LARGE)
+    machine.pool.unload(LARGE)
+    answering = machine.load(SMALL)
+    machine.load_once(LARGE)
+    machine.pool.release(answering, FOREVER)
+    machine.taken_mb[LARGE] = 5000
+    machine.pool.unload(LARGE)
+    assert needed_mb(machine, LARGE) == 5000
+
+
 def needed_mb(machine, name: str, ctx: int | None = None) -> int:
     return machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(name), ctx))
 
@@ -239,3 +253,79 @@ def test_the_file_cache_counts_as_room_before_the_kernel_kills(tmp_path, monkeyp
     (tmp_path / "listing").write_text("0::/engine\n")
     monkeypatch.setattr(gpu, "cgroup_room_mb", partial(gpu.cgroup_room_mb, tmp_path / "cgroup", tmp_path / "listing"))
     assert room_before_the_kernel_kills_mb() == 3100
+
+
+def test_a_chat_measured_memory_mapped_does_not_count_for_direct_reads(machine_with):
+    machine = machine_with(limit_mb=ONE_MODEL_AND_A_SMALL_ONE_MB, big=(), taken_mb={SMALL: 600, EMBEDDER: EMBEDDER_MB})
+    os.truncate(machine.store.get(SMALL).model_path, 4000 * MIB)
+    machine.load_once(SMALL, cpu_only=True)
+    machine.pool.unload(SMALL)
+    remember(machine.pool, machine.store, {MAPPED: 9.0, DIRECT: 4.0}, SMALL)
+    machine.taken_mb[SMALL] = 4600
+    machine.load_once(EMBEDDER)
+    machine.load_once(SMALL, cpu_only=True)
+    assert machine.loaded == [SMALL] and machine.room_mb() > 0
+
+
+def reads_directly(machine) -> None:
+    remember(machine.pool, machine.store, {MAPPED: 9.0, DIRECT: 4.0}, LARGE)
+
+
+def is_locked(machine) -> None:
+    remember(machine.pool, machine.store, {MAPPED: 9.0, LOCKED: 2.0}, LARGE)
+
+
+def has_another_file(machine) -> None:
+    os.utime(machine.store.get(LARGE).model_path, (1, 1))
+
+
+def keeps_layers_in_ram(machine) -> None:
+    machine.pool._tuned_choice = lambda plan: TunedChoice("tuned", {"gpu_layers": 7})
+
+
+def has_another_cache(machine) -> None:
+    machine.pool._tuned_choice = lambda plan: TunedChoice("tuned", {"kv_cache_type": "f16"})
+
+
+def gets_two_slots(machine) -> None:
+    machine.pool._with_guess_and_slots = lambda plan: replace(plan, fitted_slots=2)
+
+
+@pytest.mark.parametrize("change", [reads_directly, is_locked, has_another_file, keeps_layers_in_ram, has_another_cache, gets_two_slots])
+def test_a_measured_load_counts_only_for_a_load_like_it(machine_with, change):
+    machine = machine_with(taken_mb={LARGE: 1300}, parallel="auto")
+    unmeasured_mb = needed_mb(machine, LARGE)
+    machine.load_once(LARGE)
+    machine.pool.unload(LARGE)
+    assert needed_mb(machine, LARGE) == 1300 + CACHE_MB
+    change(machine)
+    assert needed_mb(machine, LARGE) == unmeasured_mb
+    machine.load_once(LARGE)
+    assert needed_mb(machine, LARGE) == 1300 + CACHE_MB
+
+
+@pytest.mark.parametrize("asked", [{"load_mode": "none"}, {"load_mode": LOCKED}, {"load_mode": DIRECT}, {"gpu_layers": 7}])
+def test_a_measured_load_does_not_count_for_a_request_with_other_options(machine_with, asked):
+    machine = machine_with(taken_mb={LARGE: 1300})
+    unmeasured_mb = needed_mb(machine, LARGE)
+    machine.load_once(LARGE)
+    assert machine.pool.ram_needed_mb(machine.pool.plan(machine.store.get(LARGE), None, load_options=asked)) == unmeasured_mb
+
+
+def test_a_load_measured_on_one_card_does_not_count_for_another(machine_with):
+    machine = machine_with(taken_mb={LARGE: 1300})
+    unmeasured_mb = needed_mb(machine, LARGE)
+    machine.load_once(LARGE)
+    plan = machine.pool.plan(machine.store.get(LARGE), None)
+    assert machine.pool.ram_needed_mb(plan) == 1300 + CACHE_MB
+    assert machine.pool.ram_needed_mb(replace(plan, settings={"gpu": "GPU-1"})) == unmeasured_mb
+
+
+def test_what_was_measured_counts_again_once_the_model_loads_that_way_again(machine_with):
+    machine = machine_with(taken_mb={LARGE: 1300})
+    machine.load_once(LARGE)
+    remember(machine.pool, machine.store, {DIRECT: 4.0}, LARGE)
+    remember(machine.pool, machine.store, {MAPPED: 4.0}, LARGE)
+    assert needed_mb(machine, LARGE) == RUNTIME_RAM_MB + CACHE_MB
+    remember(machine.pool, machine.store, {}, LARGE)
+    assert needed_mb(machine, LARGE) == 1300 + CACHE_MB

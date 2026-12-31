@@ -449,6 +449,7 @@ class Runner:
     is_extra: bool = False
     restricted_requests: int = 0
     was_left_by_a_restricted_key: bool = False
+    ram_settings: tuple | None = None
 
     @property
     def uses_what_was_measured(self) -> bool:
@@ -634,6 +635,11 @@ def start_settings(config: Config, backend_name: str, plan: LaunchPlan) -> str:
                        if UPSTREAM_VARIABLES.match(item[0]) or item[0].startswith(CARD_VARIABLE_PREFIXES))
     facts = [launch_fingerprint(config, without_what_varies, backend_name), context, variables, library_folders(plan)]
     return hashlib.sha256(json.dumps(facts).encode()).hexdigest()
+
+
+def ram_settings(config: Config, backend_name: str, plan: LaunchPlan) -> tuple:
+    at_any_context = replace(plan, ctx=0, thread_choice=ThreadChoice(RUNTIME_DEFAULT))
+    return launch_fingerprint(config, at_any_context, backend_name), plan.load_choice.mode, plan.card_shares
 
 
 def speculative_arguments(config: Config, plan: LaunchPlan, kv_cache_type: str) -> list[str]:
@@ -2694,15 +2700,29 @@ class RunnerPool:
         return max(spilled_mb, experts_in_ram_mb(plan, int(plan.model.gguf.expert_bytes / gpu.MIB)) or 0)
 
     def ram_needed_mb(self, plan: LaunchPlan) -> int:
-        measured, off_the_card_mb = self._measured_ram(plan), self._part_in_ram_mb(plan)
+        launched = self._as_it_would_launch(plan)
+        measured = self._measured_ram(launched)
         if measured:
-            return measured.needed_mb + max(0, off_the_card_mb - measured.off_the_card_mb)
+            return measured.needed_mb + max(0, self._part_in_ram_mb(launched) - measured.off_the_card_mb)
         runtime_mb = RUNTIME_RAM_MB if self.extras.is_extra(plan.runtime_name) else runtime_ram_mb(plan)
-        return runtime_mb + prompt_cache_mb(self.config, plan) + off_the_card_mb
+        return runtime_mb + prompt_cache_mb(self.config, plan) + self._part_in_ram_mb(plan)
+
+    def _as_it_would_launch(self, plan: LaunchPlan) -> LaunchPlan:
+        plan = self._by_layers_if_refused(self._with_guess_and_slots(plan))
+        plan = self._with_tuned(plan, self._tuned_choice(plan))
+        return replace(plan, load_choice=self._load_choice(plan))
+
+    def _ram_settings(self, plan: LaunchPlan) -> tuple | None:
+        try:
+            return ram_settings(self.config, self.backend.name, plan)
+        except (OSError, ValueError) as error:
+            log.warning("what %s takes of the machine's memory is not measured: %s", plan.model.name, error)
+            return None
 
     def _measured_ram(self, plan: LaunchPlan) -> MeasuredRam | None:
+        settings = self._ram_settings(plan)
         with self.state:
-            by_context = self.measured_ram.get(replace(plan, ctx=0).key, {})
+            by_context = self.measured_ram.get(settings, {})
             return by_context.get(min((ctx for ctx in by_context if ctx >= plan.ctx), default=None))
 
     def _ram_beside(self, runner: Runner | None = None) -> RamReading:
@@ -2715,19 +2735,22 @@ class RunnerPool:
             return RamReading(room_mb, {id(other): other.last_used for other in others} if is_quiet else None)
 
     def _note_ram_after_start(self, runner: Runner, before: RamReading, off_the_card_mb: int) -> None:
+        if before.room_mb is None or runner.plan.purpose == TEST:
+            return
         taken_mb = before.taken_until(self._ram_beside(runner))
-        if taken_mb is None or runner.plan.purpose == TEST:
+        runner.ram_settings = self._ram_settings(runner.plan)
+        if taken_mb is None or runner.ram_settings is None:
             return
         needed_mb = max(taken_mb, LEAST_RUNTIME_RAM_MB) + prompt_cache_mb(self.config, runner.plan)
         with self.state:
-            self.measured_ram.setdefault(replace(runner.plan, ctx=0).key, {})[runner.plan.ctx] = MeasuredRam(needed_mb, off_the_card_mb)
+            self.measured_ram.setdefault(runner.ram_settings, {})[runner.plan.ctx] = MeasuredRam(needed_mb, off_the_card_mb)
 
     def _note_ram_after_stop(self, runner: Runner, before: RamReading) -> None:
         returned_mb = self._ram_beside(runner).taken_until(before)
         with self.state:
-            by_context = self.measured_ram.get(replace(runner.plan, ctx=0).key, {})
+            by_context = self.measured_ram.get(runner.ram_settings, {})
             measured = by_context.get(runner.plan.ctx)
-            if returned_mb is not None and runner.plan.purpose != TEST and measured:
+            if returned_mb is not None and measured:
                 by_context[runner.plan.ctx] = replace(measured, needed_mb=max(measured.needed_mb, returned_mb))
 
     def _may_leave_for(self, plan: LaunchPlan, runner: Runner) -> bool:
