@@ -10,8 +10,9 @@ CHIP_NAME = (*SYSCTL, "machdep.cpu.brand_string")
 MEMORY_PAGES = ("/usr/bin/vm_stat",)
 QUARANTINE = "com.apple.quarantine"
 QUARANTINE_OF = ("/usr/bin/xattr", "-p", QUARANTINE)
-PAGE_SIZE = re.compile(r"\(page size of (\d+) bytes\)")
-PAGE_COUNT = re.compile(r'^"?([^":]+)"?:\s+(\d+)\.?\s*$', re.MULTILINE)
+NUMBER = r"[0-9]{1,15}"
+PAGE_SIZE = re.compile(rf"\(page size of (?!0)({NUMBER}) bytes\)")
+PAGE_COUNT = re.compile(rf'^"?([^":]+)"?:\s+({NUMBER})\.?\s*$', re.MULTILINE)
 PAGES_THAT_CAN_BE_USED = ("Pages free", "Pages purgeable", "File-backed pages")
 MIB = 1024 * 1024
 LEAST_SHARE_FOR_THE_CARD = 2 / 3
@@ -21,7 +22,7 @@ UNNAMED_CHIP = "Apple graphics"
 
 def whole_number(command: tuple) -> int | None:
     text = (system.current().ask(command) or "").strip()
-    return int(text) if text.isascii() and text.isdigit() else None
+    return int(text) if re.fullmatch(NUMBER, text) else None
 
 
 def memory_total_mb() -> int | None:

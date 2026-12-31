@@ -26,8 +26,9 @@ LIMIT_OF_16_GB = 10922
 
 
 @pytest.mark.parametrize(("limit", "expected"), [
-    ("0\n", LIMIT_OF_16_GB), (None, LIMIT_OF_16_GB), ("nonsense", LIMIT_OF_16_GB), ("12288\n", 12288), ("99999\n", 16384)],
-    ids=["left to macOS", "not there", "no number", "set by the owner", "more than is fitted"])
+    ("0\n", LIMIT_OF_16_GB), (None, LIMIT_OF_16_GB), ("nonsense", LIMIT_OF_16_GB), ("12288\n", 12288), ("99999\n", 16384),
+    ("9" * 5000, LIMIT_OF_16_GB), ("\u0661\u0662\u0662\u0668\u0668", LIMIT_OF_16_GB), ("\u00b2", LIMIT_OF_16_GB)],
+    ids=["left to macOS", "not there", "no number", "set by the owner", "more than is fitted", "endless", "other digits", "no digit"])
 def test_the_card_of_a_mac_gets_the_part_of_the_memory_the_system_allows(monkeypatch, limit, expected):
     run_on(monkeypatch, apple_silicon(free_mb=16000, limit=limit))
     memory = gpu.card_memory("metal")
