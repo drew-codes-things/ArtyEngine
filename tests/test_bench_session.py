@@ -2,6 +2,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import resource
 import signal
 import subprocess
 import sys
@@ -64,6 +65,14 @@ SETTLES_AT_ONCE = """import time
 wait = time.sleep
 time.sleep = lambda seconds: wait(0.1 if seconds == 2 else seconds)
 """
+
+
+def is_the_measuring_child(folder: Path, session_pid: int) -> bool:
+    try:
+        parent = int((folder / "stat").read_text().rpartition(")")[2].split()[1])
+        return parent == session_pid and "bench.py" in (folder / "cmdline").read_text()
+    except OSError:
+        return False
 
 
 def answer_of(record: dict) -> dict:
@@ -731,6 +740,22 @@ def test_a_guard_without_a_slice_starts_as_before(monkeypatch, value):
     guard = session.Guard("no such token")
     guard.dismiss()
     assert guard.process.returncode == 0
+
+
+def test_nothing_the_session_starts_leaves_a_core_dump(bench):
+    bench.runtime(waits=100)
+    most = resource.getrlimit(resource.RLIMIT_CORE)[1]
+    assert most != 0, "this machine allows no core dump at all, so the test would show nothing"
+    bench.at_start_of_python(f"import resource\nif 'session.py' in ' '.join(__import__('sys').orig_argv):\n"
+                             f"    resource.setrlimit(resource.RLIMIT_CORE, ({most}, {most}))\n")
+    process = bench.start("--steps", "sizes")
+    runtime = bench.wait_for_launch()["pid"]
+    engine = int(Path(f"/proc/{runtime}/stat").read_text().rpartition(")")[2].split()[1])
+    measuring = [int(folder.name) for folder in Path("/proc").glob("[0-9]*") if is_the_measuring_child(folder, process.pid)]
+    limits = {pid: resource.prlimit(pid, resource.RLIMIT_CORE) for pid in (runtime, engine, *measuring)}
+    process.send_signal(signal.SIGINT)
+    bench.finish(process)
+    assert len(limits) == 3 and set(limits.values()) == {(0, 0)}
 
 
 def test_a_killed_runtime_is_loaded_again_by_the_engine_and_nothing_is_left(bench):

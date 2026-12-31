@@ -97,6 +97,7 @@ The message about a disk names the disk, what is free, what stays free and which
 the logs of the session all go in its folder. The system disk only takes what the runtimes and the system write on their own, such
 as temporary files, the system log and the graphics driver's cache of compiled programs; the code part writes its small files under
 `/run`. Its limit is therefore smaller. When the folder or the store lies on the system disk, the larger limit counts there.
+The engine, the runtimes and the measuring programs run with a core dump limit of 0, so a crash writes no copy of their memory to it.
 
 A live service that is not running counts as not in use. A request that reaches the live service during a step finds the card
 taken until the step has ended, so it can be slow or fail.

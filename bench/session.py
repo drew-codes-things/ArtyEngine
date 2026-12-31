@@ -2,6 +2,7 @@ import argparse
 import fcntl
 import json
 import os
+import resource
 import secrets
 import shutil
 import signal
@@ -65,6 +66,10 @@ class StopSignal:
     def give_back(self) -> None:
         for number, handler in self.before.items():
             signal.signal(number, handler)
+
+
+def leave_no_core_dump() -> None:
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
 
 
 def said_plainly(error: OSError) -> str:
@@ -314,7 +319,7 @@ class Session:
             log.unlink(missing_ok=True)
         with open(output, "xb") as out, open(errors, "ab" if errors == output else "xb") as err:
             return subprocess.Popen(command, cwd=REPOSITORY, env=own_environment(self.token), stdin=subprocess.DEVNULL, stdout=out,
-                                    stderr=err, start_new_session=True)
+                                    stderr=err, start_new_session=True, preexec_fn=leave_no_core_dump)
 
     def _wait_until_ready(self, engine: subprocess.Popen, url: str, log: Path) -> None:
         ends = time.monotonic() + READY_SECONDS
