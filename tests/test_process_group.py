@@ -157,6 +157,17 @@ def test_the_guard_leaves_a_later_group_with_the_same_number_alone(monkeypatch):
             later.kill()
 
 
+@ON_LINUX
+def test_a_group_that_has_ended_gets_no_signal(monkeypatch):
+    process = ProcessGroup([sys.executable, "-c", ""], start_new_session=True)
+    assert process.wait(30) == 0
+    signalled = []
+    monkeypatch.setattr(os, "killpg", lambda group, number: signalled.append((group, number)))
+    process.terminate()
+    process.kill()
+    assert signalled == []
+
+
 @pytest.mark.parametrize("state, group, threads, expected", [("S", 7, 1, True), ("Z", 7, 1, False), ("Z", 7, 2, True), ("S", 8, 1, False)])
 def test_a_process_runs_until_its_last_thread_has_ended(tmp_path, state, group, threads, expected):
     (tmp_path / "stat").write_text(f"41 (a (name) 1) {state} 1 {group}{' 0' * 14} {threads} 0 0")

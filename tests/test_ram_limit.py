@@ -1,9 +1,11 @@
 import logging
 import os
+from functools import partial
 
 import pytest
 
-from arty_engine.gpu import MIB, GpuMemory
+from arty_engine import gpu
+from arty_engine.gpu import MIB, GpuMemory, room_before_the_kernel_kills_mb
 from arty_engine.runner import FOREVER, LEAST_RUNTIME_RAM_MB, LOADED, NO_ROOM, RUNTIME_RAM_MB, runtime_ram_mb
 from fake_runner import FakeLauncher
 from test_load_modes import ANSWER, make_pool
@@ -212,3 +214,28 @@ def test_the_runtime_of_a_smaller_file_is_taken_to_need_less(machine_with, file_
     if file_mb:
         os.truncate(machine.store.get(LARGE).model_path, file_mb * MIB)
     assert runtime_ram_mb(machine.pool.plan(machine.store.get(LARGE), 1024)) == runtime_mb
+
+
+def test_a_model_with_a_request_waiting_stays(machine_with):
+    machine = machine_with()
+    machine.load_once(SMALL)
+    machine.pool.queued = lambda name: name == SMALL
+    machine.load_once(LARGE)
+    assert machine.loaded == [SMALL, LARGE] and machine.pool.evictions == 0
+
+
+def test_a_pool_reads_the_limit_the_kernel_kills_at(tmp_path, monkeypatch):
+    monkeypatch.setattr(gpu, "room_before_the_kernel_kills_mb", lambda: 4321)
+    pool, _, _ = make_pool(tmp_path)
+    assert pool.ram_under_limit() == 4321
+    pool.shutdown()
+
+
+def test_the_file_cache_counts_as_room_before_the_kernel_kills(tmp_path, monkeypatch):
+    folder = tmp_path / "cgroup" / "engine"
+    folder.mkdir(parents=True)
+    for name, text in {"memory.max": 6500 * MIB, "memory.current": 6400 * MIB, "memory.stat": f"active_file {3000 * MIB}"}.items():
+        (folder / name).write_text(f"{text}\n")
+    (tmp_path / "listing").write_text("0::/engine\n")
+    monkeypatch.setattr(gpu, "cgroup_room_mb", partial(gpu.cgroup_room_mb, tmp_path / "cgroup", tmp_path / "listing"))
+    assert room_before_the_kernel_kills_mb() == 3100
