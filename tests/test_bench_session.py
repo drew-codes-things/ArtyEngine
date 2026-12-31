@@ -53,8 +53,8 @@ pytestmark = pytest.mark.time_limit(500)
 DISK_THAT_FILLS_UP = """import collections, os, pathlib, shutil
 def disk_usage(path):
     told = pathlib.Path(os.environ["STAND_IN_CARD"], "disk.txt")
-    place, free_mb = told.read_text().split() if told.exists() else ("", 0)
-    free = int(free_mb) * 1024 * 1024 if str(path) == place else 10**14
+    known = dict(line.rsplit(" ", 1) for line in told.read_text().splitlines()) if told.exists() else {}
+    free = int(known[str(path)]) * 1024 * 1024 if str(path) in known else 10**14
     return collections.namedtuple("usage", "total used free")(10**15, 0, free)
 shutil.disk_usage = disk_usage
 """
@@ -117,9 +117,9 @@ class Bench:
     def runtime(self, **behaviour) -> None:
         self._write(stand_in_card.RUNTIME, behaviour)
 
-    def disk(self, place: Path, free_mb: int) -> None:
+    def disk(self, free_mb: int, *places: Path) -> None:
         told = self.card_folder / "disk.partial"
-        told.write_text(f"{place} {free_mb}")
+        told.write_text("\n".join(f"{place} {free_mb}" for place in places))
         told.replace(self.card_folder / "disk.txt")
 
     def at_start_of_python(self, code: str) -> None:
@@ -615,23 +615,49 @@ def test_the_larger_of_the_live_value_and_15_gib_stays_free(bench, live, kept):
     assert bench.plan("--steps", "sizes").steps()[0].config["pull_keep_free_mb"] == kept
 
 
-@pytest.mark.parametrize("place", ["folder", "system"])
-def test_no_step_starts_on_a_disk_that_is_too_full(bench, place):
-    full = bench.folder if place == "folder" else Path("/")
-    bench.disk(full, 15359)
+SYSTEM = Path("/")
+OWNERS_LIMIT = "pull_keep_free_mb of the live service"
+DISKS = [("folder", 15360, f"{OWNERS_LIMIT}, for the session's folder"), ("store", 15360, f"{OWNERS_LIMIT}, for the model store"),
+         ("system", 4096, "the session's own limit for the system disk")]
+
+
+def place_of(bench, name: str) -> Path:
+    return {"folder": bench.folder, "store": bench.store, "system": SYSTEM}[name]
+
+
+@pytest.mark.parametrize("name, keeps, limit", DISKS)
+def test_no_step_starts_on_a_disk_that_is_too_full(bench, name, keeps, limit):
+    bench.settings(pull_keep_free_mb=15360)
+    full = place_of(bench, name)
+    bench.disk(keeps - 1, full)
     code, said = bench.run("--steps", "sizes")
-    assert code == 3 and f"the disk of {full} has 15359 MiB free and 15360 MiB stay free" in said, said
+    assert code == 3 and f"the disk of {full} has {keeps - 1} MiB free and {keeps} MiB stay free ({limit})" in said, said
     assert bench.launches() == [] and bench.is_as_it_was()
 
 
-def test_a_step_ends_when_the_disk_fills_up(bench):
+def test_a_session_runs_beside_a_small_system_disk(bench):
+    bench.disk(5670, SYSTEM)
+    code, said = bench.run("--steps", "sizes")
+    assert code == 0 and bench.records()[f"sizes:{SMALL}"]["status"] == "done", said
+
+
+def test_a_machine_with_one_disk_keeps_the_owners_limit(bench):
+    bench.disk(15359, SYSTEM, bench.folder, bench.store)
+    code, said = bench.run("--steps", "sizes")
+    assert code == 3 and f"the disk of {bench.folder} has 15359 MiB free and 15360 MiB stay free" in said, said
+    assert bench.launches() == [] and bench.is_as_it_was()
+
+
+@pytest.mark.parametrize("name, keeps", [(name, keeps) for name, keeps, _ in DISKS])
+def test_a_step_ends_when_the_disk_fills_up(bench, name, keeps):
     bench.runtime(waits=100)
-    bench.disk(Path("/"), 15360)
+    filling = place_of(bench, name)
+    bench.disk(keeps, filling)
     process = bench.start("--steps", "sizes")
     bench.wait_for_launch()
-    bench.disk(Path("/"), 15359)
-    code, said = bench.finish(process)
-    assert code == 3 and "15359 MiB free" in said and "(during a step)" in said, said
+    bench.disk(keeps - 1, filling)
+    code, said = bench.finish(process, 60)
+    assert code == 3 and f"{keeps - 1} MiB free" in said and "(during a step)" in said, said
     assert bench.is_as_it_was()
 
 

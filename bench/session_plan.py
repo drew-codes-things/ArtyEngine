@@ -24,6 +24,7 @@ from arty_engine.model_settings import EXPERT_CACHE_MB, IDLE_SETTING, LOADS_WITH
 from arty_engine.store import Model, ModelNotFound, ModelStore
 from coding_tasks import TASKS
 from long_context import CHARACTERS_PER_TOKEN
+from session_guard import DiskLimit
 from session_report import CONTEXT, EXPERTS, GUESS, PAIR, PROMPT, SIZES, TUNE
 
 RUNS = 3
@@ -35,6 +36,8 @@ KEEP_FREE = "pull_keep_free_mb"
 PROTECTS_THE_MACHINE = (KEEP_FREE, "vram_budget_mb", "load_overhead_mb", "fit_target_mb", "cache_ram_mb", "parallel", "queue_limit",
                         "load_timeout_seconds", "pull_rate_bytes", "prompt_disk_mb")
 LEAST_DISK_FREE_MB = 15360
+SYSTEM_DISK = Path("/")
+SYSTEM_DISK_FREE_MB = 4096
 DECIDED_BY_THE_SESSION = frozenset({*RPC_CHECKS, "ctx", GUESS_AHEAD, EXPERT_CACHE_MB, PROMPT_ON_DISK, LOADS_WITH, IDLE_SETTING})
 SET_PER_MODEL = ("model_settings", "extra_args", "speculative")
 OWN_STORE = "models"
@@ -110,6 +113,14 @@ class Plan:
         self.helps: dict[str, tuple[GuessTypes, str]] = {}
         self.setup_tokens = (len(Path(arguments.system_prompt).read_text())
                              + len(Path(arguments.tools).read_text())) // CHARACTERS_PER_TOKEN
+
+    def disks(self) -> tuple[DiskLimit, ...]:
+        limit = f"{KEEP_FREE} of the live service"
+        if self.live.pull_keep_free_mb < LEAST_DISK_FREE_MB:
+            limit = f"the session's least, as {limit} is {self.live.pull_keep_free_mb}"
+        return (DiskLimit(Path(self.arguments.folder), self.keep_free_mb, f"{limit}, for the session's folder"),
+                DiskLimit(Path(self.live.store), self.keep_free_mb, f"{limit}, for the model store"),
+                DiskLimit(SYSTEM_DISK, SYSTEM_DISK_FREE_MB, "the session's own limit for the system disk"))
 
     def steps(self) -> list[Step]:
         makers = {CONTEXT: self.context, GUESS: self.guess, PAIR: self.pair, EXPERTS: self.experts, PROMPT: self.prompt, SIZES: self.sizes}
