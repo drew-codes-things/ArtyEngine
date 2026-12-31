@@ -9,6 +9,7 @@ import pytest
 from arty_engine.config import Config
 from arty_engine.server import stop
 from engine_harness import RunningEngine
+from test_guessahead import wait_until
 
 MODEL = "qwen3:14b"
 WAIT_SECONDS = 20
@@ -55,6 +56,9 @@ class SlowRuntime:
     def runner(self):
         return self.pool.runners[MODEL]
 
+    def has_ended(self) -> bool:
+        return self.process.returncode is not None
+
     def close(self):
         self.may_finish.set()
         self.running.close()
@@ -80,6 +84,7 @@ def test_by_default_an_unload_waits_for_the_answer_without_a_limit(slow):
     runtime.may_finish.set()
     asking.join(WAIT_SECONDS)
     assert runtime.outcome["lines"][0]["message"]["content"] == "the whole answer"
+    wait_until(runtime.has_ended, WAIT_SECONDS)
     assert runtime.pool.loaded() == []
 
 
@@ -92,6 +97,7 @@ def test_an_answer_done_within_the_limit_is_whole_and_the_model_goes_after_it(sl
     runtime.may_finish.set()
     asking.join(WAIT_SECONDS)
     assert runtime.outcome["status"] == 200 and runtime.outcome["lines"][0]["message"]["content"] == "the whole answer"
+    wait_until(runtime.has_ended, WAIT_SECONDS)
     assert runtime.pool.loaded() == [] and runtime.process.returncode is not None
 
 
