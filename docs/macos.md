@@ -82,7 +82,8 @@ The graphics and the processor share one memory, so the engine counts a model in
 - **The card's share.** macOS lets its graphics use only a part of the memory and keeps the rest for itself and your programs.
   When you have set that limit (`iogpu.wired_limit_mb`), the engine reads it with `sysctl`. Otherwise macOS does not tell it,
   and the engine takes two thirds: as far as we know that is what macOS allows on smaller Macs, and less than it allows
-  on larger ones. A `vram_budget_mb` above the share is lowered to it, so all loaded models together stay within it. A
+  on larger ones. A `vram_budget_mb` above the share is lowered to it, so all loaded models together stay within it;
+  the log and `/api/status` show the lowered one, and `vram_budget_lowered_from_mb` the one you set. A
   changed limit counts after a restart.
 - **What is free.** `vm_stat` tells what is free, what can be dropped, and the file cache; `sysctl hw.memsize` tells the total. Of
   that, 2048 MiB stay untouched: 1024 for the prompts the runtime keeps in memory (`cache_ram_mb`), which fill up only after

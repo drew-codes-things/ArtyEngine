@@ -1,20 +1,23 @@
 import json
+import logging
 import os
+import threading
 
 import pytest
 
 from arty_engine import backend as backends
-from arty_engine import gpu, mac
+from arty_engine import gpu, mac, server
 from arty_engine.autoctx import MemoryReading
 from arty_engine.backend import Backend, resolve_backend
 from arty_engine.config import Config, load_config
 from arty_engine.gpu import GpuMemory
 from arty_engine.hardware import read_hardware
 from arty_engine.runner import FOREVER, RunnerPool
-from arty_engine.server import Engine
+from arty_engine.server import Engine, EngineServer, make_handler
 from arty_engine.store import ModelStore
 from arty_engine.suggest import room_on
 from arty_engine.system import LINUX, MAC, WINDOWS, System
+from engine_harness import http_json
 from fake_mac import apple_silicon, intel_mac, run_on
 from fake_runner import FakeLauncher
 from fake_store import QWEN3, add_model
@@ -103,6 +106,38 @@ def test_the_budget_never_passes_what_the_card_of_a_mac_may_use(tmp_path, monkey
     assert mac_pool(tmp_path / "small", monkeypatch, apple_silicon(), vram_budget_mb=6000).config.vram_budget_mb == 6000
     unreadable = System(MAC, "arm64", lambda command: None)
     assert mac_pool(tmp_path / "unknown", monkeypatch, unreadable).config.vram_budget_mb == 100000
+
+
+@pytest.mark.parametrize(("asked", "expected"), [
+    (100000, {"vram_budget_mb": LIMIT_OF_16_GB, "vram_budget_lowered_from_mb": 100000}), (6000, {"vram_budget_mb": 6000})])
+def test_the_status_shows_the_budget_that_counts_and_the_one_it_was_lowered_from(tmp_path, monkeypatch, asked, expected):
+    pool = mac_pool(tmp_path, monkeypatch, apple_silicon(), vram_budget_mb=asked)
+    config = Config(store=str(tmp_path / "own"), state_dir=str(tmp_path / "state"), vram_budget_mb=asked)
+    http = EngineServer(("127.0.0.1", 0), make_handler(Engine(config, pool=pool, store=pool.store)))
+    threading.Thread(target=http.serve_forever, daemon=True).start()
+    try:
+        status = http_json(f"http://127.0.0.1:{http.server_address[1]}/api/status")
+    finally:
+        http.shutdown()
+        http.server_close()
+        pool.shutdown()
+    assert {name: status[name] for name in status if name.startswith("vram_budget")} == expected
+
+
+@pytest.mark.parametrize(("asked", "words"), [
+    (100000, "VRAM budget 10922 MiB (lowered from 100000 MiB, the system lets its graphics use no more)"), (6000, "VRAM budget 6000 MiB")])
+def test_the_log_shows_the_budget_that_counts_and_the_one_it_was_lowered_from(tmp_path, monkeypatch, caplog, asked, words):
+    class Stopped(Exception):
+        pass
+
+    def stop(_server):
+        raise Stopped()
+    run_on(monkeypatch, apple_silicon())
+    monkeypatch.setattr(EngineServer, "serve_forever", stop)
+    with caplog.at_level(logging.INFO), pytest.raises(Stopped):
+        server.serve(Config(listen="127.0.0.1:0", store=str(tmp_path / "own"), state_dir=str(tmp_path / "state"), vram_budget_mb=asked))
+    started, = [message for message in caplog.messages if ", models from " in message]
+    assert started.endswith(f", {words}")
 
 
 def test_two_models_that_do_not_fit_together_are_not_both_kept(tmp_path, monkeypatch):

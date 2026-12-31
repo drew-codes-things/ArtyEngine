@@ -946,7 +946,7 @@ def make_handler(engine: Engine):
             self._send_json(200, {"version": VERSION, "gpu_backend": backend.name,
                                   "hardware": engine.hardware.describe(backend, card, engine.pool.ram()),
                                   "runtime_release": runtime_release_name(engine.pool.config.runner_binary),
-                                  "vram_budget_mb": engine.config.vram_budget_mb, "card": card_status(card),
+                                  **budget_status(engine), "card": card_status(card),
                                   "cards": [listed_card_status(listed) for listed in engine.pool.cards()],
                                   "processor": {**engine.pool.processor.describe(),
                                                 **cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary).describe()},
@@ -1748,8 +1748,8 @@ def serve(config: Config, settings_file: str = "") -> None:
         log_backend(backend, engine.pool.memory())
         choice = cpu_load_choice(engine.pool.processor, engine.pool.config.runner_binary)
         log.info("processor: %s", summary(engine.pool.processor, choice))
-        log.info("arty-engine %s on %s, models from %s, model runner %s, VRAM budget %d MiB", VERSION, config.listen,
-                 ", ".join(str(root) for root in config.roots), backend.runner_binary, config.vram_budget_mb)
+        log.info("arty-engine %s on %s, models from %s, model runner %s, VRAM budget %s", VERSION, config.listen,
+                 ", ".join(str(root) for root in config.roots), backend.runner_binary, budget_words(engine))
         server.serve_forever()
     finally:
         signals.is_stopping = True
@@ -1757,6 +1757,18 @@ def serve(config: Config, settings_file: str = "") -> None:
         if guests_server:
             close_door(engine, guests_server)
         stop(engine, server)
+
+
+def budget_status(engine: Engine) -> dict:
+    asked, kept = engine.config.vram_budget_mb, engine.pool.config.vram_budget_mb
+    return {"vram_budget_mb": kept, **({"vram_budget_lowered_from_mb": asked} if kept < asked else {})}
+
+
+def budget_words(engine: Engine) -> str:
+    budget = budget_status(engine)
+    asked = budget.get("vram_budget_lowered_from_mb")
+    lowered = f" (lowered from {asked} MiB, the system lets its graphics use no more)" if asked else ""
+    return f"{budget['vram_budget_mb']} MiB{lowered}"
 
 
 def stop(engine: Engine, server: ThreadingHTTPServer | None) -> None:
